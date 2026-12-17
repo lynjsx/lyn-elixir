@@ -61,8 +61,7 @@ Handlers and changing expressions know a part of Elixir: see [Elixir in the Brow
 ## Database
 
 - SQLite only. `Db.connect("pgsql:...")` raises `Database driver 'pgsql' requires an external adapter`, and there is no such adapter. In a Mix project, use Ecto next to Lyn and call your modules from server functions: see [Phoenix and Plug](phoenix-and-plug.md#database).
-- **Transactions of different requests mix.** All processes share one connection. What others write while a transaction runs is undone with it, and two transactions at the same time fail with `cannot start a transaction within a transaction`. See [Database](database.md#transactions).
-- A `throw` or an `exit` out of a transaction leaves it open. Use exceptions.
+- All processes share one connection. While a [transaction](database.md#transactions) runs, the others wait.
 - The builder has no functions to change a table, to count in groups, or for subqueries. Write SQL for these.
 
 ## One node

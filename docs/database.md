@@ -129,9 +129,15 @@ end
 `transaction` returns what the function returns. A transaction inside another is a savepoint: it can fail on its own. `after_commit` waits until the outermost one is
 done, and is forgotten when it fails.
 
-> **All processes share one connection.** While one request is in a transaction, the statements of other requests become part of it: they are undone with it, and a second
-> transaction fails with `cannot start a transaction within a transaction`. Until that is solved, keep transactions short, don't do slow work in them, and put
-> transactions that may run at the same time behind one process, such as a `GenServer` or the [job queue](queue-and-schedule.md).
+A `throw` or an `exit` out of the function undoes the transaction as well, and so does the end of its process.
+
+All processes share one connection, and a transaction has it for itself. Other requests wait until it is done, also those that only read, so keep slow work out of it: no mails, no calls to other services. After 30 seconds they give up:
+
+```text
+Waited 30 seconds for the transaction of another process
+```
+
+A `Task` that you start inside a transaction works in that transaction. It can't start one of its own. Any other process, such as a `GenServer` that you call, waits like everyone else, so don't have a transaction wait for one that uses the database.
 
 ## Migrations
 
