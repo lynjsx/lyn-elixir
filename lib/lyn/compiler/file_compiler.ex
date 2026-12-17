@@ -608,7 +608,12 @@ defmodule Lyn.Compiler.FileCompiler do
 
         # Silence unused-variable warnings for client-only state/call/param variables
         ignore_vars =
-          (MapSet.to_list(body.states) ++ Map.keys(body.call_runs) ++ param_names)
+          (MapSet.to_list(body.states) ++
+             Map.keys(body.call_runs) ++
+             param_names ++
+             for({{:=, _, [pat, rhs]}, _} <- body.items, not match?({:fn, _, _}, rhs), n <- Flow.pattern_vars(pat), do: n) ++
+             for({_, copies} <- body.items, {_, key} <- copies, Flow.used?(key), do: Flow.server_name(key)) ++
+             for(n <- param_names, Flow.used?(n), do: Flow.server_name(n)))
           |> Enum.uniq()
           |> Enum.reject(&(&1 in ["", "_"] or String.starts_with?(&1, "_")))
 
@@ -678,7 +683,7 @@ defmodule Lyn.Compiler.FileCompiler do
   defp browser_value(ast, scope, guard, ce_env) do
     v = Flow.value(ast, scope)
     Flow.read(v, guard)
-    ClientEmitter.emit_render_expr(v, ce_env)
+    ClientEmitter.emit_ast(v, ce_env)
   end
 
   defp browser_handler(ast, scope, guard, ce_env) do
@@ -1002,7 +1007,7 @@ defmodule Lyn.Compiler.FileCompiler do
     Flow.read(v, st.guard)
     bid = st.block_idx
     server_val = emit_static_server_jsx(el, st.jsx_nodes, st.comp_map, :in_block)
-    block = "#{bid}: (s, p) => (#{ClientEmitter.emit_render_expr(v, st.ce_env)})"
+    block = "#{bid}: (s, p) => (#{ClientEmitter.emit_ast(v, st.ce_env)})"
     {"Lyn.Runtime.ComponentContext.reactive_block(lyn_pe, #{bid}, #{server_val})", %{st | block_idx: bid + 1, blocks: [block | st.blocks]}}
   end
 

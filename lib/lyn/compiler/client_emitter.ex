@@ -232,7 +232,7 @@ defmodule Lyn.Compiler.ClientEmitter do
               if Attribute.event_handler?(attr) do
                 emit_handler(code_of(e), env)
               else
-                emit_render_expr(code_of(e), env)
+                emit_expr(e, env)
               end
           end
 
@@ -286,7 +286,7 @@ defmodule Lyn.Compiler.ClientEmitter do
             "#{JSON.encode!(attr.name)}: #{JSON.encode!(attr.value)}"
 
           attr.kind == :expr ->
-            "#{JSON.encode!(attr.name)}: #{emit_render_expr(code_of(attr.value), env)}"
+            "#{JSON.encode!(attr.name)}: #{emit_expr(attr.value, env)}"
         end
       end)
 
@@ -314,7 +314,11 @@ defmodule Lyn.Compiler.ClientEmitter do
 
   defp emit_jsx_child(%Text{value: v}, _env), do: JSON.encode!(v)
   defp emit_jsx_child(%Element{} = el, env), do: emit_jsx_element(el, env)
-  defp emit_jsx_child(%Expr{} = e, env), do: emit_render_expr(code_of(e), env)
+  defp emit_jsx_child(%Expr{} = e, env), do: emit_expr(e, env)
+
+  # (the code is a string until it is parsed; a string that is parsed is a string)
+  defp emit_expr(%Expr{ast: nil, code: code}, env), do: emit_render_expr(code, env)
+  defp emit_expr(%Expr{ast: ast}, env), do: emit_ast(ast, %{env | mode: :render})
 
   defp code_of(%Expr{ast: nil, code: code}), do: code
   defp code_of(%Expr{ast: ast}), do: ast
@@ -718,6 +722,7 @@ defmodule Lyn.Compiler.ClientEmitter do
 
     js =
       case body do
+        {:__lyn_do__, _, _} -> "(#{ps}) => #{emit_returning(body, env2)}"
         {:__block__, _, [_, _ | _]} -> "(#{ps}) => { #{emit_returning(body, env2)}; }"
         _ -> "(#{ps}) => (#{emit_ast(body, env2)})"
       end

@@ -229,7 +229,8 @@ defmodule Lyn.Compiler.Flow do
   defp split_when([{:when, _, args}]), do: {Enum.drop(args, -1), [List.last(args)]}
   defp split_when(params), do: {params, []}
 
-  defp pattern_vars(pat) do
+  @doc "The names a pattern assigns."
+  def pattern_vars(pat) do
     case pat do
       {:^, _, _} -> []
       {:"::", _, [inner, _]} -> pattern_vars(inner)
