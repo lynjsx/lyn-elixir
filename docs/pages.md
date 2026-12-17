@@ -177,6 +177,8 @@ ordinary page loads, and everything still works without JavaScript.
 
 With `"navigation": "ssr"`, links load the whole page.
 
+Swapping pages takes two scripts on every page, about 10 KB compressed, which the browser keeps. With `"ssr"`, a page without interactive components has no script at all.
+
 A link is left to the browser when it has `target`, `download`, `rel="external"` or `data-reload`, when it goes to another site, or when the
 visitor holds a key to open a new tab. Add `data-reload` to links to files and to parts of your site that Lyn doesn't serve.
 

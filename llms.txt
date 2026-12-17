@@ -1,23 +1,112 @@
 # Lyn Elixir (.lynx · v0.8.1)
 
-> Version: v0.8.1 · Extension: `.lynx` · Zero Hex dependencies (Elixir 1.18+ / OTP 27+ + system libsqlite3).
-> Full-stack Elixir + JSX framework with server-rendered HTML, reactive islands, direct server RPCs, realtime `live()`, durable queues, cron scheduler, Local & S3 SigV4 storage, Mailer, OAuth 2.0 PKCE, ActiveRecord ORM, Granular RBAC, Microservices `--split`, LSP 3.17, Lyn Studio (`/_lyn/studio`), and Application Admin Console (`/_lyn/admin`).
+> Server-first web framework for Elixir 1.18+ / OTP 27+. Pages, components and server functions are written in `.lynx` files: Elixir with JSX markup. The server renders HTML; only interactive components ship JavaScript. No Hex dependencies; SQLite through a small C port. Preview: see docs/limits.md for what doesn't work.
 
-## CLI Quickstart
+The code below and in docs/ is true for this port. Don't assume APIs from Phoenix, React or Lyn's other languages.
+
+## Commands
 
 ```bash
-./bin/lynx new my-app           # presets: default, --minimal, --api, --saas
-./bin/lynx check                # file:line:column diagnostics
-./bin/lynx list                 # list pages, endpoints, components, RPCs
-./bin/lynx serve --port=8080    # native BEAM HTTP + SSE HMR + Studio + Admin
-./bin/lynx lsp                  # LSP 3.17 stdio language server
+lynx new my-app            # or --minimal, --api, --saas
+lynx serve --port=8080     # development: hot reloading, Studio (/_lyn/studio), admin console (/_lyn/admin)
+lynx check                 # markup and syntax, with file:line:column
+lynx cache                 # compiles everything; also finds misspelled names. Run both in CI
+lynx list                  # pages, endpoints, components, server functions
 ```
 
-## `.lynx` Component & Server Function Rules
+## A page
 
-- PascalCase `def Name(...)` or `defcomponent Name(...)` (or `@component def ...`) defines a **Component**, rendered as `<Name prop={...} />`.
-- Lowercase `def fn_name(arg :: type)` defines a **Server Function** (callable directly from event handlers with auto-`async`/`await` RPC) or a JSON/multipart endpoint when annotated with `@route "/api/..."`.
-- Declarative attributes: `@route`, `@auth`, `@rate_limit`, `@middleware`, `@permission`, `@admin`, `@service`.
-- Reactivity primitives: `state(init)`, `context("key", default)`, `live(init)` / `live("ch", init)`, `{data, status, error, loading, run, progress} = call(url_or_fn, opts)`.
-- Browser-compiled Elixir stdlib: `String.*`, `Enum.*`, `List.*`, `Map.*`, `Integer.to_string`, `Float.round`, `|>`, `"#{...}"`, `if`/`unless`/`case`/`cond`/`try`, `navigate()`, `Page.*`, `is_allowed()`, `z_index*()`.
-- Security baseline H-01..H-35 is enforced by default: see `feedback/hardening-baseline.md`.
+```elixir
+# ui/pages/tasks.lynx: the component's name must match the file's
+@auth
+def add_task(title :: string) do
+  clean = validate!(%{"title" => title}, %{"title" => "required|max:120"})
+  db("tasks") |> Query.insert(clean)
+  list_tasks()
+end
+
+def list_tasks() do
+  db("tasks") |> Query.order_by("id", "DESC") |> Query.get()
+end
+
+def Tasks() do
+  Page.title("Tasks")
+  tasks = state(list_tasks())
+  title = state("")
+  error = state("")
+
+  add = fn ->
+    try do
+      tasks = add_task(title)
+      title = ""
+    rescue
+      e -> error = e.message
+    end
+  end
+
+  <main>
+    <input value={title} onInput={fn e -> title = e.target.value end} />
+    <button onClick={add}>Add</button>
+    <p>{error}</p>
+    <ul>{Enum.map(tasks, fn t -> <li key={t["id"]}>{t["title"]}</li> end)}</ul>
+  </main>
+end
+```
+
+## Rules
+
+- `def Name(props)` with a capital is a component: `<Name prop={value} />`. `children` is what stands between the tags. Defaults: `size \\ "m"`.
+- A lowercase `def` is a server function. Handlers call it like a local function; there is no await. It is PUBLIC at /_lyn/rpc: add `@auth`, `@auth "ability"` or `@permission "key"`, and check ownership. `defp` is private.
+- Write argument types (`id :: integer`, `string`, `float`, `boolean`, `list`, `map`, `string | nil`); calls with other types get 400.
+- Function and component names are unique per folder, not per file.
+- State: `x = state(initial)`, `x = context("name", default)`, `x = live("channel", server_function())`, `{data, status, error, loading, run, progress} = call("/url", method: "POST", lazy: true)`. Each on a line of its own at the top level of the component. Change it by assigning in a handler.
+- State holds JSON values. Use string keys. No tuples, dates or structs; `Lyn.Db.Model.to_map/1` for models.
+- Attributes: `class` takes a list or a map, `style` a map, `html={...}` raw HTML, `key={...}` for rows. Events are camel case: `onClick`, `onInput`, `onSubmit`, `onMount`. Handler props must be named `onSomething`. No spread.
+- Errors for the visitor: `raise RpcError.new("message", 409, data)`. In pages use `Page.not_found()` and `Page.redirect("/path")`.
+- `@route "/api/x", method: :post` makes an endpoint. `@route "/products/{slug}"` on a component makes a page. Other attributes: `@rate_limit max: 5, decay: 60, by: :email`, `@middleware Mod`, `@service "name"`, `@admin group: "Orders", type: :table`.
+- `lyn.json`: `{"sources": {"ui": "App.Ui"}, "bootstrap": "app/boot.exs"}`. The bootstrap file connects the database and registers channels, jobs, gates and schedules. It runs once; `.ex` files must be compiled there with `Code.compile_file`.
+
+## In browser code (handlers, and expressions that read state)
+
+- Works: assignment, `if`/`unless`/`cond`, `case` on plain values, `try`/`rescue e ->`, `fn`, `&(&1 + 1)`, `|>`, `"#{x}"`, common `String`, `Enum`, `List`, `Map` functions (docs/browser-stdlib.md), `navigate("/path", reload: true)`, and browser globals such as `window`, `localStorage`, `setTimeout`.
+- NEVER take values apart in a handler (`{a, b} = x`, `%{"k" => v} = x`): the compiler hangs. Use `elem(x, 0)`, `x["k"]`.
+- NEVER call a server function inside `case`, to the right of `||`, or in a nested `fn` of a handler: the page's script breaks. Call it first, then use the result.
+- NEVER put a component (`<Row />`) in markup that depends on state: write its elements out.
+- No `for`, `with`, sigils, ranges, `[h | t]`, `when`, `&String.upcase/1`. Functions that aren't listed give nil without an error.
+- A value read in the browser is in the page in full: pass `name={user["name"]}`, not `user`.
+
+## Admin console and permissions
+
+- `/_lyn/admin` shows functions marked `@admin`: types stats, table, chart, log, detail, form, import, action, custom. `@admin` doesn't protect a function; add `@auth "admin"`, with `Lyn.Auth.define_gate("admin", fn user -> user["role"] == "admin" end)`.
+- `Lyn.Admin.register("id", fn args -> ... end, opts)` makes one that only the console can call.
+- In production mount it with `Lyn.Http.App.admin(app, ability: "admin")`. Always pass `ability` or `guard`.
+- Permission Objects are names such as `orders.refund`, given to roles and groups in the console. Check them with `permission="orders.refund"` on an element, `@permission "orders.refund"` above a function or component, and `is_allowed("orders.refund")` / `isAllowed(...)` in code. Wildcards: `*`, `orders.*`. Alternatives: `a|b`.
+
+## Production
+
+Write a script: `app = Lyn.app("lyn.json") |> Lyn.Http.App.admin(ability: "admin")`, `Lyn.Http.Server.start(app, port: 4000)`, `Process.sleep(:infinity)`. Set `LYN_ENV=production` and `APP_KEY` (32 bytes or more). Middleware goes in with `Lyn.Http.App.use_middleware/2`.
+
+## Guides
+
+- [Getting Started](docs/getting-started.md): install, first page, lyn.json, bootstrap, .env, production
+- [Snippets](docs/snippets.md): forms, search, dialogs, tabs, downloads
+- [Command Line](docs/cli.md): every command
+- [Components and State](docs/components.md): markup, props, state, events, server functions, call()
+- [Pages, Layouts and Navigation](docs/pages.md): addresses, parameters, layouts, titles, redirects
+- [Shared State](docs/context.md): context(), z_index
+- [Elixir in the Browser](docs/browser-stdlib.md): what handlers can use, and where results differ
+- [Ready-Made Components](docs/ui-components.md): DataTable, Pagination, VirtualList, CrudPanel
+- [Endpoints and Validation](docs/endpoints.md): JSON, forms, webhooks, validation rules
+- [Database, Models and Migrations](docs/database.md): SQLite, queries, transactions, models
+- [Caching](docs/cache.md): ETS, HTTP headers
+- [Uploads and Storage](docs/uploads-and-storage.md): files, progress, S3
+- [Mail](docs/mail.md): SMTP, mail services, component mails
+- [Auth, Sessions and Middleware](docs/auth-and-middleware.md): sign-in, guards, tokens, OAuth, CORS
+- [Admin Console and Permissions](docs/admin.md): /_lyn/admin, roles, Permission Objects
+- [Live Data](docs/live.md): live(), channels, Redis, Mercure
+- [Jobs and Schedules](docs/queue-and-schedule.md): queue, workers, progress, cron
+- [Microservices](docs/microservices.md): @service, signed calls
+- [Phoenix and Plug](docs/phoenix-and-plug.md): islands and pages inside another application
+- [Hot Reloading](docs/hot-reloading.md), [Lyn Studio](docs/studio.md), [Editors](docs/editors.md), [Testing](docs/testing.md)
+- [Security](docs/security.md): what is done for you, and what isn't
+- [Limits](docs/limits.md): what is missing or wrong in this version
