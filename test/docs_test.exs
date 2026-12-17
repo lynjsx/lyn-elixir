@@ -168,6 +168,11 @@ defmodule Lyn.DocsTest do
   end
 
   defp unpipe({:|>, _, [left, {fun, meta, args}]}) when is_list(args), do: {fun, meta, [unpipe(left) | args]}
+  # `&Mod.fun/2` is a call with two arguments
+  defp unpipe({:&, _, [{:/, _, [{{:., _, _} = dot, meta, []}, arity]}]}) when is_integer(arity) do
+    {dot, meta, List.duplicate(nil, arity)}
+  end
+
   defp unpipe(node), do: node
 
   # Only Lyn's own modules are checked: a guide may call its example's modules, Plug or Elixir's library
