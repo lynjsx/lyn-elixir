@@ -885,12 +885,12 @@ defmodule Lyn.Compiler.FileCompiler do
       bid = st.block_idx
       server_val = emit_server_ast(ast, st.jsx_nodes, st.comp_map, :in_block)
       st2 = %{st | block_idx: bid + 1, blocks: ["#{bid}: (s, p) => (#{js})" | st.blocks]}
-      {"Lyn.Runtime.ComponentContext.reactive_block(lyn_pe, #{bid}, #{server_val})", st2}
+      {"Lyn.Runtime.ComponentContext.reactive_block(lyn_pe, #{bid}, (#{server_val}))", st2}
     else
       tid = st.text_idx
       server_val = emit_server_ast(ast, st.jsx_nodes, st.comp_map, nil)
       st2 = %{st | text_idx: tid + 1, texts: ["#{tid}: (s, p) => (#{js})" | st.texts]}
-      {"Lyn.Runtime.ComponentContext.reactive_text(lyn_pe, #{tid}, #{server_val})", st2}
+      {"Lyn.Runtime.ComponentContext.reactive_text(lyn_pe, #{tid}, (#{server_val}))", st2}
     end
   end
 
@@ -1008,7 +1008,7 @@ defmodule Lyn.Compiler.FileCompiler do
     bid = st.block_idx
     server_val = emit_static_server_jsx(el, st.jsx_nodes, st.comp_map, :in_block)
     block = "#{bid}: (s, p) => (#{ClientEmitter.emit_ast(v, st.ce_env)})"
-    {"Lyn.Runtime.ComponentContext.reactive_block(lyn_pe, #{bid}, #{server_val})", %{st | block_idx: bid + 1, blocks: [block | st.blocks]}}
+    {"Lyn.Runtime.ComponentContext.reactive_block(lyn_pe, #{bid}, (#{server_val}))", %{st | block_idx: bid + 1, blocks: [block | st.blocks]}}
   end
 
   defp emit_component_once(tag, attrs, children, st) do

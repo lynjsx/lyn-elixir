@@ -52,6 +52,7 @@ defmodule Lyn.Compiler.Flow do
       line: Keyword.get(opts, :line, 1),
       column: 1,
       mode: :render,
+      states: MapSet.new(),
       next: 1,
       keys: %{},
       used: MapSet.new(),
@@ -134,6 +135,11 @@ defmodule Lyn.Compiler.Flow do
   end
 
   defp free({:=, _, [pat, rhs]}, bound), do: MapSet.union(free(rhs, bound), pins(pat, bound))
+
+  # (a cond's clauses start with conditions, not with patterns)
+  defp free({:cond, _, [[do: clauses]]}, bound) do
+    union(for {:->, _, [[test], body]} <- clauses, do: MapSet.union(free(test, bound), free(body, bind(bound, assigned(test)))))
+  end
 
   defp free({:->, _, [params, body]}, bound) do
     {pats, guards} = split_when(params)
@@ -373,7 +379,7 @@ defmodule Lyn.Compiler.Flow do
     }
 
     res = Enum.reduce(stmts, acc, &statement/2)
-    set(:line, get(:line))
+    set(:states, res.states)
 
     # A handler runs later: it may use what is declared after it
     handlers = Map.new(get(:handlers), fn {k, {ast, sc}} -> {k, {ast, Map.merge(res.scope, sc)}} end)
@@ -759,6 +765,7 @@ defmodule Lyn.Compiler.Flow do
       {name, meta, ctx} when is_atom(name) and is_atom(ctx) ->
         case jsx_of(ast) do
           nil -> name_value(Atom.to_string(name), meta, sc)
+          %Element{is_component: true} = el -> component(el, sc)
           el -> {:__lyn_jsx__, meta, [element(el, sc)]}
         end
 
@@ -942,8 +949,8 @@ defmodule Lyn.Compiler.Flow do
       {:js, uid, js} ->
         {:__lyn_js__, meta, [js, uid]}
 
-      {:plain, _} ->
-        {String.to_atom(name), meta, nil}
+      {:plain, js} ->
+        {String.to_atom(js), meta, nil}
 
       nil ->
         {String.to_atom(name), meta, nil}
@@ -1162,12 +1169,16 @@ defmodule Lyn.Compiler.Flow do
 
   defp param(name, sc) do
     if handler_mode?() do
-      {{String.to_atom(name), [], nil}, Map.put(sc, name, {:plain, name})}
+      js = plain_name(name)
+      {{String.to_atom(js), [], nil}, Map.put(sc, name, {:plain, js})}
     else
       js = js_name(name, sc)
       {{String.to_atom(js), [], nil}, Map.put(sc, name, {:js, fresh(), js})}
     end
   end
+
+  # s and p are the state and the props in a handler's JavaScript, and a name of state means the state there
+  defp plain_name(name), do: if(name in ["s", "p"] or MapSet.member?(get(:states), name), do: name <> "_", else: name)
 
   defp js_name(name, sc) do
     taken =
@@ -1247,7 +1258,7 @@ defmodule Lyn.Compiler.Flow do
 
         fn ->
           at(m)
-          matches = if always_matches?(pat), do: true, else: condition({:match?, m, [pat, subject]}, sc)
+          matches = if always_matches?(pat), do: true, else: condition({:match?, m, [without_names(pat), subject]}, sc)
           test = Enum.reduce(guards, matches, fn g, t -> if t == true, do: condition(g, inner), else: {:&&, m, [t, condition(g, inner)]} end)
           other = rest || fn -> branch(nil, sc, leaf) end
           if test == true, do: branch(body, inner, leaf), else: {:if, m, [test, [do: branch(body, inner, leaf), else: other.()]]}
@@ -1289,6 +1300,17 @@ defmodule Lyn.Compiler.Flow do
       take = {:case, m, [subject, [do: [{:->, m, [[only(pat, name)], var]}, {:->, m, [[{:_, [], nil}], nil]}]]]}
       {{:__lyn_serve__, m, [take]}, sc}
     end
+  end
+
+  # {x, x} matches two parts that are the same; other names say nothing about whether a pattern matches
+  defp without_names(pat) do
+    {_, all} =
+      Macro.prewalk(pat, [], fn
+        {n, _, ctx} = node, acc when is_atom(n) and is_atom(ctx) -> {node, [n | acc]}
+        node, acc -> {node, acc}
+      end)
+
+    if Enum.uniq(all -- [:_]) == all -- [:_], do: only(pat, nil), else: pat
   end
 
   # pat with the other names as _, so nothing is said to be unused
@@ -1359,7 +1381,8 @@ defmodule Lyn.Compiler.Flow do
             {[], sc}
 
           handler_mode?() ->
-            {[{:let, s, 0, value(rhs, sc)}], Map.put(sc, s, {:plain, s})}
+            js = plain_name(s)
+            {[{:let, js, 0, value(rhs, sc)}], Map.put(sc, s, {:plain, js})}
 
           true ->
             js = js_name(s, sc)
@@ -1466,8 +1489,13 @@ defmodule Lyn.Compiler.Flow do
     case lhs do
       {name, _, ctx} when is_atom(name) and is_atom(ctx) ->
         s = Atom.to_string(name)
-        sc2 = if match?({:state, _}, Map.get(sc, s)) or name == :_, do: sc, else: Map.put(sc, s, {:plain, s})
-        {{:=, m, [lhs, value(rhs, sc)]}, sc2}
+
+        if match?({:state, _}, Map.get(sc, s)) or name == :_ do
+          {{:=, m, [lhs, value(rhs, sc)]}, sc}
+        else
+          js = plain_name(s)
+          {{:=, m, [{String.to_atom(js), [], nil}, value(rhs, sc)]}, Map.put(sc, s, {:plain, js})}
+        end
 
       {{:., dm, [target, f]}, fm, args} ->
         {{:=, m, [{{:., dm, [value(target, sc), f]}, fm, args}, value(rhs, sc)]}, sc}
@@ -1495,8 +1523,9 @@ defmodule Lyn.Compiler.Flow do
               _ -> nil
             end
 
-          inner = if name, do: Map.put(sc, Atom.to_string(name), {:plain, Atom.to_string(name)}), else: sc
-          {:rescue, [{:->, m, [[if(name, do: {name, [], nil}, else: head)], value(body, inner)]}]}
+          js = name && plain_name(Atom.to_string(name))
+          inner = if name, do: Map.put(sc, Atom.to_string(name), {:plain, js}), else: sc
+          {:rescue, [{:->, m, [[if(name, do: {String.to_atom(js), [], nil}, else: head)], value(body, inner)]}]}
 
         {k, body} when k in [:do, :after] ->
           {k, value(body, sc)}
@@ -1738,9 +1767,9 @@ defmodule Lyn.Compiler.Flow do
     end
   end
 
-  defp decision(ast, sc) do
-    code = code(ast, sc)
+  defp decision(ast, sc), do: ast |> code(sc) |> decision_of()
 
+  defp decision_of(code) do
     case Map.fetch(get(:decision_ids), code) do
       {:ok, id} ->
         id
@@ -1786,8 +1815,6 @@ defmodule Lyn.Compiler.Flow do
 
   # --- Markup ----------------------------------------------------------------------------------------------------------
 
-  defp element(%Element{is_component: true} = el, sc), do: component(el, sc)
-
   defp element(%Element{} = el, sc) do
     attributes =
       Enum.map(el.attributes, fn
@@ -1816,12 +1843,8 @@ defmodule Lyn.Compiler.Flow do
     end)
   end
 
-  defp jsx_child(c, sc) do
-    case element(c, sc) do
-      %Element{} = e -> e
-      ast -> %Expr{ast: ast, resolved: true}
-    end
-  end
+  defp jsx_child(%Element{is_component: true} = c, sc), do: %Expr{ast: component(c, sc), resolved: true}
+  defp jsx_child(c, sc), do: element(c, sc)
 
   # permission="x": the server decides
   defp permission(a, perm, sc) do
@@ -2319,7 +2342,12 @@ defmodule Lyn.Compiler.Flow do
 
   # A decision is sent as true, or as the nil or false it came out as
   defp decided_is(id, true), do: Bdd.var(id)
-  defp decided_is(id, k) when k in [nil, false], do: Bdd.f_and(Bdd.f_not(Bdd.var(id)), atom({:once, fresh()}, nil))
+
+  defp decided_is(id, k) when k in [nil, false] do
+    {_, code} = List.keyfind(get(:decisions), id, 0)
+    Bdd.var(decision_of("((#{code}) == #{inspect(k)})"))
+  end
+
   defp decided_is(_, _), do: 0
 
   defp tree(ast) do
