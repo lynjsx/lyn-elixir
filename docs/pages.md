@@ -150,6 +150,8 @@ Refused cross-site redirect to "https://example.com" (pass external: true to all
 
 Pass `external: true` when you mean it.
 
+An `RpcError` raised while a page renders answers with its status: 404 shows the 404 page, 401 sends the visitor to the login page, and any other shows its message. So `Note.find_or_fail!(id)` and `Auth.authorize!("admin")` work in pages too.
+
 A page that nothing sets a title for is called `Lyn App`.
 
 ## The 404 page
@@ -230,7 +232,6 @@ at once, change its address: `/style.css?v=2`.
 
 | What you see | Why |
 | --- | --- |
-| Status 500 where you expected 404 | An `RpcError` raised while a page renders, as `find_or_fail!` does, is a server error there. Look the row up with `find` and call `Page.not_found()` |
 | 404 for a new file | The component's name doesn't match the file's: `lynx list` shows the pages that were found |
 | A page is found, but at an address with `{...}` at the end | An argument without a default becomes part of the address. Give it one, or use `@route` |
 | `Missing required path parameter 'slug' for page ...` | `Page.url` needs every part of the address |
