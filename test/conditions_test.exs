@@ -240,6 +240,9 @@ defmodule Lyn.ConditionsTest do
       assert {2, "The browser can't run Enum.zip/2" <> _} = error("  <p>\n    {Enum.join(Enum.zip([n], [1]), \"\")}\n  </p>")
       assert {2, "The browser can't run Map.fetch!/2" <> _} = error("  <p>\n    {Map.fetch!(%{1 => 2}, n)}\n  </p>")
       assert {2, "The browser can't run List.keyfind/3" <> _} = error("  <button onClick={fn ->\n    n = List.keyfind([{1, 2}], n, 0) end}>x</button>")
+      assert {1, "The browser can't run =~/2" <> _} = error("  <p>{if \"\#{n}\" =~ \"1\", do: 1}</p>")
+      assert {1, "The browser can't run **/2" <> _} = error("  <p>{n ** 2}</p>")
+      assert {1, "The browser can't run raise/1" <> _} = error("  <button onClick={fn -> raise \"x\" end}>x</button>")
       assert {1, "The browser can't run a for with into:" <> _} = error("  m = for i <- [n], into: %{}, do: {i, i}\n  <p>{m[0]}</p>")
       assert {3, "A function given to Enum.filter in the browser can't wait for the server" <> _} = error("  <button\n    onClick={fn ->\n      n = Enum.filter([1], fn v -> ask(v) end) end}>x</button>")
     end

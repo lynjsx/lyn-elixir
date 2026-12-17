@@ -49,6 +49,7 @@ defmodule Lyn.Fixtures.Conditions do
       {"sigil", "", "if \"\#{n}\" in ~w(1 2), do: \"in\", else: \"out\""},
       {"private_static", "", "if n > 0, do: private_label(2), else: \"-\""},
       {"string_prefix", "s = if n > 1, do: \"id:\#{n}\", else: \"none\"\nlabel =\n  case s do\n    \"id:\" <> rest -> rest\n    _ -> \"no id\"\n  end", "label"},
+      {"cons", "xs = [0 | Enum.take([1, 2], n)]", "Enum.join([n, 9 | xs], \",\")"},
       {"exact_text", "", "if n > 0, do: \"n\", else: \"1 + 1\""}
     ]
   end
