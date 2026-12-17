@@ -266,11 +266,11 @@ defmodule Lyn.Dev.Studio do
       end) ++
         Enum.map(rt.endpoints, fn r ->
           attrs = Attributes.describe(r.function)
-          %{"kind" => "endpoint", "method" => r.method, "path" => r.path, "target" => r.function.fqn, "attributes" => attrs, "protected" => r.function.auth != nil or r.function.permissions != []}
+          %{"kind" => "endpoint", "method" => r.method, "path" => r.path, "target" => r.function.fqn, "attributes" => attrs, "protected" => guarded?(r.function)}
         end) ++
         Enum.map(ServerRegistry.all(), fn f ->
           attrs = Attributes.describe(f)
-          %{"kind" => "rpc", "method" => "POST", "path" => "/_lyn/rpc", "target" => f.fqn, "attributes" => attrs, "protected" => f.auth != nil or f.permissions != []}
+          %{"kind" => "rpc", "method" => "POST", "path" => "/_lyn/rpc", "target" => f.fqn, "attributes" => attrs, "protected" => guarded?(f)}
         end)
 
     Response.json(%{
@@ -639,6 +639,11 @@ defmodule Lyn.Dev.Studio do
     no_strings = Regex.replace(~r/'(?:''|[^'])*'/, stripped, "''")
     not String.contains?(no_strings, ";") and
       Regex.match?(~r/^\s*(?:SELECT|EXPLAIN|SHOW|DESCRIBE|PRAGMA\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:\([^)]*\))?\s*\z)/i, stripped)
+  end
+
+  # By a guard of its own, or because only the admin console may call it
+  defp guarded?(function) do
+    function.auth != nil or function.permissions != [] or Lyn.Admin.AdminPanel.admin_only?(function)
   end
 
   defp parse_int(nil, def_val), do: def_val

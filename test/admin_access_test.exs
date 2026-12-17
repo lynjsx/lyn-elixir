@@ -320,6 +320,14 @@ defmodule Lyn.AdminAccessTest do
       assert call.(console: true) == 200
     end
 
+    test "shows as guarded in Studio, and one that is public as open", %{project: project} do
+      client = project |> App.new() |> App.hot() |> AppTester.new()
+      matrix = client |> AppTester.get("/_lyn/studio/api/middlewares", %{"x-lyn-studio" => "1"}) |> TestResponse.json() |> Map.get("matrix")
+      guarded = Map.new(matrix, &{{&1["kind"], &1["target"] |> String.split(".") |> List.last()}, &1["protected"]})
+      assert guarded[{"rpc", "purge"}] and guarded[{"endpoint", "purge_rest"}] and guarded[{"rpc", "guarded"}]
+      refute guarded[{"endpoint", "status_page"}] or guarded[{"rpc", "ordinary"}]
+    end
+
     test "can still be called by the app's own code", %{project: project} do
       Project.boot(project)
       assert apply(AdmTest.Ui.Api.OpsLynx, :purge, [4])["purged"] == 4
