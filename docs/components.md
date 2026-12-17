@@ -68,7 +68,7 @@ then in the whole project. When two files have a component with the same name, w
 
 The full name is the namespace from `lyn.json`, the folders below it, and the component: `ui/shop/cards.lynx` with
 `def Card(...)` is `App.Ui.Shop.Card`. The file's name isn't part of it, so two files in one folder can't both have a
-`Card`: the one loaded last replaces the other.
+`Card`: that is a compile error.
 
 `defcomponent Card(title) do` and `def Card(title) do` mean the same.
 
@@ -352,7 +352,7 @@ A component with state renders the markup inside it on its own, so `<Box><p>{n}<
 Use `Enum.map` for a list that can change. Give each row a `key` that stays with its data, usually the id, so that the browser
 moves and removes the right elements, and an input in a row keeps its focus and its text.
 
-`for` works in markup that never changes. The browser doesn't have it: see [Limits](limits.md#in-the-browser).
+`for` does the same: `{for item <- items, do: <li key={item["id"]}>{item["name"]}</li>}`.
 
 ## Event handlers
 
@@ -376,8 +376,8 @@ def Search(on_search_url \\ "/search") do
 end
 ```
 
-- `submit = fn ... end` in the component's body names a handler. Other handlers can call it: `submit.(e)`. It exists in the
-  browser only, so markup can't call it.
+- `submit = fn ... end` in the component's body names a handler. Other handlers can call it: `submit.(e)`. Markup can call one that
+  gives a value: `{price.(item)}`.
 - Several statements go on their own lines, or after a `;`.
 - `(e) => query = e.target.value` is accepted as a short form of `fn e -> ... end`.
 - The browser's own objects are there: `window`, `document`, `console`, `localStorage`, `setTimeout`, `Math`, `JSON`, `Date`,
@@ -484,9 +484,10 @@ end
 
 There is no `await`: handlers wait by themselves.
 
-> **Every `def` in a `.lynx` file is public.** Anybody can call it at `/_lyn/rpc` with any arguments, also when no handler uses
-> it. Check who is asking and what they ask in the function itself, or with [`@auth` and `@permission`](auth-and-middleware.md#guards).
-> Make helpers private with `defp`, or keep them in an ordinary Elixir module.
+> **A `def` that browser code calls is public.** Anybody can call it at `/_lyn/rpc` with any arguments, also who was never shown the
+> button. Put `@auth` or `@permission` above it, and check that what it changes belongs to the visitor. A `def` that no handler, no
+> markup that follows state, no `live()` and no `call()` uses doesn't answer there: it is for your server code, its own address
+> (`@route`) or the admin console. `lynx check` and the server find the callers each time they compile.
 
 **Arguments** are checked against the types you write:
 
@@ -510,7 +511,7 @@ A failed `validate!` arrives with status 422 and the messages in `e.data["errors
 `Server function App.Ui.Pages.reserve() failed` with status 500, and the real message stays on the server. (The development server
 sends the real message.) When nothing rescues the error, it goes to the console.
 
-Write `rescue e ->`. The form with a module, `rescue e in RpcError ->`, isn't supported in handlers: `e` is missing there.
+`rescue e in RpcError ->` takes only what the server function raised for the visitor; a clause `e ->` after it takes the rest.
 
 Two calls that run at the same time may finish in any order, and the last answer wins. Use [`call()`](#calling-urls-and-watching-progress) where only
 the newest one counts.
@@ -624,7 +625,9 @@ Put `permission="tasks.delete"` on an element or a component, and visitors witho
 The state of an island is in the page's source as JSON. So are the props and variables that its browser code reads, and no others:
 a prop that only the server uses stays there.
 
-A value that is read is sent whole, also when the code reads one key of it. Don't pass a user's row to an island; pass what it shows:
+Of a map, only the fields that the code reads by name are sent, and of the rows of a list the fields that the `fn` of an `Enum` function or
+a `for` reads. A value that is used as a whole (`json_encode(user)`, `row[column]`, a list in a handler) is sent whole. What only some
+visitors may see stays out of the page of the others: see [Branches for Some Visitors Only](#branches-for-some-visitors-only).
 
 ```elixir
 def Member(name, since) do
@@ -637,8 +640,7 @@ def Member(name, since) do
 end
 ```
 
-This page has `"props": {"since": "2024"}` in it. `name` is in markup that never changes, so the browser doesn't need it. With one `user`
-prop and `user["since"]`, the page would hold the whole row, with its email and its password hash.
+This page has `"props": {"since": "2024"}` in it. `name` is in markup that never changes, so the browser doesn't need it.
 
 The code of handlers, with the text in them, can be read by anyone. Secrets belong on the server.
 
@@ -660,10 +662,6 @@ An error in a handler or in a part of the page is reported in the console, with 
 
 | What you see | Why |
 | --- | --- |
-| A list or a block disappears after a click, with `rendering failed: TypeError: ... .render is not a function` in the console | A component (`<Row />`) is in markup that the browser renders again. Write the elements themselves there: see [Limits](limits.md#components-in-markup-that-changes) |
-| `undefined variable "format"` from a `format = fn ... end` in the body | A `fn` in the body exists in the browser only. Use a `defp` for markup |
-| `{...}` shows nothing | There is a syntax error in it, such as `{n + }`. Neither `lynx check` nor the server reports it |
-| `undefined function state/1` | `state()` has to stand alone: `x = state(...)`, not inside another expression |
+| `<Row> is in markup the browser renders again` | Components with state, and those of other files, can't be in markup that state chooses: see [What Can't Be Followed](#what-cant-be-followed) |
 | `Unknown Lyn component <Card>` | There is no such component, or there are two: use the full name |
 | `Duplicate attribute 'class' on <div>`, `Mismatched closing tag: expected </main>, got </div>` | The markup, at the line and column given |
-| The compiler never finishes | A handler takes a tuple or map apart: `{a, b} = pair`. Use `elem(pair, 0)` or `map["key"]` |

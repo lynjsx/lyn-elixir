@@ -2,58 +2,19 @@
 
 Lyn Elixir is a preview. This page says what it can't do yet, and what goes wrong in this version, with a way around each. Version 0.8.1.
 
-## Components in markup that changes
+## In markup that changes
 
-Markup that the browser renders again can't contain components. That is markup in an expression that reads state: the rows of a list in `state()`, or what an `if` on state shows. The server's HTML is right, and at the first change the block disappears,
-with this in the console:
-
-```text
-[Lyn] rendering failed: TypeError: e.render is not a function
-```
-
-Write the elements out in such places:
-
-```elixir
-# ui/pages/team.lynx
-def Avatar(name) do
-  <span class="avatar">{String.first(name)}</span>
-end
-
-def Team() do
-  people = state(["Ada", "Bo"])
-
-  <main>
-    <Avatar name="Lead" />
-    <ul>
-      {Enum.map(people, fn p -> <li key={p}><span class="avatar">{String.first(p)}</span> {p}</li> end)}
-    </ul>
-    <button onClick={fn -> people = people ++ ["Cy"] end}>Add</button>
-  </main>
-end
-```
-
-`<Avatar />` outside of the list is fine, and so are components in a list that doesn't come from state. A component can hold changing markup between its tags: `<Panel>{count}</Panel>` works.
+A component with state, or one from another file, can't be in markup that state chooses, and neither can `{children}`. It is a compile
+error, with ways around it: see [What Can't Be Followed](components.md#what-cant-be-followed).
 
 ## In the browser
 
-Handlers and changing expressions know a part of Elixir: see [Elixir in the Browser](browser-stdlib.md). Most of what is missing isn't reported when you compile:
-
-| In browser code | What happens |
-| --- | --- |
-| A function of `String`, `Enum`, `List` or `Map` that isn't listed there | It gives `nil` |
-| `for`, `with`, a sigil, a range, a pattern in `case`, a name that doesn't exist | An error in the console when it runs |
-| A call to the server inside `case`, to the right of `\|\|`, or in a nested `fn` | No script of that page runs |
-| Taking a value apart: `{a, b} = pair` | **The compiler doesn't finish**, nor does `lynx serve`. Stop it and change the line |
-| `rescue e in SomeError ->` | `e` isn't there |
-| A syntax error in `{...}`, also in static markup | The place stays empty |
-
-`onMount` can't return a function to clean up after itself.
+Handlers and changing expressions know a part of Elixir: see [Elixir in the Browser](browser-stdlib.md). What is missing is an error when you
+compile, with its line.
 
 ## Compiling
 
 - `lynx check` doesn't find misspelled variables and functions. `lynx cache` does.
-- Line numbers in errors of the Elixir compiler (`index.lynx:26:154`) count lines of the generated file in `.lyn-cache/compiled/`, not of yours.
-- Two functions or two components with the same name in one folder replace each other, without a warning. Calls from both pages go to the one that was loaded last.
 - A component has one definition, without patterns in its arguments and without `when`.
 - A `def` with `rescue` in its own body works as a function, but isn't a server function. Put `try` inside it.
 
@@ -92,10 +53,3 @@ Jobs, schedules, live data and permissions are in the database.
 | Pushing live data from Lyn's own server: browsers ask every one to eight seconds | [Mercure](live.md#more-than-one-server) |
 | Translations | Gettext, called from server code |
 | A VS Code extension | [A local one](editors.md#vs-code) |
-
-## Faults you may meet
-
-| Where | What | Around it |
-| --- | --- | --- |
-| Interactive components | `user["name"]` in browser code puts all of `user` in the page | [Pass single values](components.md#what-the-page-holds) |
-| `sprintf` in browser code | Wrong with more than one value | `number_format`, or put the text together |

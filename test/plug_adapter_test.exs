@@ -39,6 +39,10 @@ defmodule Lyn.PlugAdapterTest do
       "Hello " <> name
     end
 
+    def Hello() do
+      <p onClick={fn -> greet("x") end}>x</p>
+    end
+
     @route "/api/cookies"
     def cookies(request :: Request) do
       Lyn.Auth.Session.put("seen", true)

@@ -56,7 +56,7 @@ end
 ## Rules
 
 - `def Name(props)` with a capital is a component: `<Name prop={value} />`. `children` is what stands between the tags. Defaults: `size \\ "m"`.
-- A lowercase `def` is a server function. Handlers call it like a local function; there is no await. It is PUBLIC at /_lyn/rpc: add `@auth`, `@auth "ability"` or `@permission "key"`, and check ownership. `defp` is private.
+- A lowercase `def` is a server function. Handlers call it like a local function; there is no await. When browser code calls it, it is PUBLIC at /_lyn/rpc (others are unknown there): add `@auth`, `@auth "ability"` or `@permission "key"`, and check ownership. `defp` is private.
 - Write argument types (`id :: integer`, `string`, `float`, `boolean`, `list`, `map`, `string | nil`); calls with other types get 400.
 - Function and component names are unique per folder, not per file.
 - State: `x = state(initial)`, `x = context("name", default)`, `x = live("channel", server_function())`, `{data, status, error, loading, run, progress} = call("/url", method: "POST", lazy: true)`. Each on a line of its own at the top level of the component. Change it by assigning in a handler.
@@ -68,12 +68,11 @@ end
 
 ## In browser code (handlers, and expressions that read state)
 
-- Works: assignment, `if`/`unless`/`cond`, `case` on plain values, `try`/`rescue e ->`, `fn`, `&(&1 + 1)`, `|>`, `"#{x}"`, common `String`, `Enum`, `List`, `Map` functions (docs/browser-stdlib.md), `navigate("/path", reload: true)`, and browser globals such as `window`, `localStorage`, `setTimeout`.
-- NEVER take values apart in a handler (`{a, b} = x`, `%{"k" => v} = x`): the compiler hangs. Use `elem(x, 0)`, `x["k"]`.
-- NEVER call a server function inside `case`, to the right of `||`, or in a nested `fn` of a handler: the page's script breaks. Call it first, then use the result.
-- NEVER put a component (`<Row />`) in markup that depends on state: write its elements out.
-- No `for`, `with`, sigils, ranges, `[h | t]`, `when`, `&String.upcase/1`. Functions that aren't listed give nil without an error.
-- A value read in the browser is in the page in full: pass `name={user["name"]}`, not `user`.
+- Works: assignment, `if`/`unless`/`cond`/`case`/`with`/`for`, patterns, `when`, `try`/`rescue e ->`, `fn`, `&(&1 + 1)`, `|>`, `"#{x}"`, common `String`, `Enum`, `List`, `Map` functions (docs/browser-stdlib.md), `navigate("/path", reload: true)`, and browser globals such as `window`, `localStorage`, `setTimeout`. Anything else is a compile error with its line.
+- Values and markup chosen by state follow it: write `label = if n > 0, do: "a", else: "b"`. A branch can't change a name outside it.
+- A condition that reads no state is decided by the server, and what only its other branch reads isn't in the page. Literal text and the code of every branch are.
+- In markup that state chooses: only components of the same file, without state; no `{children}`. Otherwise hide the element around them: `<div hidden={not open}>`.
+- Of a map or a row, the fields read by name are in the page; a value used as a whole is there whole.
 
 ## Admin console and permissions
 

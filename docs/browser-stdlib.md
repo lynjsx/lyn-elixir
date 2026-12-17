@@ -18,8 +18,8 @@ def Index() do
 end
 ```
 
-> Only what is on this page works. Other functions don't give an error: `Enum.zip(a, b)` in a handler becomes `nil` without a word. If a
-> value is missing in the browser, check this list first. Anything that isn't here can be a [server function](components.md#server-functions).
+> What the browser doesn't have is an error when you compile: `The browser can't run Enum.zip/2`. Compute it in a
+> [server function](components.md#server-functions), or before it meets state: in an expression that reads no state, all of Elixir works.
 
 ## Syntax
 
@@ -29,8 +29,11 @@ end
 | Several statements | on lines of their own, or with `;` |
 | `if`, `unless`, with `else` | `if n > 0, do: "yes", else: "no"` |
 | `cond` | `cond do n > 9 -> "many"; true -> "few" end` |
-| `case` on plain values, with a name or `_` to catch the rest | `case n do 0 -> "none"; 1 -> "one"; _ -> "many" end` |
-| `try`, `rescue e ->`, `after` | around a call to the server |
+| `case` and `with`, with patterns and `when` | `case pair do {:ok, v} when v > 1 -> v; [first \| _] -> first; %{"id" => id} -> id; _ -> nil end` |
+| Taking values apart | `{a, b} = pair`, `%{"id" => id} = row`, `fn {item, i} -> ... end` |
+| `for`, with filters | `for x <- xs, x > 1, do: x * 2` |
+| Lists, ranges, word lists | `[item \| list]`, `1..3`, `~w(a b)` |
+| `try`, `rescue e ->`, `rescue e in RpcError ->`, `after` | around a call to the server |
 | Anonymous functions | `fn x -> x + 1 end`, `&(&1 + 1)`, `& &1["id"]` with up to three arguments |
 | Calling a named function | `save.()` |
 | Pipes and text with values in it | `name \|> String.trim()`, `"Hello, #{name}"` |
@@ -38,20 +41,17 @@ end
 | Reading maps and lists | `task["title"]`, `task.title` |
 | New maps | `%{"a" => 1}`, `%{task \| "done" => true}` |
 
-These don't work in browser code:
+A call to the server can stand anywhere in a handler. In the `fn` of `Enum.each`, `map` and `flat_map`, the next item waits for the answer to
+the last one; other `Enum` functions can't wait, which is a compile error.
+
+These are compile errors in browser code:
 
 | Doesn't work | Write |
 | --- | --- |
-| `{a, b} = pair`, `%{"id" => id} = row`, `[first \| rest] = list`. The compiler hangs on these | `elem(pair, 0)`, `row["id"]`, `List.first(list)` |
-| Patterns in the arguments of a `fn`: `fn {item, i} -> ... end` | `fn p -> elem(p, 0) end` |
-| Patterns and `when` in `case` | `cond` |
-| `[item \| list]` | `[item] ++ list` |
-| `for`, `with` | `Enum.map`, `Enum.filter`, nested `if` |
-| `rescue e in RpcError ->` | `rescue e ->` |
-| `&String.upcase/1` | `&String.upcase(&1)` |
-| Sigils such as `~r/a/` and `~s(a)`, ranges such as `1..3` | text in quotes, a list |
-| A call to the server, to a named handler (`save.()`) or to the function of a `call()`, when it stands inside `case`, to the right of `\|\|` or `or`, or in a `fn` of its own: `setTimeout(fn -> save.() end, 100)`, `Enum.each(ids, fn id -> remove(id) end)`. The whole page's script then fails with `Unexpected identifier` | Call it first and keep the result: `answer = save(text)`. Inside `if`, `cond` and `&&` it is fine. The function of a `call()` can be passed by its name: `setTimeout(search, 250)`. For a list, write a server function that takes the list |
-| `raise` | Set a state variable that holds the error |
+| `for` with `into:`, `reduce:` or `uniq:` | `Enum.reduce`, `Enum.uniq` |
+| Patterns on structs and binaries | a map, `String.slice` |
+| `~r/a/`, `=~`, `**` | `String.contains?`, a server function |
+| `try` in markup, `raise` | `try` in a handler; set a state variable that holds the error |
 
 ## String
 
@@ -85,6 +85,7 @@ These are in every `.lynx` file, on the server and in the browser:
 | Function | Example |
 | --- | --- |
 | `number_format(number, decimals, point, thousands)` | `number_format(1234.5, 2)` is `1,234.50` |
+| `sprintf(format, values)` | `sprintf("%s-%03d", ["a", 7])` is `a-007` |
 | `slugify(text)` | `slugify("Green Tea!")` is `green-tea` |
 | `humanize(text)` | `humanize("due_date")` is `Due Date` |
 | `json_encode(value)`, `json_decode(text)` | `json_decode` gives `nil` for text that isn't JSON |
@@ -92,7 +93,7 @@ These are in every `.lynx` file, on the server and in the browser:
 | `is_allowed(permission)` | See [Admin and Permissions](admin.md#permission-objects) |
 | `z_index(layer)` and its family | See [Shared State](context.md#layers-z_index) |
 
-Only on the server: `db`, `validate!`, `env`, `config`, `dispatch`, `job_progress`, `raw_html`, `sprintf`.
+Only on the server: `db`, `validate!`, `env`, `config`, `dispatch`, `job_progress`, `raw_html`.
 
 `URI.encode_www_form` and `URI.encode_query` make text fit for an address. `navigate()`, `Page.title()`, `Page.path()` and `Page.redirect()` work too: see
 [Pages](pages.md#navigation).
@@ -133,14 +134,12 @@ The functions above give what Elixir gives, except for these:
 | Expression | Elixir | Browser |
 | --- | --- | --- |
 | `to_string(1.0)`, `"#{1.0}"` | `1.0` | `1`. JavaScript has one kind of number, so `is_integer(1.0)` is `true`. Use `number_format` |
-| `[1] == [1]`, or two maps | `true` | `false`: lists and maps are equal only to themselves. Compare their ids |
 | `%{a: 1}["a"]` | `nil` | `1`: keys are always text in the browser |
 | `Map.keys(map)` | sorted | in the order they were added |
 | `String.contains?(text, ["a", "b"])` | `true` if one fits | looks for `a,b`. `starts_with?` and `ends_with?` do take a list |
 | `String.split(text, ",", trim: true)`, `String.replace(a, b, c, global: false)` | | options are ignored |
 | `String.to_integer("x")` | raises | not a number (`NaN`) |
 | `Enum.min([])`, `Enum.max([])` | raises | `nil` |
-| `nil && x` | `nil` | `false` |
 | `URI.encode_www_form("a b")` | `a+b` | `a%20b`. Servers read both the same |
 
 If two such values meet, the page shows the server's text first, and the browser's after the first change.

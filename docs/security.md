@@ -4,10 +4,10 @@ What Lyn does by itself, and what is left to you.
 
 ## Left to you
 
-1. **Guard every server function.** Each `def` in a `.lynx` file can be called by anyone, with any arguments. Put `@auth` or `@permission` above it, and check that the row it works on belongs to the visitor. Use `defp` for the rest. See [Server functions](components.md#server-functions).
+1. **Guard every server function that browser code calls.** Those can be called by anyone, with any arguments, also by who was never shown the button. Put `@auth` or `@permission` above it, and check that the row it works on belongs to the visitor. A `def` that no component calls in the browser doesn't answer at `/_lyn/rpc`. See [Server functions](components.md#server-functions).
 2. **Say who may open the admin console**, with `ability` or a password of its own. See [Admin](admin.md#in-production).
 3. **Functions marked `@admin` are closed to everyone else**, unless you add `public: true`. One that has `@auth` or `@permission` is open to whom these let through.
-4. **Don't pass whole rows to interactive components.** A value that browser code reads is in the page in full, so `user["name"]` sends all of `user`. See [What the page holds](components.md#what-the-page-holds).
+4. **Know what the page holds.** Of a value that browser code reads, the page has the fields it reads by name, for visitors who can come to see them. Used as a whole, it is there as a whole. See [What the page holds](components.md#what-the-page-holds).
 5. **Set `LYN_ENV=production` and a random `APP_KEY`** of 32 bytes or more.
 6. **Use HTTPS**, through a reverse proxy, and tell Lyn about it with `LYN_TRUSTED_PROXIES`.
 

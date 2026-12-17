@@ -75,6 +75,7 @@ defmodule Lyn.AdminAccessTest do
         guarded()
         finance()
         not_an_admin_function()
+        status_page()
         ordinary()
       end}>x</p>
     end
