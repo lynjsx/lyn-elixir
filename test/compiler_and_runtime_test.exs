@@ -201,6 +201,11 @@ defmodule Lyn.CompilerAndRuntimeTest do
       def add_nums(a :: integer, b :: integer \\\\ 10) do
         a + b
       end
+
+      def Sum() do
+        n = state(0)
+        <button onClick={fn -> n = add_nums(n) end}>{n}</button>
+      end
       """
 
       FileCompiler.compile_and_load!(src, file: "rpc_math.lynx", namespace: "MathRpc")

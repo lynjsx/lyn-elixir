@@ -7,7 +7,7 @@
 
 ## Component Syntax
 
-PascalCase `def Name(props...)` defines a JSX component; lowercase `def fn_name(args...)` defines a server function (automatically callable via RPC):
+PascalCase `def Name(props...)` defines a JSX component; lowercase `def fn_name(args...)` defines a server function. The browser can call it over RPC when the code of some component does, in an event handler, in markup that follows state, or through `live()` or `call()`; any other function is out of reach from outside:
 
 ```elixir
 def Counter(label \\ "Clicks", step \\ 1) do
@@ -118,8 +118,8 @@ What it doesn't cover:
 
 - The code of every branch, with the text written in it, is in the page's JavaScript. A secret doesn't belong in it as a
   literal: pass it as data.
-- It is about what the page holds. A server function can be called by anyone who can load the page: check permissions in
-  it (see [Auth & Middleware](auth-and-middleware.md)).
+- It is about what the page holds. A server function that some component calls in the browser can be called by anyone,
+  whether or not the server showed them that component: check permissions in it (see [Auth & Middleware](auth-and-middleware.md)).
 - What `state()`, `context()` and `live()` start with is always sent, whichever branch reads it. So give them data the
   visitor may have: `rows = state(if is_admin, do: load_rows(), else: [])`.
 - What an event handler reads is sent to every page that can come to show its element: conditions on state inside the

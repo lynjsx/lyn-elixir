@@ -16,7 +16,7 @@
 ## `.lynx` Component & Server Function Rules
 
 - PascalCase `def Name(...)` or `defcomponent Name(...)` (or `@component def ...`) defines a **Component**, rendered as `<Name prop={...} />`.
-- Lowercase `def fn_name(arg :: type)` defines a **Server Function** (callable directly from event handlers with auto-`async`/`await` RPC) or a JSON/multipart endpoint when annotated with `@route "/api/..."`.
+- Lowercase `def fn_name(arg :: type)` defines a **Server Function** (callable directly from event handlers with auto-`async`/`await` RPC; only functions that browser code calls answer at `/_lyn/rpc`, so guard those with `@auth`/`@permission`) or a JSON/multipart endpoint when annotated with `@route "/api/..."`.
 - Declarative attributes: `@route`, `@auth`, `@rate_limit`, `@middleware`, `@permission`, `@admin`, `@service`.
 - Reactivity primitives: `state(init)`, `context("key", default)`, `live(init)` / `live("ch", init)`, `{data, status, error, loading, run, progress} = call(url_or_fn, opts)`.
 - Browser-compiled Elixir stdlib: `String.*`, `Enum.*`, `List.*`, `Map.*`, `Integer.to_string`, `Float.round`, `|>`, `"#{...}"`, `if`/`unless`/`case`/`cond`/`try`, `navigate()`, `Page.*`, `is_allowed()`, `z_index*()`.

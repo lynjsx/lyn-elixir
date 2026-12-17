@@ -243,7 +243,7 @@ defmodule Lyn.Dev.Studio do
           "function" => f.fqn,
           "path" => f.file,
           "line" => f.line,
-          "callers" => [],
+          "callers" => ServerRegistry.callers(f),
           "params" => Enum.map(f.params || [], &%{"name" => &1.name, "type" => to_string(&1.type || "any"), "optional" => &1.optional}),
           "attributes" => Attributes.describe(f)
         }
@@ -268,7 +268,7 @@ defmodule Lyn.Dev.Studio do
           attrs = Attributes.describe(r.function)
           %{"kind" => "endpoint", "method" => r.method, "path" => r.path, "target" => r.function.fqn, "attributes" => attrs, "protected" => r.function.auth != nil or r.function.permissions != []}
         end) ++
-        Enum.map(ServerRegistry.all(), fn f ->
+        Enum.map(Enum.filter(ServerRegistry.all(), &ServerRegistry.callable?/1), fn f ->
           attrs = Attributes.describe(f)
           %{"kind" => "rpc", "method" => "POST", "path" => "/_lyn/rpc", "target" => f.fqn, "attributes" => attrs, "protected" => f.auth != nil or f.permissions != []}
         end)

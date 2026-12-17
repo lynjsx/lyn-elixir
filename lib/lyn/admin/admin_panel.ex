@@ -659,10 +659,10 @@ defmodule Lyn.Admin.AdminPanel do
             [build_discovered_item("admin_rpc:#{fn_meta.fqn}", "admin_rpc", fn_meta, adm, "POST", "/_lyn/rpc", "attribute")]
 
           panel.auto_discover and convention_admin?(fn_meta, nil) ->
-            [build_discovered_item("rpc:#{fn_meta.fqn}", "rpc", fn_meta, %{}, "POST", "/_lyn/rpc", "convention")]
+            [build_discovered_item("rpc:#{fn_meta.fqn}", rpc_kind(fn_meta), fn_meta, %{}, "POST", "/_lyn/rpc", "convention")]
 
           panel.include_all ->
-            [build_discovered_item("rpc:#{fn_meta.fqn}", "rpc", fn_meta, %{}, "POST", "/_lyn/rpc", "all")]
+            [build_discovered_item("rpc:#{fn_meta.fqn}", rpc_kind(fn_meta), fn_meta, %{}, "POST", "/_lyn/rpc", "all")]
 
           true ->
             []
@@ -723,6 +723,9 @@ defmodule Lyn.Admin.AdminPanel do
 
     {groups, items}
   end
+
+  # A function no page calls isn't open to RPC: the console runs it itself, as it does what is marked @admin
+  defp rpc_kind(fn_meta), do: if(ServerRegistry.callable?(fn_meta), do: "rpc", else: "admin_rpc")
 
   defp convention_admin?(fn_meta, path) do
     (is_binary(path) and (String.contains?(path, "/admin") or String.contains?(path, "/api/admin"))) or

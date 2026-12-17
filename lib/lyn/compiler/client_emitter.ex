@@ -907,9 +907,9 @@ defmodule Lyn.Compiler.ClientEmitter do
 
         if env.mode == :handler do
           Process.put(:lyn_ce_async, true)
-          "(await window.__lyn.callServer(#{JSON.encode!(fqn)}, [#{a_js}]))"
+          "(await window.__lyn.callServer(#{server_call(fqn, args)}, [#{a_js}]))"
         else
-          "window.__lyn.serverValue(#{JSON.encode!(fqn)}, [#{a_js}], #{JSON.encode!(fqn)})"
+          "window.__lyn.serverValue(#{server_call(fqn, args)}, [#{a_js}], #{JSON.encode!(fqn)})"
         end
 
       MapSet.member?(@js_globals, fname) ->
@@ -1089,9 +1089,9 @@ defmodule Lyn.Compiler.ClientEmitter do
 
       if env.mode == :handler do
         Process.put(:lyn_ce_async, true)
-        "(await window.__lyn.callServer(#{JSON.encode!(fqn)}, [#{a_js}]))"
+        "(await window.__lyn.callServer(#{server_call(fqn, args)}, [#{a_js}]))"
       else
-        "window.__lyn.serverValue(#{JSON.encode!(fqn)}, [#{a_js}], #{JSON.encode!(fqn)})"
+        "window.__lyn.serverValue(#{server_call(fqn, args)}, [#{a_js}], #{JSON.encode!(fqn)})"
       end
     end
   end
@@ -1117,6 +1117,15 @@ defmodule Lyn.Compiler.ClientEmitter do
   end
 
   defp async_fn?(js), do: String.starts_with?(js, "(async (")
+
+  # Which server functions the code calls, and with how many arguments: those are open to RPC (see ServerRegistry)
+  defp server_call(fqn, args) do
+    Process.put(:lyn_ce_calls, [{fqn, length(args)} | Process.get(:lyn_ce_calls, [])])
+    JSON.encode!(fqn)
+  end
+
+  def reset_server_calls, do: Process.put(:lyn_ce_calls, [])
+  def server_calls, do: Process.get(:lyn_ce_calls, [])
 
   defp emit_navigate([url_ast], env) do
     "window.__lyn.navigate(#{emit_ast(url_ast, env)})"

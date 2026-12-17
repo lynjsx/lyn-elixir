@@ -8,6 +8,7 @@ defmodule Lyn.Compiler.CompiledFile do
             js_code: "",
             components: [],
             server_functions: [],
+            calls: [],
             endpoints: [],
             pages: [],
             permissions: [],
@@ -79,6 +80,8 @@ defmodule Lyn.Compiler.FileCompiler do
     }
 
     # 6. Compile each declaration
+    ClientEmitter.reset_server_calls()
+
     compiled_decls =
       Enum.map(decls, fn decl ->
         case decl.kind do
@@ -91,16 +94,18 @@ defmodule Lyn.Compiler.FileCompiler do
     functions = Enum.filter(compiled_decls, &(&1.kind == :function))
 
     # 7. Emit runnable Elixir module source
-    elixir_code = emit_elixir_module(actual_mod, actual_ns, file, preamble_asts, components, functions)
-
     js_code =
       components
       |> Enum.map(& &1.js)
       |> Enum.reject(&(&1 == ""))
       |> Enum.join("\n")
 
+    calls = browser_calls(js_code, components)
+    elixir_code = emit_elixir_module(actual_mod, actual_ns, file, preamble_asts, components, functions, calls)
+
     %CompiledFile{
       file: file,
+      calls: calls,
       module_name: actual_mod,
       namespace: actual_ns,
       elixir_code: elixir_code,
@@ -757,7 +762,8 @@ defmodule Lyn.Compiler.FileCompiler do
       line: decl.line
     }
 
-    %{kind: :component, elixir_fn: elixir_fn, js: js_code, debug_js: debug_js, meta: meta}
+    live_calls = for %{rpc_fqn: fqn, rpc_args: args} when is_binary(fqn) <- lives, do: {fqn, length(args)}
+    %{kind: :component, elixir_fn: elixir_fn, js: js_code, debug_js: debug_js, live_calls: live_calls, meta: meta}
   end
 
   # JavaScript for an expression the browser computes, read when `guard` holds
@@ -1272,7 +1278,19 @@ defmodule Lyn.Compiler.FileCompiler do
     "(if Lyn.Permissions.allowed?(#{pcode}), do: #{code}, else: Lyn.Runtime.RawHtml.new(\"\"))"
   end
 
-  defp emit_elixir_module(mod_name, _ns, _file, preambles, components, functions) do
+  # The server functions the emitted JavaScript calls, and those live() reads again. Only these are open to RPC, so they
+  # are read from the code itself. (In a string of the code, the quote after the parenthesis is escaped.)
+  defp browser_calls(js_code, components) do
+    in_code =
+      ~r/window\.__lyn\.(?:callServer|serverValue)\(("(?:[^"\\]|\\.)*")/
+      |> Regex.scan(js_code)
+      |> MapSet.new(fn [_, name] -> JSON.decode!(name) end)
+
+    called = Enum.filter(ClientEmitter.server_calls(), fn {name, _} -> name in in_code end)
+    (called ++ Enum.flat_map(components, & &1.live_calls)) |> Enum.uniq() |> Enum.sort()
+  end
+
+  defp emit_elixir_module(mod_name, _ns, file, preambles, components, functions, calls) do
     preamble_code =
       Enum.map_join(preambles, "\n  ", fn
         {f, m, _} = ast when f != :alias and is_list(m) -> "lyn_at_line(#{m[:line] || 1}, #{Macro.to_string(ast)})"
@@ -1351,6 +1369,7 @@ defmodule Lyn.Compiler.FileCompiler do
       def __lyn_register__ do
         #{comp_regs}
         #{fn_regs}
+        Lyn.Runtime.ServerRegistry.register_calls(__MODULE__, #{full_inspect(file)}, #{full_inspect(calls)})
         :ok
       end
     end
