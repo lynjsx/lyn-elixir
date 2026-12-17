@@ -66,7 +66,7 @@ defmodule Lyn.Validation.Validator do
             {vacc, eacc}
 
           true ->
-            vacc = if present?, do: set_by_dot(vacc, target, value), else: vacc
+            vacc = if present?, do: set_by_dot(vacc, target, value, data_str), else: vacc
 
             cond do
               is_nullable and (is_nil(value) or value == "") ->
@@ -84,6 +84,7 @@ defmodule Lyn.Validation.Validator do
         end
       end)
     end)
+    |> then(fn {validated, errors} -> {finish(validated), errors} end)
   end
 
   defp run_rules([], _target, _field, _present?, _value, _data, _is_num, _is_arr, _msgs, eacc), do: eacc
@@ -689,20 +690,40 @@ defmodule Lyn.Validation.Validator do
 
   defp do_get_dot(_, _), do: {false, nil}
 
-  defp set_by_dot(map, path, value) do
-    segments = String.split(path, ".")
-    do_set_dot(map, segments, value)
+  # Puts a checked value where it was in the data. Lists are collected as {:list, items by index, the list} until all
+  # values are in, see finish/1. Under a value that was taken whole, everything is there already.
+  defp set_by_dot(map, path, value, data) do
+    do_set_dot(map, String.split(path, "."), value, data)
   end
 
-  defp do_set_dot(map, [last], value) do
-    base = if is_map(map), do: map, else: %{}
-    Map.put(base, last, value)
+  defp do_set_dot(_acc, [], value, _data), do: value
+  defp do_set_dot(acc, _segments, _value, _data) when is_list(acc), do: acc
+
+  defp do_set_dot(acc, [seg | rest], value, data) when is_list(data) do
+    index = String.to_integer(seg)
+    {:list, items, _} = acc || {:list, %{}, data}
+    {:list, Map.put(items, index, do_set_dot(Map.get(items, index), rest, value, Enum.at(data, index))), data}
   end
 
-  defp do_set_dot(map, [head | rest], value) do
-    base = if is_map(map), do: map, else: %{}
-    Map.put(base, head, do_set_dot(Map.get(base, head), rest, value))
+  defp do_set_dot(acc, [seg | rest], value, data) do
+    base = if is_map(acc), do: acc, else: %{}
+    Map.put(base, seg, do_set_dot(Map.get(base, seg), rest, value, Map.get(data, seg)))
   end
+
+  # An item without a checked value keeps its place in the list, empty
+  defp finish({:list, items, data}) do
+    for {item, index} <- Enum.with_index(data) do
+      case Map.fetch(items, index) do
+        {:ok, value} -> finish(value)
+        :error when is_map(item) -> %{}
+        :error when is_list(item) -> []
+        :error -> nil
+      end
+    end
+  end
+
+  defp finish(map) when is_map(map) and not is_struct(map), do: Map.new(map, fn {k, v} -> {k, finish(v)} end)
+  defp finish(other), do: other
 
   defp add_error(errors, field, msg) do
     Map.update(errors, field, [msg], fn list -> list ++ [msg] end)

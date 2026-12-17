@@ -228,8 +228,7 @@ def book(day :: string) do
 end
 ```
 
-Check inside lists with `*`: `"items.*.sku" => "required|string"`. In the returned data such a list is a map with the keys `"0"`, `"1"` and so on: go on with the
-original list, or rules for the whole `"items"`.
+Check inside lists with `*`: `"items.*.sku" => "required|string"`. You get the list back with only the checked keys of each item. With a rule for the list itself as well (`"items" => "required|array"`), you get all of it, unchecked keys included.
 
 `Validator.check(data, rules)` gives `{clean, errors}` without raising.
 
