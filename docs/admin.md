@@ -64,7 +64,7 @@ Words such as `active`, `pending` and `failed` get a color in tables.
 | `fields` | | Settings for single arguments, see below |
 | `confirm` | none | A question to ask first |
 | `danger` | `true` when the name has `delete`, `purge`, `reset` or `drop` in it | Makes the button red |
-| `submit_label` | none | The text on the button. **Set it for forms and actions**: without it, the button is empty |
+| `submit_label` | By type: `Submit`, `Run Action`, `Import CSV` | The text on the button |
 | `auto_load` | By type | Whether to load when the tab opens |
 | `ability` | That of `@auth` | Who, of those in the console, sees the panel and may use it |
 | `public` | `false` | `true`: anyone may call the function, also without the console |
@@ -81,10 +81,10 @@ Each argument becomes a field: a checkbox for `boolean`, a number field for `int
        title: "New order",
        submit_label: "Create",
        fields: %{
-         "status" => %{"type" => "select", "options" => [%{"value" => "open", "label" => "Open"}, %{"value" => "paid", "label" => "Paid"}]},
-         "total" => %{"type" => "number", "help" => "In euros"}
+         "status" => %{"options" => ["open", "paid"]},
+         "total" => %{"help" => "In euros", "min" => 1}
        }
-def create_order(customer :: string, total, status :: string \\ "open") do
+def create_order(customer :: string, total :: float, status :: string \\ "open") do
   clean =
     validate!(%{"customer" => customer, "total" => total, "status" => status}, %{
       "customer" => "required|max:80",
@@ -96,10 +96,8 @@ def create_order(customer :: string, total, status :: string \\ "open") do
 end
 ```
 
-A setting in `fields` can be `type`, `label`, `help`, `placeholder`, `required`, `default` and `options`. `options` needs `value` and `label`, as above.
-
-> **Numbers arrive as text.** The console sends `"5"`, and an argument with the type `integer` or `float` refuses it: `Argument 'total' must be a float`. Leave the type out, as with `total` above, set the field to `number`, and check it with
-> `numeric` or `integer` in `validate!`.
+A setting in `fields` can be `type`, `label`, `help`, `placeholder`, `required`, `default`, `options`, `min`, `max`, `step` and `rows`. `options` makes a choice of the field. It takes a list (`["open", "paid"]`), a map of value to label
+(`%{"de" => "Germany"}`), or a list of maps with `value` and `label`, which keeps its order.
 
 ### Import a CSV file
 
@@ -125,14 +123,16 @@ have them.
 
 ### Endpoints
 
-`@admin` works on functions with `@route` as well. The console then calls the address itself. Addresses with a part such as `{id}` don't work there: take the id as an ordinary argument, as in `/api/admin/orders/delete?id=5`.
+`@admin` works on functions with `@route` as well. The console then calls the address itself. Parts such as `{id}` are fields of the form, and go into the address.
 
 ### Found without `@admin`
 
 Endpoints whose address contains `/admin`, and those whose guard is an ability with `admin` in its name, show up by themselves, with a type and a tab guessed from their names. `@admin hidden: true` keeps one out, and `auto_discover: false` turns it off for
 all.
 
-Functions without an address are found in the same way, for example one named `admin_ping`, but the console can't run them without `@admin`: `Missing 'fn' in RPC payload`.
+Functions without an address are found in the same way, for example one named `admin_ping`.
+
+Being found this way doesn't close a function: only `@admin` or a guard does. Look through the tabs for functions that show no ability.
 
 ## Functions outside of `.lynx` files
 
@@ -148,13 +148,13 @@ Admin.register("clear_reports", fn args -> %{"removed" => MyApp.Reports.clear(ar
   confirm: "Remove them now?",
   danger: true,
   submit_label: "Clear",
-  params: [
-    %{"name" => "older_than", "label" => "Older than (days)", "input" => "number", "required" => true, "default" => 30}
+  fields: [
+    {"older_than", %{"type" => "number", "label" => "Older than (days)", "required" => true, "default" => 30}}
   ]
 )
 ```
 
-The function takes nothing, the arguments as a map, or the arguments and the request. It takes the options of `@admin`, with `type` as text, and `params` for its fields.
+The function takes nothing, the arguments as a map, or the arguments and the request. It takes the options of `@admin`. `fields` names its arguments, as the function itself can't: a list of pairs keeps their order.
 
 ## Tabs
 
@@ -307,9 +307,4 @@ Lyn.Permissions.resolve_using(fn user -> if user, do: MyApp.Directory.permission
 | --- | --- |
 | `Forbidden` in a panel, though you are in | The function has `@auth "admin"`, and no gate or permission named `admin` says yes. A `role` column alone isn't enough |
 | `Forbidden: only for the admin console` | A page of your app calls a function marked `@admin`. Give it a guard of its own, or `public: true` |
-| `Request failed (HTTP 405)` or 404 for an endpoint | Its address has a part in braces |
-| `Argument 'total' must be a float` | Leave out the types of number arguments, see [Forms](#forms) |
-| A button without text | Set `submit_label` |
-| `undefined` and `NaN` on the overview | The console's own counters. Panels aren't affected |
 | `Admin Console is fail-closed in production without configured authentication` | Pass `ability`, `guard` or `authenticate` |
-| The examples on the console's Docs tab look like PHP | Some still are. Go by this page |

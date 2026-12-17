@@ -71,6 +71,22 @@ defmodule Lyn.DocsTest do
     end
   end
 
+  test "the Elixir examples on the admin console's own Docs tab work" do
+    page = File.read!(Path.join(@root, "priv/admin_main.html"))
+    blocks = Regex.scan(~r/docCodeBlock\(`(.*?)`\)/s, page, capture: :all_but_first) |> List.flatten()
+    assert length(blocks) > 12
+
+    for {block, i} <- Enum.with_index(blocks, 1) do
+      # As JavaScript reads the template: a backslash is written twice
+      code = String.replace(block, "\\\\", "\\")
+      where = "priv/admin_main.html, example #{i}"
+      quoted = if lynx_file?(code), do: compile_lynx!(code, where), else: parse_snippet!(code, where)
+      assert unknown_calls(quoted) == [], "#{where} calls functions that don't exist: #{inspect(unknown_calls(quoted))}"
+    end
+
+    for word <- ["Admin::", "Auth::", "$app", "#[", "PHP ", "@admin("], do: refute(page =~ word, "PHP on the console's page: #{word}")
+  end
+
   test "the JSON in the guides parses" do
     for path <- @guides, {code, line} <- blocks(path, "json") do
       assert match?({:ok, _}, JSON.decode(code)), "#{path}:#{line} isn't valid JSON"

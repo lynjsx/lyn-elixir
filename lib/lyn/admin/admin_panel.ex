@@ -110,7 +110,8 @@ defmodule Lyn.Admin.AdminPanel do
             auto_discover: true,
             include_all: false,
             allowed_hosts: [],
-            has_studio: false
+            has_studio: false,
+            rpc_path: "/_lyn/rpc"
 
   def new(%Project{} = project, opts \\ []) do
     %__MODULE__{
@@ -125,7 +126,8 @@ defmodule Lyn.Admin.AdminPanel do
       auto_discover: Keyword.get(opts, :auto_discover, true),
       include_all: !!Keyword.get(opts, :include_all, false),
       allowed_hosts: Keyword.get(opts, :allowed_hosts, []),
-      has_studio: !!Keyword.get(opts, :has_studio, false)
+      has_studio: !!Keyword.get(opts, :has_studio, false),
+      rpc_path: Keyword.get(opts, :rpc_path, "/_lyn/rpc")
     }
   end
 
@@ -570,10 +572,26 @@ defmodule Lyn.Admin.AdminPanel do
       "title" => panel.title,
       "prefix" => panel.prefix,
       "user" => access.user,
+      "framework" => "lyn-elixir",
+      # The name is the shared page's; the version of the language is meant
+      "phpVersion" => System.version(),
+      "rpcPath" => panel.rpc_path,
+      "studioUrl" => if(panel.has_studio, do: Studio.prefix()),
+      "mode" => if(ungated?(panel), do: "dev-loopback", else: "guarded"),
+      "loggedIn" => access.user != nil,
+      "loginAvailable" => panel.authenticate != nil or has_env_credentials?() or users_table?(),
       "hasStudio" => panel.has_studio,
       "groups" => groups,
       "items" => items,
-      "counts" => %{"groups" => length(groups), "items" => length(items)},
+      "counts" => %{
+        "items" => length(items),
+        "total" => length(items),
+        "groups" => length(groups),
+        "endpoints" => Enum.count(items, &(&1["kind"] == "endpoint")),
+        "rpcs" => Enum.count(items, &(&1["kind"] == "rpc")),
+        "adminRpcs" => Enum.count(items, &(&1["kind"] == "admin_rpc")),
+        "byType" => Enum.frequencies_by(items, & &1["type"])
+      },
       "rbacSummary" => %{
         "dbAvailable" => Db.has_connection?(),
         "permissions" => length(perms_list),
@@ -828,13 +846,13 @@ defmodule Lyn.Admin.AdminPanel do
             []
 
           is_map(adm) ->
-            [build_discovered_item("endpoint:#{ep.method}:#{ep.path}", "endpoint", fn_meta, adm, ep.method, ep.path, "attribute")]
+            [build_discovered_item(panel.project.root, "endpoint:#{ep.method}:#{ep.path}", "endpoint", fn_meta, adm, ep.method, ep.path, "attribute")]
 
           panel.auto_discover and convention_admin?(fn_meta, ep.path) ->
-            [build_discovered_item("endpoint:#{ep.method}:#{ep.path}", "endpoint", fn_meta, %{}, ep.method, ep.path, "convention")]
+            [build_discovered_item(panel.project.root, "endpoint:#{ep.method}:#{ep.path}", "endpoint", fn_meta, %{}, ep.method, ep.path, "convention")]
 
           panel.include_all ->
-            [build_discovered_item("endpoint:#{ep.method}:#{ep.path}", "endpoint", fn_meta, %{}, ep.method, ep.path, "all")]
+            [build_discovered_item(panel.project.root, "endpoint:#{ep.method}:#{ep.path}", "endpoint", fn_meta, %{}, ep.method, ep.path, "all")]
 
           true ->
             []
@@ -852,13 +870,13 @@ defmodule Lyn.Admin.AdminPanel do
             []
 
           is_map(adm) ->
-            [build_discovered_item("admin_rpc:#{fn_meta.fqn}", "admin_rpc", fn_meta, adm, "POST", "/_lyn/rpc", "attribute")]
+            [build_discovered_item(panel.project.root, "admin_rpc:#{fn_meta.fqn}", "admin_rpc", fn_meta, adm, "POST", "/_lyn/rpc", "attribute")]
 
           panel.auto_discover and convention_admin?(fn_meta, nil) ->
-            [build_discovered_item("rpc:#{fn_meta.fqn}", "rpc", fn_meta, %{}, "POST", "/_lyn/rpc", "convention")]
+            [build_discovered_item(panel.project.root, "rpc:#{fn_meta.fqn}", "rpc", fn_meta, %{}, "POST", "/_lyn/rpc", "convention")]
 
           panel.include_all ->
-            [build_discovered_item("rpc:#{fn_meta.fqn}", "rpc", fn_meta, %{}, "POST", "/_lyn/rpc", "all")]
+            [build_discovered_item(panel.project.root, "rpc:#{fn_meta.fqn}", "rpc", fn_meta, %{}, "POST", "/_lyn/rpc", "all")]
 
           true ->
             []
@@ -884,13 +902,16 @@ defmodule Lyn.Admin.AdminPanel do
           "icon" => e.icon,
           "order" => e.order,
           "ability" => e.ability,
-          "fields" => e.fields,
+          "fn" => e.raw_id,
+          "source" => "bootstrap",
+          "placeholders" => [],
+          "hasUpload" => false,
           "columns" => e.columns,
           "confirm" => e.confirm,
           "danger" => e.danger,
           "autoLoad" => auto_load,
-          "submitLabel" => e.submit_label,
-          "params" => e.params,
+          "submitLabel" => submit_label(e.submit_label, e.type),
+          "params" => registered_params(e),
           "method" => "POST",
           "path" => "#{panel.prefix}/api/invoke"
         }
@@ -930,7 +951,7 @@ defmodule Lyn.Admin.AdminPanel do
       (fn_meta.auth != nil and is_binary(fn_meta.auth.ability) and String.contains?(String.downcase(fn_meta.auth.ability), "admin"))
   end
 
-  defp build_discovered_item(id, kind, fn_meta, adm, method, path, discovery) do
+  defp build_discovered_item(root, id, kind, fn_meta, adm, method, path, discovery) do
     group = Map.get(adm, :group) || infer_group_name(fn_meta, path)
     type = (Map.get(adm, :type) || infer_panel_type(fn_meta, method)) |> to_string()
     title = Map.get(adm, :title) || Lyn.Runtime.Helpers.humanize(String.replace_prefix(fn_meta.name, "admin_", ""))
@@ -959,61 +980,150 @@ defmodule Lyn.Admin.AdminPanel do
       "confirm" => Map.get(adm, :confirm),
       "danger" => !!Map.get(adm, :danger, String.contains?(fn_meta.name, ["delete", "purge", "reset", "drop"])),
       "autoLoad" => auto_load,
-      "submitLabel" => Map.get(adm, :submit_label),
+      "submitLabel" => submit_label(Map.get(adm, :submit_label), type),
+      "fn" => fn_meta.fqn,
+      "source" => "#{Path.relative_to(to_string(fn_meta.file), root)}:#{fn_meta.line}",
+      "placeholders" => placeholders(path),
+      "hasUpload" => Enum.any?(params, &(&1["source"] == "file")),
       "params" => params
     }
   end
 
+  defp submit_label(text, _type) when is_binary(text) and text != "", do: text
+  defp submit_label(_, type) when type in ["table", "log"], do: "Load"
+  defp submit_label(_, type) when type in ["stats", "chart", "detail"], do: "Fetch"
+  defp submit_label(_, "form"), do: "Submit"
+  defp submit_label(_, "action"), do: "Run Action"
+  defp submit_label(_, "import"), do: "Import CSV"
+  defp submit_label(_, _), do: "Execute"
+
+  defp placeholders(nil), do: []
+  defp placeholders(path), do: Regex.scan(~r/\{([A-Za-z_][A-Za-z0-9_]*)\}/, path, capture: :all_but_first) |> List.flatten()
+
+  # The fields of a function: from its arguments, each with what `fields:` says about it
   defp extract_params(params, field_overrides, path, method) do
-    overrides =
-      if is_map(field_overrides) do
-        Map.new(field_overrides, fn {k, v} -> {to_string(k), v} end)
-      else
-        %{}
-      end
+    overrides = field_overrides |> named_fields() |> Map.new()
+    in_path = placeholders(path)
 
     params
     |> Enum.reject(&(to_string(&1.type) in ["Request", "Lyn.Http.Request"]))
     |> Enum.map(fn p ->
-      ov = Map.get(overrides, p.name, %{})
-      is_file = to_string(p.type) in ["UploadedFile", "Lyn.Http.UploadedFile"]
-      in_path = is_binary(path) and (String.contains?(path, "{#{p.name}}") or String.contains?(path, ":#{p.name}"))
-
-      input =
-        Map.get(ov, :type) || Map.get(ov, "type") ||
-          cond do
-            is_file -> "file"
-            p.type in [:bool, :boolean] -> "checkbox"
-            p.type in [:int, :integer, :float, :number] -> "number"
-            p.type in [:list, :array, :map] -> "json"
-            String.contains?(p.name, ["password", "secret", "token"]) -> "password"
-            String.contains?(p.name, "email") -> "email"
-            String.contains?(p.name, ["body", "content", "description", "sql", "csv", "json", "markdown"]) -> "textarea"
-            true -> "text"
-          end
+      file? = to_string(p.type) in ["UploadedFile", "Lyn.Http.UploadedFile"]
 
       source =
         cond do
-          in_path -> "path"
-          is_file -> "file"
+          p.name in in_path -> "path"
+          file? -> "file"
           method in ["POST", "PUT", "PATCH"] -> "body"
           method in ["GET", "DELETE"] -> "query"
           true -> "arg"
         end
 
-      %{
-        "name" => p.name,
-        "label" => Map.get(ov, :label) || Map.get(ov, "label") || Lyn.Runtime.Helpers.humanize(p.name),
-        "input" => to_string(input),
-        "type" => to_string(p.type || "any"),
-        "source" => source,
-        "required" => Map.get(ov, :required, not p.optional),
-        "default" => Map.get(ov, :default, p.default),
-        "options" => Map.get(ov, :options) || Map.get(ov, "options"),
-        "placeholder" => Map.get(ov, :placeholder) || Map.get(ov, "placeholder"),
-        "help" => Map.get(ov, :help) || Map.get(ov, "help")
-      }
+      # Without a type anything goes, also nothing; for the form it is a field like any other
+      nullable? = p.nullable and p.type != nil
+
+      describe_param(p.name, Map.get(overrides, p.name, %{}), %{
+        type: p.type,
+        input: if(file?, do: "file", else: infer_input(p.name, p.type)),
+        source: source,
+        nullable: nullable?,
+        required: not p.optional and not nullable?,
+        default: p.default
+      })
     end)
+  end
+
+  # A registered function doesn't say what it takes: `params:` does, or `fields:` with the names
+  defp registered_params(entry) do
+    described = if entry.params != [], do: Enum.map(entry.params, &{to_string(field(&1, :name)), &1}), else: named_fields(entry.fields)
+
+    for {name, options} <- described do
+      type = field(options, :type)
+      # In `params:` the control is `input`; in `fields:`, as in @admin, it is `type`
+      input = field(options, :input) || if(entry.params == [], do: type)
+      type = if input == "number" and type in [nil, "number"], do: :float, else: type
+
+      describe_param(name, Map.put(Map.new(options, fn {k, v} -> {to_string(k), v} end), "type", input), %{
+        type: type,
+        input: infer_input(name, type),
+        source: "arg",
+        nullable: false,
+        required: false,
+        default: nil
+      })
+    end
+  end
+
+  defp describe_param(name, override, base) do
+    options = choices(field(override, :options))
+    kind = page_type(base.type)
+
+    %{
+      "name" => name,
+      "label" => field(override, :label) || Lyn.Runtime.Helpers.humanize(name),
+      "input" => to_string(field(override, :type) || if(options != [], do: "select", else: base.input)),
+      "type" => to_string(base.type || "any"),
+      "phpType" => kind,
+      "source" => base.source,
+      "required" => fetch_field(override, :required, base.required),
+      "nullable" => base.nullable,
+      "default" => fetch_field(override, :default, base.default),
+      "options" => options,
+      "placeholder" => field(override, :placeholder) || "",
+      "help" => field(override, :help) || "",
+      "min" => field(override, :min),
+      "max" => field(override, :max),
+      "step" => field(override, :step) || Map.get(%{"int" => "1", "float" => "any"}, kind),
+      "rows" => field(override, :rows) || 3
+    }
+  end
+
+  # The names that the console's page, which all of Lyn's languages share, has for types
+  defp page_type(type) do
+    case to_string(type) do
+      t when t in ["int", "integer"] -> "int"
+      t when t in ["float", "number"] -> "float"
+      t when t in ["bool", "boolean"] -> "bool"
+      t when t in ["list", "array", "map", "object"] -> "array"
+      "" -> "mixed"
+      t -> t
+    end
+  end
+
+  defp infer_input(name, type) do
+    case page_type(type) do
+      "bool" -> "checkbox"
+      t when t in ["int", "float"] -> "number"
+      "array" -> "json"
+      _ ->
+        cond do
+          String.contains?(name, ["password", "secret", "token"]) -> "password"
+          String.contains?(name, "email") -> "email"
+          String.contains?(name, ["body", "content", "description", "sql", "csv", "json", "markdown"]) -> "textarea"
+          true -> "text"
+        end
+    end
+  end
+
+  # ["open", "paid"], %{"open" => "Open"}, or maps with a value and a label
+  defp choices(options) when is_list(options) or is_map(options) do
+    Enum.map(options, fn
+      {value, label} -> %{"value" => to_string(value), "label" => to_string(label)}
+      %{} = o -> %{"value" => to_string(field(o, :value)), "label" => to_string(field(o, :label) || field(o, :value))}
+      value -> %{"value" => to_string(value), "label" => to_string(value)}
+    end)
+  end
+
+  defp choices(_), do: []
+
+  defp named_fields(fields) when is_map(fields) or is_list(fields), do: for({name, options} <- fields, do: {to_string(name), options})
+  defp named_fields(_), do: []
+
+  defp field(options, key), do: fetch_field(options, key, nil)
+
+  defp fetch_field(options, key, default) do
+    options = Map.new(options)
+    Map.get(options, key, Map.get(options, to_string(key), default))
   end
 
   defp infer_panel_type(fn_meta, method) do

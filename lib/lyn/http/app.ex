@@ -72,7 +72,7 @@ defmodule Lyn.Http.App do
     hmr = Hmr.new(app.project, pub)
     app = %{app | hmr: hmr, public_dir: pub}
     app = if is_nil(app.studio), do: studio(app, opts), else: app
-    app = if is_nil(app.admin), do: %{app | admin: AdminPanel.new(app.project, allow_loopback_dev: true, has_studio: true)}, else: app
+    app = if is_nil(app.admin), do: %{app | admin: AdminPanel.new(app.project, allow_loopback_dev: true, has_studio: true, rpc_path: app.rpc_path)}, else: app
     ComponentRegistry.set_debug(true)
     ServerRegistry.configure(debug: true)
     app
@@ -97,7 +97,7 @@ defmodule Lyn.Http.App do
       refuse_in_production!("App.admin/2 without guard, ability, authenticate, or LYN_ADMIN_PASSWORD*")
     end
 
-    panel = AdminPanel.new(app.project, opts)
+    panel = AdminPanel.new(app.project, Keyword.put_new(opts, :rpc_path, app.rpc_path))
     %{app | admin: panel}
   end
 
