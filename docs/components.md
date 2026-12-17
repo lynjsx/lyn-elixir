@@ -36,6 +36,10 @@ An `if` that reads state works the way it reads. The value it gives updates in t
 component returns from one:
 
 ```elixir
+def load_messages(user) do
+  db("messages") |> Query.where("user_id", user["id"]) |> Query.get()
+end
+
 def Inbox(user) do
   messages = state(load_messages(user))
   opened = state(nil)
