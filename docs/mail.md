@@ -122,13 +122,6 @@ end
 
 The job goes to the queue named `mail`. A worker has to look there: `lynx queue:work --queue=mail,default`. A message that fails is tried three times.
 
-> A worker in another process doesn't know how to send a queued message until it has queued one itself: the job fails with `No queue handler registered for job '_lyn_mail_send'`.
-> Register it in the bootstrap file, which every worker runs:
->
-> ```text
-> Lyn.Queue.register("_lyn_mail_send", fn payload -> payload |> Lyn.Mail.Message.from_map() |> Lyn.Mail.Mailer.send() end)
-> ```
-
 ## In tests
 
 `Mailer.fake()` keeps messages instead of sending them. `Mailer.sent()` lists them, and `Mailer.assert_sent` fails when none fits:

@@ -102,7 +102,6 @@ Jobs, schedules, live data and permissions are in the database.
 | Console forms | Numbers arrive as text; addresses with `{id}` don't work; buttons without `submit_label` are empty | See [Admin](admin.md#forms) |
 | `validate!` | A list checked with `items.*.name` comes back as a map | Use the original list |
 | `sprintf` in browser code | Wrong with more than one value | `number_format`, or put the text together |
-| Mail jobs | Fail in a worker that has sent no mail yet | [Register the handler](mail.md#in-the-background) |
 | `lynx lsp` | Stops at characters such as `€` | [Start it with `LC_ALL=C`](editors.md#the-language-server) |
 | The Plug adapter | Sends one cookie for each answer, and no streams | See [Phoenix and Plug](phoenix-and-plug.md#what-doesnt-work-through-the-adapter) |
 | Services | Addresses as numbers, and `localhost`, are refused | [Use host names](microservices.md#addresses) |
