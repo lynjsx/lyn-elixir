@@ -112,7 +112,8 @@ A condition on state that is asked twice has one answer, so a guard may come fir
 `shown and not is_admin -> ...` in a `cond`, what is behind the next `shown -> ...` isn't sent to a visitor who isn't an
 admin. Comparisons of one value with numbers, strings, `true`, `false` or `nil` are known to exclude each other: `n == 0`
 and `n > 5`, or `n > 0` and `n <= 0`. The compiler doesn't link others (`n > 0` with a function that tests it, or with
-`rem(n, 2) == 0`): what either can lead to is sent. The safest guard reads no state: `if not is_admin do`.
+`rem(n, 2) == 0`), and it doesn't know that `n` is a whole number or `shown` only `true` or `false`: what either can lead
+to is sent. The safest guard reads no state: `if not is_admin do`.
 
 Of a map that the browser gets, only the fields its code reads by name are sent: `user["name"]` or `user.name` sends the
 name, not the rest of `user`. Of the rows of a list, the fields read in `for r <- rows`, or in the function given to
