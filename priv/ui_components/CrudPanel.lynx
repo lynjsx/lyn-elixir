@@ -21,7 +21,7 @@ def CrudPanel(title, columns, initial_rows \\ [], per_page \\ 10) do
       <input value={draft} placeholder="Add item..." onInput={fn e -> draft = e.target.value end} />
       <button onClick={fn ->
         if String.trim(draft) != "" do
-          next_id = Enum.count(rows) + 1
+          next_id = Enum.reduce(rows, 0, fn r, highest -> max(highest, r["id"]) end) + 1
           rows = rows ++ [Map.put(%{"id" => next_id}, first_key, String.trim(draft))]
           draft = ""
         end

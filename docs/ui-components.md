@@ -39,14 +39,14 @@ end
 
 | Prop | Default | |
 | --- | --- | --- |
-| `rows` | | Maps with string keys, each with an `"id"` |
+| `rows` | | Maps with string keys, best with an `"id"` |
 | `columns` | | What to show: `%{"key" => "price", "label" => "Price"}` |
 | `per_page` | `15` | |
 | `title` | `""` | |
 | `search_placeholder` | `"Search..."` | |
 
-- Every row needs an `"id"`. Without it, the table stays as it is when you sort or turn a page, with `__pe.fn.hd is not a function` in the console.
-- Columns sort as text, so `10.5` comes before `2`. In your copy, change `to_string(r[sort_col] || "")` to `r[sort_col]` to sort numbers as numbers.
+- Rows are told apart by their `"id"`, or by the first column when they have none. That has to be different in each row then.
+- Numbers are sorted by size, and text without regard to capitals. Dates sort well as `2026-12-18`.
 - All rows, with all their keys, are in the page. Select only the columns that the visitor may see.
 
 ## Pagination
