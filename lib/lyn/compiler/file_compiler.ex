@@ -121,7 +121,32 @@ defmodule Lyn.Compiler.FileCompiler do
 
   def load_compiled!(%CompiledFile{elixir_code: code, file: file}) do
     Code.compiler_options(ignore_module_conflict: true)
-    modules = Code.compile_string(code, file)
+
+    # (Elixir says where an error is in what it logs, not in what it raises)
+    {result, diagnostics} =
+      Code.with_diagnostics([log: true], fn ->
+        try do
+          {:ok, Code.compile_string(code, file)}
+        rescue
+          e -> {:error, e, __STACKTRACE__}
+        end
+      end)
+
+    modules =
+      case result do
+        {:ok, modules} ->
+          modules
+
+        {:error, e, stack} ->
+          case Enum.find(diagnostics, &(&1.severity == :error)) do
+            nil ->
+              reraise e, stack
+
+            %{message: message, position: position} ->
+              line = if is_tuple(position), do: elem(position, 0), else: position
+              reraise %CompileError{message: message, file: file, line: line, column: 1, offset: 0}, stack
+          end
+      end
 
     Enum.each(modules, fn {mod, _bin} ->
       if function_exported?(mod, :__lyn_register__, 0) do
@@ -380,9 +405,9 @@ defmodule Lyn.Compiler.FileCompiler do
     clean_head = strip_param_types(decl.head_ast) |> Macro.to_string()
 
     elixir_fn = """
-      #{decl.visibility} #{clean_head} do
+      lyn_at_line(#{decl.line}, #{decl.visibility} #{clean_head} do
         #{body_code}
-      end
+      end)
     """
 
     meta = %{
@@ -711,11 +736,11 @@ defmodule Lyn.Compiler.FileCompiler do
       end)
 
     elixir_fn = """
-      def __lyn_comp_#{decl.name}(lyn_props, lyn_children, lyn_pe) do
+      lyn_at_line(#{decl.line}, def __lyn_comp_#{decl.name}(lyn_props, lyn_children, lyn_pe) do
         _ = {lyn_props, lyn_children, lyn_pe}
         #{param_bindings}
         #{Enum.join(server_body_lines, "\n    ")}
-      end
+      end)
     """
 
     meta = %{
@@ -1117,7 +1142,7 @@ defmodule Lyn.Compiler.FileCompiler do
   # --- Server-side Elixir AST -> Elixir Code Emitter ---
 
   defp emit_server_ast(ast, jsx_nodes, comp_map, block_mode) do
-    code = Macro.to_string(ast)
+    code = ast |> with_lines(nil) |> Macro.to_string()
 
     Regex.replace(~r/\b__LYN_JSX_(\d+)__\b/, code, fn _, id_str ->
       id = String.to_integer(id_str)
@@ -1125,6 +1150,65 @@ defmodule Lyn.Compiler.FileCompiler do
       emit_static_server_jsx(node, jsx_nodes, comp_map, block_mode)
     end)
   end
+
+  # The code the server runs is written out again from what was parsed, so its lines aren't those of the .lynx file.
+  # lyn_at_line(12, code) (Lyn.Runtime.Helpers) gives them back to Elixir, for its errors and stack traces: around
+  # statements, the bodies of branches and functions, and arguments on a line of their own.
+  defp with_lines(ast, cur) do
+    case ast do
+      {:__block__, m, stmts} when is_list(stmts) ->
+        {:__block__, m, Enum.map(stmts, &with_lines(&1, cur))}
+
+      {_, m, _} when is_list(m) ->
+        line = m[:line]
+        if line in [nil, cur], do: lines_inside(ast, cur), else: {:lyn_at_line, [], [line, lines_inside(ast, line)]}
+
+      _ ->
+        lines_inside(ast, cur)
+    end
+  end
+
+  defp lines_inside(ast, cur) do
+    go = &with_lines(&1, cur)
+
+    case ast do
+      {op, m, [left, right]} when op in [:=, :<-] -> {op, m, [left, go.(right)]}
+      {:->, m, [head, body]} -> {:->, m, [head, go.(body)]}
+      {:|>, m, [left, right]} -> {:|>, m, [go.(left), lines_inside(right, cur)]}
+      {:fn, m, clauses} -> {:fn, m, Enum.map(clauses, &lines_inside(&1, cur))}
+      {{:., _, [{:__aliases__, _, _}, _]} = f, m, args} -> {f, m, Enum.map(args, &argument_lines(&1, cur))}
+      {:%{}, m, [{:|, um, [base, updates]}]} -> {:%{}, m, [{:|, um, [go.(base), argument_lines(updates, cur)]}]}
+      {f, m, args} when f in [:%{}, :{}] -> {f, m, Enum.map(args, &argument_lines(&1, cur))}
+      {op, m, [a, b]} when op in [:+, :-, :*, :/, :<>, :++, :&&, :||, :and, :or, :==, :!=, :>, :<, :>=, :<=] -> {op, m, [go.(a), go.(b)]}
+      # if, case, cond, for, with, and macros of the app: only what is in their do ... end
+      {f, m, args} when is_atom(f) and is_list(args) and args != [] -> {f, m, List.update_at(args, -1, &body_lines(&1, cur))}
+      list when is_list(list) -> argument_lines(list, cur)
+      _ -> ast
+    end
+  end
+
+  defp argument_lines(arg, cur) do
+    case arg do
+      list when is_list(list) -> Enum.map(list, &argument_lines(&1, cur))
+      {:|, m, [head, tail]} -> {:|, m, [with_lines(head, cur), with_lines(tail, cur)]}
+      {k, v} -> {k, with_lines(v, cur)}
+      other -> with_lines(other, cur)
+    end
+  end
+
+  defp body_lines(blocks, cur) when is_list(blocks) and blocks != [] do
+    if Keyword.keyword?(blocks) and Keyword.has_key?(blocks, :do) do
+      Enum.map(blocks, fn
+        {k, [{:->, _, _} | _] = clauses} -> {k, Enum.map(clauses, &lines_inside(&1, cur))}
+        {k, body} when k in [:do, :else, :rescue, :after, :catch] -> {k, with_lines(body, cur)}
+        pair -> pair
+      end)
+    else
+      blocks
+    end
+  end
+
+  defp body_lines(other, _cur), do: other
 
   defp emit_static_server_jsx(%Element{is_fragment: true, children: children}, jsx_nodes, comp_map, block_mode) do
     kids = Enum.map_join(children, ", ", &emit_static_child(&1, jsx_nodes, comp_map, block_mode))
@@ -1189,7 +1273,11 @@ defmodule Lyn.Compiler.FileCompiler do
   end
 
   defp emit_elixir_module(mod_name, _ns, _file, preambles, components, functions) do
-    preamble_code = Enum.map_join(preambles, "\n  ", &Macro.to_string/1)
+    preamble_code =
+      Enum.map_join(preambles, "\n  ", fn
+        {f, m, _} = ast when f != :alias and is_list(m) -> "lyn_at_line(#{m[:line] || 1}, #{Macro.to_string(ast)})"
+        ast -> Macro.to_string(ast)
+      end)
     comp_fns_code = Enum.map_join(components, "\n", & &1.elixir_fn)
     serv_fns_code = Enum.map_join(functions, "\n", & &1.elixir_fn)
 

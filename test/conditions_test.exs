@@ -274,6 +274,81 @@ defmodule Lyn.ConditionsTest do
     end
   end
 
+  describe "Elixir's own errors" do
+    test "are at the line of the .lynx file" do
+      load = fn src -> assert_raise(CompileError, fn -> ExUnit.CaptureIO.capture_io(:stderr, fn -> FileCompiler.compile_and_load!(src, file: "lines.lynx", namespace: "Lines") end) end) end
+
+      e = load.("""
+      def total(xs) do
+        sum =
+          xs
+          |> Enum.map(fn x ->
+            x + misspelled
+          end)
+
+        sum
+      end
+      """)
+
+      assert {e.file, e.line} == {"lines.lynx", 5}
+      assert e.message =~ ~s(undefined variable "misspelled")
+
+      e = load.("""
+      def Card(user) do
+        n = state(0)
+        name = user["name"]
+
+        <article
+          class="card"
+        >
+          <h2>{name}</h2>
+          {if n > 0 do
+            <b>{n}</b>
+          else
+            <i>{nmae}</i>
+          end}
+        </article>
+      end
+      """)
+
+      assert {e.line, e.message} == {12, ~s(undefined variable "nmae")}
+
+      e = load.("""
+      import Nothing.Here
+
+      def One() do
+        <p>1</p>
+      end
+      """)
+
+      assert e.line == 1
+    end
+
+    test "and so are stack traces" do
+      src = """
+      def boom(x) do
+        y = x + 1
+
+        if y > 1 do
+          %{
+            a: 1,
+            b: Map.fetch!(Process.get(:nothing, %{}), :b)
+          }
+        end
+      end
+      """
+
+      FileCompiler.compile_and_load!(src, file: "trace.lynx", namespace: "Trace")
+
+      try do
+        ServerRegistry.get("Trace.boom").handler.(1)
+        flunk("boom/1 should raise")
+      rescue
+        KeyError -> assert Enum.any?(__STACKTRACE__, fn {_, _, _, at} -> to_string(at[:file]) == "trace.lynx" and at[:line] == 7 end)
+      end
+    end
+  end
+
   describe "names" do
     setup do
       dir = Path.join(System.tmp_dir!(), "lyn_names_#{System.unique_integer([:positive])}")

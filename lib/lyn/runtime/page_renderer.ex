@@ -96,6 +96,16 @@ defmodule Lyn.Runtime.Helpers do
   alias Lyn.Ui.ZIndex
   alias Lyn.Validation.Validator
 
+  @doc false
+  # Code with the line it has in its .lynx file (see Lyn.Compiler.FileCompiler)
+  defmacro lyn_at_line(line, code), do: at_line(code, line)
+
+  defp at_line({:lyn_at_line, meta, args}, line), do: {:lyn_at_line, Keyword.put(meta, :line, line), args}
+  defp at_line({f, meta, args}, line), do: {at_line(f, line), meta |> Keyword.delete(:column) |> Keyword.put(:line, line), at_line(args, line)}
+  defp at_line({a, b}, line), do: {at_line(a, line), at_line(b, line)}
+  defp at_line(list, line) when is_list(list), do: Enum.map(list, &at_line(&1, line))
+  defp at_line(other, _line), do: other
+
   def env(key, default \\ nil), do: Env.get(to_string(key), default)
   def config(key, default \\ nil), do: Config.get(to_string(key), default)
   def db(table_name, connection \\ "default"), do: Db.table(to_string(table_name), connection)
