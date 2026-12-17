@@ -118,10 +118,15 @@ defmodule Lyn.Runtime.BrowserRuntime do
     end
   end
 
+  @doc """
+  The hash of the built runtime files, which pages link as `?v=`. It changes whenever one of them does, so a page
+  from after an upgrade never runs with a script the browser kept from before it.
+  """
   def version do
     case State.get_global(@ns, :version) do
       nil ->
-        raw = BrowserFunctions.find_dist_file!("manifest.json") |> File.read!()
+        names = ["lyn.js", "nav.js", "hmr.js"] ++ Enum.map(@optional_modules, fn {n, _} -> "#{n}.js" end) ++ ["elixir.json"]
+        raw = Enum.map(names, fn n -> [n, 0, BrowserFunctions.find_dist_file!(n) |> File.read!(), 0] end)
         v = :crypto.hash(:sha256, raw) |> Base.encode16(case: :lower) |> binary_part(0, 12)
         State.put_global(@ns, :version, v)
         v
