@@ -1,0 +1,22 @@
+def Pagination(page, last_page, total, per_page \\ 20, base_url \\ "?page=") do
+  first_item = if total == 0, do: 0, else: (page - 1) * per_page + 1
+  last_item = min(total, page * per_page)
+  start_p = max(1, page - 2)
+  end_p = min(last_page, page + 2)
+  pages = Enum.to_list(start_p..end_p)
+
+  <nav class="lyn-pagination" aria-label="Pagination" style="display:flex;justify-content:space-between;align-items:center;gap:12px">
+    <span class="lyn-page-summary">Showing {first_item}–{last_item} of {total}</span>
+    <div style="display:flex;gap:6px">
+      {if page > 1, do: <a href={"#{base_url}#{page - 1}"}>Prev</a>, else: nil}
+      {Enum.map(pages, fn p ->
+        if p == page do
+          <span key={p} aria-current="page" style="font-weight:700;padding:4px 8px">{p}</span>
+        else
+          <a key={p} href={"#{base_url}#{p}"} style="padding:4px 8px">{p}</a>
+        end
+      end)}
+      {if page < last_page, do: <a href={"#{base_url}#{page + 1}"}>Next</a>, else: nil}
+    </div>
+  </nav>
+end

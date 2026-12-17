@@ -1,0 +1,19 @@
+defmodule Forum.Ui.Actions.Auth do
+  alias Forum.App.Auth, as: AppAuth
+
+  def sign_in(login :: string, password :: string, next :: string \\ "/") do
+    AppAuth.sign_in(login, password, next)
+  end
+
+  def sign_up(username :: string, display_name :: string, email :: string, password :: string) do
+    AppAuth.sign_up(username, display_name, email, password)
+  end
+
+  def sign_out do
+    AppAuth.sign_out()
+  end
+
+  def demo_sign_in(username :: string, next :: string \\ "/") do
+    AppAuth.demo_sign_in(username, next)
+  end
+end

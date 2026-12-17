@@ -1,0 +1,214 @@
+defmodule Forum.Ui.Pages.ThreadPage do
+  alias Lyn.Page
+  alias Lyn.Runtime.Html
+  alias Forum.App.{Auth, Db, Format, Forum, Markdown, Moderation, Search, Users}
+
+  @per_page 15
+
+  @route "/t/{id}"
+  def ThreadPage(id :: integer, page :: integer \\ 0) do
+    viewer = Auth.current_user()
+    thread = Forum.thread_view(id, viewer) || Page.not_found()
+    Forum.record_view(id, Auth.viewer_key())
+
+    first_unread =
+      if viewer != nil and thread["lastRead"] > 0 and thread["lastRead"] < thread["maxNumber"] do
+        thread["lastRead"] + 1
+      else
+        0
+      end
+
+    page =
+      if page <= 0 do
+        if first_unread > 0, do: ceil(first_unread / @per_page), else: 1
+      else
+        page
+      end
+
+    page = min(max(1, page), thread["pages"])
+    posts = Forum.thread_posts(thread, page, viewer)
+
+    if viewer != nil and posts != [] do
+      Forum.mark_read(Format.to_int(viewer["id"]), id, List.last(posts)["number"])
+    end
+
+    staff = thread["canModerate"]
+
+    solution =
+      if thread["solvedPostId"] != nil and page == 1 do
+        Db.row("SELECT p.id, p.number, p.body, u.display_name, u.username, u.hue FROM posts p JOIN users u ON u.id = p.user_id WHERE p.id = ?", [thread["solvedPostId"]])
+      else
+        nil
+      end
+
+    participants =
+      Db.rows(
+        "SELECT u.username, u.display_name AS name, u.hue, COUNT(*) AS n FROM posts p JOIN users u ON u.id = p.user_id WHERE p.thread_id = ? AND p.deleted_at IS NULL GROUP BY u.id ORDER BY n DESC LIMIT 12",
+        [id]
+      )
+
+    related =
+      Search.similar_threads(thread["title"], Forum.visible_category_ids(viewer), 6)
+      |> Enum.reject(&(&1["id"] == id))
+
+    categories = if staff, do: Forum.postable_categories(viewer), else: []
+    first_post = List.first(posts)
+    flag_reasons = Enum.map(Moderation.flag_reasons_list(), fn {k, label} -> %{"key" => k, "label" => label} end)
+
+    Page.title("#{thread["title"]} · #{thread["category"]["name"]} · Agora")
+    canon = "/t/#{id}" <> if(page > 1, do: "?page=#{page}", else: "")
+    Page.head("<link rel=\"canonical\" href=\"#{canon}\">")
+
+    if first_post != nil and page == 1 do
+      desc = Html.escape(Markdown.excerpt(Markdown.strip_tags(first_post["html"]), 155))
+      og_title = Html.escape(thread["title"])
+      Page.head("<meta name=\"description\" content=\"#{desc}\">")
+      Page.head("<meta property=\"og:title\" content=\"#{og_title}\">")
+    end
+
+    <div class="with-sidebar thread-page">
+      <div class="content">
+        <header class="thread-header">
+          <nav class="crumbs" aria-label="Breadcrumb">
+            <a href="/">Agora</a> ›{" "}
+            {if thread["parentCategory"] != nil do
+              <>
+                <a href={"/c/" <> thread["parentCategory"]["slug"]}>{thread["parentCategory"]["name"]}</a> ›{" "}
+              </>
+            else
+              nil
+            end}
+            <CategoryChip category={thread["category"]} />
+          </nav>
+          <h1 class="thread-h1">
+            {if thread["pinned"], do: <span title="Pinned">📌 </span>, else: nil}
+            {if thread["locked"], do: <span title="Locked">🔒 </span>, else: nil}
+            {thread["title"]}
+            {if thread["solvedPostId"] != nil, do: <span class="solved-badge">✓ Solved</span>, else: nil}
+          </h1>
+          <div class="thread-header-meta">
+            {Enum.map(thread["tags"], fn t -> <TagChip name={t} /> end)}
+            <span class="muted">
+              Started by <a href={"/u/" <> String.downcase(thread["author"]["username"])}>{thread["author"]["name"]}</a>{" "}
+              <When ts={thread["createdAt"]} /> · {Format.plural(thread["replies"], "reply", "replies")} · {Format.short_num(thread["views"])} views
+            </span>
+          </div>
+          {if thread["deleted"], do: <div class="notice notice-danger">This thread is deleted. Only staff can see it.</div>, else: nil}
+          <ThreadTools
+            thread_id={id}
+            title={thread["title"]}
+            tags={thread["tags"]}
+            subscription={thread["subscription"]}
+            signed_in={viewer != nil}
+            staff={staff}
+            is_author={thread["isAuthor"]}
+            pinned={thread["pinned"]}
+            locked={thread["locked"]}
+            category_id={thread["category"]["id"]}
+            categories={categories}
+            can_delete={staff or (thread["isAuthor"] and thread["replies"] == 0)}
+          />
+        </header>
+
+        {if thread["pages"] > 1, do: <Pagination page={page} pages={thread["pages"]} base={"/t/" <> Integer.to_string(id)} />, else: nil}
+
+        <div class="posts">
+          {Enum.map(posts, fn p ->
+            <>
+              <PostCard
+                post={p}
+                thread={thread}
+                viewer={viewer}
+                reaction_choices={Forum.reactions()}
+                flag_reasons={flag_reasons}
+                first_unread={p["number"] == first_unread}
+              />
+              {if p["isFirst"] and thread["pollId"] != nil do
+                <PollWidget
+                  initial={Forum.poll_view(thread["pollId"], if(viewer != nil, do: Format.to_int(viewer["id"]), else: nil))}
+                  signed_in={viewer != nil}
+                  can_close={staff or thread["isAuthor"]}
+                />
+              else
+                nil
+              end}
+              {if p["isFirst"] and solution != nil do
+                <a class="solution-summary" href={"/p/" <> Integer.to_string(Format.to_int(solution["id"]))}>
+                  <span class="solution-summary-head">
+                    ✓ Solution by <Avatar name={solution["display_name"]} hue={Format.to_int(solution["hue"])} size="xs" /> {solution["display_name"]} · post #{solution["number"]}
+                  </span>
+                  <span class="solution-summary-text">{Markdown.excerpt(solution["body"], 260)}</span>
+                  <span class="solution-summary-jump">Jump to the answer ↓</span>
+                </a>
+              else
+                nil
+              end}
+            </>
+          end)}
+        </div>
+
+        {if thread["pages"] > 1, do: <Pagination page={page} pages={thread["pages"]} base={"/t/" <> Integer.to_string(id)} />, else: nil}
+
+        <LiveBanner thread_id={id} last_number={thread["maxNumber"]} last_page={thread["pages"]} current_page={page} />
+
+        <Composer
+          thread_id={id}
+          signed_in={viewer != nil}
+          locked={thread["locked"]}
+          staff={staff}
+          suspended={viewer != nil and Users.suspended?(viewer)}
+          trust={if viewer != nil, do: Format.to_int(viewer["trust_level"]), else: 0}
+          title={thread["title"]}
+        />
+      </div>
+
+      <aside class="sidebar">
+        <section class="side-card">
+          <h2>In this thread</h2>
+          <div class="timeline">
+            <div><strong>{thread["maxNumber"]}</strong> posts</div>
+            <div><strong>{length(participants)}</strong> people</div>
+            <div><strong>{Format.short_num(thread["views"])}</strong> views</div>
+          </div>
+          <ul class="participant-list">
+            {Enum.map(participants, fn u ->
+              <li>
+                <Avatar name={u["name"]} hue={Format.to_int(u["hue"])} size="xs" username={u["username"]} />{" "}
+                <a href={"/u/" <> String.downcase(u["username"])}>{u["name"]}</a> <span class="muted">{u["n"]}</span>
+              </li>
+            end)}
+          </ul>
+          <p class="muted small">Last post <When ts={thread["lastPostAt"]} /></p>
+        </section>
+        {if length(related) > 0 do
+          <section class="side-card">
+            <h2>Related</h2>
+            <ul class="related">
+              {Enum.map(Enum.take(related, 5), fn t ->
+                <li>
+                  <a href={"/t/" <> Integer.to_string(t["id"])}>{t["title"]}</a>{" "}
+                  <span class="muted">{if t["solved"], do: "✓ · ", else: ""}{t["replies"]}</span>
+                </li>
+              end)}
+            </ul>
+          </section>
+        else
+          nil
+        end}
+        <section class="side-card shortcuts">
+          <h2>Formatting</h2>
+          <p class="small muted">
+            <code>**bold**</code> <code>*italic*</code> <code>`code`</code> <code>```lang</code> <code>&gt; quote</code> <code>||spoiler||</code> <code>@name</code> <code>:tada:</code>
+          </p>
+        </section>
+      </aside>
+    </div>
+  end
+
+  @route "/p/{id}"
+  def PostLink(id :: integer) do
+    loc = Forum.post_location(id) || Page.not_found()
+    Page.redirect("/t/#{loc["threadId"]}?page=#{loc["page"]}#p#{loc["number"]}")
+    nil
+  end
+end

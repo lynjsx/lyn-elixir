@@ -1,0 +1,14 @@
+def Index() do
+  tasks = [
+    %{"id" => 1, "title" => "Sign-up form", "points" => 3, "owner" => 1, "done" => false,
+      "notes" => "Email and password; send the welcome mail.", "steps" => ["Markup", "Validation", "Welcome mail"]},
+    %{"id" => 2, "title" => "Invoice export", "points" => 8, "owner" => 2, "done" => false,
+      "notes" => "CSV first; PDF can wait.", "steps" => ["Query", "CSV writer", "Download button", "Tests"]},
+    %{"id" => 3, "title" => "Fix the date picker", "points" => 1, "owner" => 3, "done" => true,
+      "notes" => "It opened on the wrong month in January.", "steps" => []},
+    %{"id" => 4, "title" => "Dark mode", "points" => 5, "owner" => 4, "done" => false,
+      "notes" => "Follow the system setting.", "steps" => ["Colors", "Toggle"]}
+  ]
+
+  <Board initial={tasks} />
+end

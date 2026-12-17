@@ -1,0 +1,10 @@
+{
+  "sources": {
+    "ui": "Kanban.Ui"
+  },
+  "pages": "ui/pages",
+  "public": "public",
+  "cache": ".lyn-cache",
+  "bootstrap": "bootstrap.exs",
+  "navigation": "spa"
+}

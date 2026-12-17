@@ -1,0 +1,536 @@
+defmodule Lyn.Db do
+  @moduledoc """
+  Multi-connection database registry with lazy DSN opening, SQLite WAL + busy_timeout,
+  nested savepoint transactions, `BEGIN IMMEDIATE` writer serialization, lock retry,
+  `after_commit` hooks, strict identifier quoting (H-22), and 500-entry query log.
+  """
+
+  alias Lyn.State
+  alias Lyn.Db.{Query, SqlitePort}
+
+  @ns :db
+  @max_query_log 500
+
+  defmodule Error do
+    defexception [:message, :code]
+  end
+
+  @doc "Lazily registers a DSN without opening a connection until first query."
+  def register(dsn, opts \\ []) when is_binary(dsn) do
+    name = Keyword.get(opts, :name, "default") |> to_string()
+    wal = Keyword.get(opts, :wal, false)
+    disconnect(name)
+    State.put_global(@ns, {:config, name}, %{dsn: dsn, wal: wal, driver: parse_driver(dsn)})
+    :ok
+  end
+
+  @doc "Immediately opens a connection (e.g. `sqlite::memory:` or `sqlite:data/app.sqlite`)."
+  def connect(dsn, opts \\ []) when is_binary(dsn) do
+    name = Keyword.get(opts, :name, "default") |> to_string()
+    wal = Keyword.get(opts, :wal, false)
+    register(dsn, name: name, wal: wal)
+    ensure_connected!(name)
+    :ok
+  end
+
+  def enable_wal(name \\ "default") do
+    name = to_string(name)
+
+    case State.get_global(@ns, {:config, name}) do
+      %{dsn: dsn, driver: "sqlite"} = cfg ->
+        path = sqlite_path(dsn)
+
+        if path != ":memory:" and not String.starts_with?(path, "file:") do
+          State.put_global(@ns, {:config, name}, %{cfg | wal: true})
+
+          if is_connected?(name) do
+            _ = exec_raw("PRAGMA journal_mode = WAL;", name)
+          end
+        end
+
+      _ ->
+        :ok
+    end
+
+    :ok
+  end
+
+  def has_connection?(name \\ "default") do
+    name = to_string(name)
+    State.get_global(@ns, {:config, name}) != nil or State.get_global(@ns, {:conn, name}) != nil
+  end
+
+  def is_connected?(name \\ "default") do
+    name = to_string(name)
+
+    case State.get_global(@ns, {:conn, name}) do
+      %{pid: pid} when is_pid(pid) -> Process.alive?(pid)
+      _ -> false
+    end
+  end
+
+  def driver(name \\ "default") do
+    name = to_string(name)
+
+    case State.get_global(@ns, {:config, name}) do
+      %{driver: d} -> d
+      _ -> "sqlite"
+    end
+  end
+
+  def dsn(name \\ "default") do
+    name = to_string(name)
+
+    case State.get_global(@ns, {:config, name}) do
+      %{dsn: d} -> d
+      _ -> nil
+    end
+  end
+
+  def table(table_name, connection \\ "default") do
+    Query.new(table_name, connection)
+  end
+
+  def disconnect(name \\ nil) do
+    if is_nil(name) do
+      State.list_global(@ns)
+      |> Enum.each(fn
+        {{:conn, k}, %{pid: pid}} ->
+          SqlitePort.close(pid)
+          State.delete_global(@ns, {:conn, k})
+
+        _ ->
+          :ok
+      end)
+    else
+      k = to_string(name)
+
+      case State.get_global(@ns, {:conn, k}) do
+        %{pid: pid} ->
+          SqlitePort.close(pid)
+          State.delete_global(@ns, {:conn, k})
+
+        _ ->
+          :ok
+      end
+    end
+
+    :ok
+  end
+
+  def reset do
+    disconnect(nil)
+    State.clear_global(@ns)
+    State.pdelete(:lyn_db_tx_depth)
+    State.pdelete(:lyn_db_after_commit)
+    State.pdelete(:lyn_db_query_log_req)
+    :ok
+  end
+
+  def select(sql, bindings \\ [], connection \\ "default") do
+    %{rows: rows} = execute_query(sql, bindings, connection)
+    rows
+  end
+
+  def select_one(sql, bindings \\ [], connection \\ "default") do
+    case select(sql, bindings, connection) do
+      [first | _] -> first
+      [] -> nil
+    end
+  end
+
+  def statement(sql, bindings \\ [], connection \\ "default") do
+    %{changes: changes} = execute_query(sql, bindings, connection)
+    changes
+  end
+
+  def insert(sql, bindings \\ [], connection \\ "default") do
+    %{last_insert_rowid: id} = execute_query(sql, bindings, connection)
+    Integer.to_string(id)
+  end
+
+  def exec_raw(sql, connection \\ "default") when is_binary(sql) do
+    check_no_nul!(sql, "SQL")
+    conn = ensure_connected!(to_string(connection))
+    t0 = System.monotonic_time(:microsecond)
+
+    case SqlitePort.exec_raw(conn.pid, sql) do
+      {:ok, res} ->
+        record_query_log(to_string(connection), sql, [], t0, res.changes)
+        res
+
+      {:error, {code, msg}} ->
+        raise Error, message: msg, code: code
+    end
+  end
+
+  defp execute_query(sql, bindings, connection) when is_binary(sql) and is_list(bindings) do
+    check_no_nul!(sql, "SQL")
+    clean_bindings = check_bindings!(bindings)
+    conn_name = to_string(connection)
+    conn = ensure_connected!(conn_name)
+    t0 = System.monotonic_time(:microsecond)
+
+    case SqlitePort.query(conn.pid, sql, clean_bindings) do
+      {:ok, res} ->
+        row_count = if res.columns != [], do: length(res.rows), else: res.changes
+        record_query_log(conn_name, sql, clean_bindings, t0, row_count)
+        res
+
+      {:error, {code, msg}} ->
+        raise Error, message: msg, code: code
+    end
+  end
+
+  @doc "Validates bindings: rejects nested lists/maps (H-22), converts bools to 1/0."
+  def check_bindings!(bindings) when is_list(bindings) do
+    Enum.map(bindings, fn
+      v when is_list(v) or is_map(v) ->
+        raise ArgumentError, "SQL binding cannot be a list or map: #{inspect(v)}"
+
+      true ->
+        1
+
+      false ->
+        0
+
+      v when is_binary(v) ->
+        check_no_nul!(v, "SQL binding")
+        v
+
+      v when is_integer(v) or is_float(v) or is_nil(v) ->
+        v
+
+      {:blob, b} when is_binary(b) ->
+        {:blob, b}
+
+      a when is_atom(a) ->
+        Atom.to_string(a)
+
+      other ->
+        raise ArgumentError, "Unsupported SQL binding: #{inspect(other)}"
+    end)
+  end
+
+  @doc """
+  Executes `fun` inside a transaction with nested savepoint support, `BEGIN IMMEDIATE`
+  for SQLite writer serialization, lock retry, and `after_commit` FIFO hooks.
+  """
+  def transaction(fun, opts \\ []) when is_function(fun, 0) do
+    conn = Keyword.get(opts, :connection, "default") |> to_string()
+    attempts = max(1, Keyword.get(opts, :attempts, 3))
+    immediate = Keyword.get(opts, :immediate, true)
+    depth = transaction_level(conn)
+
+    if depth > 0 do
+      run_nested_savepoint(fun, conn, depth)
+    else
+      run_outer_transaction(fun, conn, attempts, immediate, 1)
+    end
+  end
+
+  defp run_outer_transaction(fun, conn, max_attempts, immediate, try_num) do
+    drv = driver(conn)
+    begin_sql = if drv == "sqlite" and immediate, do: "BEGIN IMMEDIATE", else: "BEGIN"
+
+    try do
+      exec_raw(begin_sql, conn)
+      set_tx_level(conn, 1)
+
+      result =
+        try do
+          res = fun.()
+          exec_raw("COMMIT", conn)
+          res
+        rescue
+          e ->
+            safe_rollback(conn, "ROLLBACK")
+            drop_after_commit(conn, 1)
+            set_tx_level(conn, 0)
+            reraise e, __STACKTRACE__
+        end
+
+      set_tx_level(conn, 0)
+      callbacks = take_after_commit(conn, 1)
+      run_after_commit_callbacks(callbacks)
+      result
+    rescue
+      e in Error ->
+        if try_num < max_attempts and retryable_lock_error?(e) do
+          backoff_ms = min(250, 10 * Bitwise.bsl(1, try_num - 1) + :rand.uniform(10))
+          Process.sleep(backoff_ms)
+          run_outer_transaction(fun, conn, max_attempts, immediate, try_num + 1)
+        else
+          reraise e, __STACKTRACE__
+        end
+    end
+  end
+
+  defp run_nested_savepoint(fun, conn, depth) do
+    next_depth = depth + 1
+    sp = "lyn_sp_#{next_depth}"
+    drv = driver(conn)
+
+    save_sql = if drv == "sqlsrv", do: "SAVE TRANSACTION #{sp}", else: "SAVEPOINT #{sp}"
+    exec_raw(save_sql, conn)
+    set_tx_level(conn, next_depth)
+
+    try do
+      res = fun.()
+
+      if drv != "sqlsrv" do
+        exec_raw("RELEASE SAVEPOINT #{sp}", conn)
+      end
+
+      bubble_after_commit(conn, next_depth, depth)
+      set_tx_level(conn, depth)
+      res
+    rescue
+      e ->
+        rb_sql =
+          if drv == "sqlsrv",
+            do: "ROLLBACK TRANSACTION #{sp}",
+            else: "ROLLBACK TO SAVEPOINT #{sp}"
+
+        safe_rollback(conn, rb_sql)
+        if drv != "sqlsrv", do: safe_rollback(conn, "RELEASE SAVEPOINT #{sp}")
+        drop_after_commit(conn, next_depth)
+        set_tx_level(conn, depth)
+        reraise e, __STACKTRACE__
+    end
+  end
+
+  defp safe_rollback(conn, sql) do
+    exec_raw(sql, conn)
+  rescue
+    _ -> :ok
+  end
+
+  defp retryable_lock_error?(%Error{code: code, message: msg}) do
+    lower = String.downcase(msg || "")
+
+    code in [5, 6] or
+      String.contains?(lower, "database is locked") or
+      String.contains?(lower, "database table is locked") or
+      String.contains?(lower, "deadlock") or
+      String.contains?(lower, "serialization failure")
+  end
+
+  def transaction_level(conn \\ "default") do
+    depths = State.pget(:lyn_db_tx_depth, %{})
+    Map.get(depths, to_string(conn), 0)
+  end
+
+  def in_transaction?(conn \\ "default"), do: transaction_level(conn) > 0
+
+  defp set_tx_level(conn, level) do
+    depths = State.pget(:lyn_db_tx_depth, %{})
+    State.pput(:lyn_db_tx_depth, Map.put(depths, conn, level))
+  end
+
+  def after_commit(callback, conn \\ "default") when is_function(callback, 0) do
+    conn = to_string(conn)
+    level = transaction_level(conn)
+
+    if level == 0 do
+      callback.()
+    else
+      all = State.pget(:lyn_db_after_commit, %{})
+      key = {conn, level}
+      State.pput(:lyn_db_after_commit, Map.update(all, key, [callback], &(&1 ++ [callback])))
+    end
+
+    :ok
+  end
+
+  defp bubble_after_commit(conn, from_level, to_level) do
+    all = State.pget(:lyn_db_after_commit, %{})
+    {cbs, rest} = Map.pop(all, {conn, from_level}, [])
+
+    updated =
+      if cbs == [] do
+        rest
+      else
+        Map.update(rest, {conn, to_level}, cbs, &(&1 ++ cbs))
+      end
+
+    State.pput(:lyn_db_after_commit, updated)
+  end
+
+  defp take_after_commit(conn, level) do
+    all = State.pget(:lyn_db_after_commit, %{})
+    {cbs, rest} = Map.pop(all, {conn, level}, [])
+    State.pput(:lyn_db_after_commit, rest)
+    cbs
+  end
+
+  defp drop_after_commit(conn, level) do
+    all = State.pget(:lyn_db_after_commit, %{})
+    State.pput(:lyn_db_after_commit, Map.delete(all, {conn, level}))
+  end
+
+  defp run_after_commit_callbacks(callbacks) do
+    first_err =
+      Enum.reduce(callbacks, nil, fn cb, err ->
+        try do
+          cb.()
+          err
+        rescue
+          e -> err || {e, __STACKTRACE__}
+        end
+      end)
+
+    case first_err do
+      {e, st} -> reraise e, st
+      nil -> :ok
+    end
+  end
+
+  @doc """
+  H-22: Strict identifier validation (`^[A-Za-z_][A-Za-z0-9_]*\\z`, no NUL bytes, no trailing newline)
+  and driver-specific quoting.
+  """
+  def quote_identifier!(identifier, connection \\ "default") when is_binary(identifier) do
+    check_no_nul!(identifier, "SQL identifier")
+    drv = driver(connection)
+
+    if identifier == "*" do
+      "*"
+    else
+      parts = String.split(identifier, ".")
+
+      if length(parts) > 2 do
+        raise ArgumentError, "Invalid SQL identifier: #{inspect(identifier)}"
+      end
+
+      parts
+      |> Enum.with_index()
+      |> Enum.map_join(".", fn {part, idx} ->
+        if part == "*" and idx == 1 do
+          "*"
+        else
+          if not Regex.match?(~r/^[A-Za-z_][A-Za-z0-9_]*\z/, part) do
+            raise ArgumentError, "Invalid SQL identifier: #{inspect(identifier)}"
+          end
+
+          case drv do
+            "mysql" -> "`#{part}`"
+            "sqlsrv" -> "[#{part}]"
+            _ -> "\"#{part}\""
+          end
+        end
+      end)
+    end
+  end
+
+  defp check_no_nul!(str, label) do
+    if String.contains?(str, <<0>>) do
+      raise ArgumentError, "#{label} must not contain NUL bytes"
+    end
+  end
+
+  # --- Query Logging (Profiler & Studio)
+  def enable_query_log(enabled \\ true) do
+    State.put_global(@ns, :query_log_enabled, !!enabled)
+  end
+
+  def query_log_enabled? do
+    State.get_global(@ns, :query_log_enabled, false)
+  end
+
+  def query_log do
+    State.pget(:lyn_db_query_log_req, State.get_global(@ns, :query_log, []))
+  end
+
+  def flush_query_log do
+    State.put_global(@ns, :query_log, [])
+    State.pput(:lyn_db_query_log_req, [])
+    :ok
+  end
+
+  defp record_query_log(conn_name, sql, bindings, t0_us, rows) do
+    if query_log_enabled?() do
+      dur_ms = Float.round((System.monotonic_time(:microsecond) - t0_us) / 1000.0, 3)
+
+      entry = %{
+        "connection" => conn_name,
+        "sql" => sql,
+        "bindings" => bindings,
+        "durationMs" => dur_ms,
+        "rows" => rows,
+        "time" => System.system_time(:millisecond) / 1000.0
+      }
+
+      global_log = State.get_global(@ns, :query_log, [])
+      trimmed = Enum.take(global_log ++ [entry], -@max_query_log)
+      State.put_global(@ns, :query_log, trimmed)
+
+      req_log = State.pget(:lyn_db_query_log_req, [])
+      State.pput(:lyn_db_query_log_req, Enum.take(req_log ++ [entry], -@max_query_log))
+    end
+  end
+
+  defp ensure_connected!(name) do
+    case State.get_global(@ns, {:conn, name}) do
+      %{pid: pid} = conn when is_pid(pid) ->
+        if Process.alive?(pid) do
+          conn
+        else
+          open_from_config!(name)
+        end
+
+      _ ->
+        open_from_config!(name)
+    end
+  end
+
+  defp open_from_config!(name) do
+    cfg =
+      State.get_global(@ns, {:config, name}) ||
+        raise RuntimeError, "No database connection registered for '#{name}'"
+
+    case cfg.driver do
+      "sqlite" ->
+        path = sqlite_path(cfg.dsn)
+
+        if path != ":memory:" and not String.starts_with?(path, "file:") do
+          dir = Path.dirname(path)
+          if dir != "." and dir != "", do: File.mkdir_p!(dir)
+        end
+
+        wal = cfg.wal and path != ":memory:"
+
+        pid =
+          case Process.whereis(Lyn.Db.PortSupervisor) do
+            sup when is_pid(sup) ->
+              {:ok, p} = DynamicSupervisor.start_child(sup, {SqlitePort, path: path, wal: wal})
+              p
+
+            nil ->
+              {:ok, p} = SqlitePort.start_link(path: path, wal: wal)
+              p
+          end
+
+        conn = %{pid: pid, driver: "sqlite", dsn: cfg.dsn}
+        State.put_global(@ns, {:conn, name}, conn)
+        conn
+
+      other ->
+        raise RuntimeError, "Database driver '#{other}' requires an external adapter; built-in zero-dep driver supports sqlite:"
+    end
+  end
+
+  defp parse_driver(dsn) do
+    case String.split(dsn, ":", parts: 2) do
+      [scheme, _] -> String.downcase(scheme)
+      _ -> "sqlite"
+    end
+  end
+
+  defp sqlite_path(dsn) do
+    case String.split(dsn, ":", parts: 2) do
+      ["sqlite", rest] -> rest
+      _ -> dsn
+    end
+  end
+end

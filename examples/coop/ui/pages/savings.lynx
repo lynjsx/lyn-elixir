@@ -1,0 +1,20 @@
+defmodule Coop.Ui.Pages.Savings do
+  alias Coop.Ui.Actions.Auth
+  alias Coop.Ui.Data.Store
+  alias Lyn.Page
+
+  def Savings do
+    m = Auth.page_member()
+    data = Store.get_savings_page_data(m["id"]) || Page.redirect("/login")
+
+    <Shell
+      title="Savings & Share Capital"
+      subtitle="Deposit, withdraw, transfer between CBU/Savings/Time Deposit, and post dividends"
+      active_path="/savings"
+      member={data["member"]}
+      badges={Auth.member_badges(m["id"])}
+    >
+      <SavingsManager initial={data} />
+    </Shell>
+  end
+end

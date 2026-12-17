@@ -1,0 +1,774 @@
+defmodule Lyn.Queue.Job do
+  @moduledoc "Snapshot of a claimed durable queue job."
+
+  defstruct id: nil,
+            queue: "default",
+            name: nil,
+            payload: %{},
+            attempts: 0,
+            max_attempts: 3,
+            priority: 0,
+            available_at: 0,
+            reserved_at: nil,
+            reserved_by: nil,
+            unique_key: nil,
+            last_error: nil,
+            created_at: 0,
+            connection: "default",
+            owner: nil
+
+  def from_row(row, conn \\ "default") do
+    payload =
+      case JSON.decode(row["payload"] || "{}") do
+        {:ok, m} when is_map(m) -> m
+        _ -> %{}
+      end
+
+    %__MODULE__{
+      id: row["id"],
+      queue: row["queue"] || "default",
+      name: row["name"],
+      payload: payload,
+      attempts: row["attempts"] || 0,
+      max_attempts: row["max_attempts"] || 3,
+      priority: row["priority"] || 0,
+      available_at: row["available_at"] || 0,
+      reserved_at: row["reserved_at"],
+      reserved_by: row["reserved_by"],
+      unique_key: row["unique_key"],
+      last_error: row["last_error"],
+      created_at: row["created_at"] || 0,
+      connection: conn,
+      owner: row["owner"]
+    }
+  end
+
+  def progress(%__MODULE__{} = job, percent, message \\ nil, result \\ nil) do
+    Lyn.Queue.extend_lease(job)
+    Lyn.Queue.report_progress(job.id, percent, message, result, job.queue, job.name, job.connection)
+  end
+
+  def extend_lease(%__MODULE__{} = job), do: Lyn.Queue.extend_lease(job)
+end
+
+defmodule Lyn.Queue do
+  @moduledoc """
+  Database-backed durable job queue with atomic claiming, priority queues, delays,
+  savepoint `unique_key` deduplication, crash-safe worker lease fencing, exponential backoff,
+  dead-letter recovery, live-streamed `job_progress()`, and owner-scoped `job_guard()` (H-19).
+  """
+
+  alias Lyn.Db
+  alias Lyn.Db.{Query, Schema, Table}
+  alias Lyn.Live
+  alias Lyn.Queue.Job
+  alias Lyn.State
+
+  @ns :queue
+  @jobs_table "_lyn_jobs"
+  @unique_table "_lyn_job_unique_keys"
+  @failed_table "_lyn_failed_jobs"
+  @progress_table "_lyn_job_progress"
+  @max_payload_bytes 1_048_576
+
+  def ensure_tables(connection \\ nil) do
+    conn = connection || default_connection()
+
+    Schema.create(
+      @jobs_table,
+      fn t ->
+        t
+        |> Table.id()
+        |> Table.string("queue", 64)
+        |> Table.default("default")
+        |> Table.string("name", 191)
+        |> Table.text("payload")
+        |> Table.integer("attempts")
+        |> Table.default(0)
+        |> Table.integer("max_attempts")
+        |> Table.default(3)
+        |> Table.integer("priority")
+        |> Table.default(0)
+        |> Table.integer("available_at")
+        |> Table.integer("reserved_at")
+        |> Table.nullable()
+        |> Table.string("reserved_by", 120)
+        |> Table.nullable()
+        |> Table.string("unique_key", 191)
+        |> Table.nullable()
+        |> Table.text("last_error")
+        |> Table.nullable()
+        |> Table.integer("created_at")
+        |> Table.string("owner", 191)
+        |> Table.nullable()
+        |> Table.index(["queue", "available_at", "reserved_at"])
+        |> Table.index(["queue", "unique_key"])
+      end,
+      if_not_exists: true,
+      connection: conn
+    )
+
+    Schema.create(
+      @unique_table,
+      fn t ->
+        t
+        |> Table.id()
+        |> Table.string("queue", 64)
+        |> Table.string("unique_key", 191)
+        |> Table.integer("job_id")
+        |> Table.integer("created_at")
+        |> Table.unique(["queue", "unique_key"])
+      end,
+      if_not_exists: true,
+      connection: conn
+    )
+
+    Schema.create(
+      @failed_table,
+      fn t ->
+        t
+        |> Table.id()
+        |> Table.string("queue", 64)
+        |> Table.default("default")
+        |> Table.string("name", 191)
+        |> Table.text("payload")
+        |> Table.integer("attempts")
+        |> Table.default(0)
+        |> Table.string("exception_class", 191)
+        |> Table.text("error_message")
+        |> Table.text("trace")
+        |> Table.nullable()
+        |> Table.integer("failed_at")
+        |> Table.index(["queue", "failed_at"])
+      end,
+      if_not_exists: true,
+      connection: conn
+    )
+
+    Schema.create(
+      @progress_table,
+      fn t ->
+        t
+        |> Table.id()
+        |> Table.integer("job_id")
+        |> Table.unique_col()
+        |> Table.string("queue", 64)
+        |> Table.default("default")
+        |> Table.string("name", 191)
+        |> Table.string("status", 32)
+        |> Table.default("pending")
+        |> Table.integer("progress")
+        |> Table.default(0)
+        |> Table.text("message")
+        |> Table.nullable()
+        |> Table.text("result")
+        |> Table.nullable()
+        |> Table.text("error")
+        |> Table.nullable()
+        |> Table.integer("updated_at")
+        |> Table.integer("expires_at")
+        |> Table.string("owner", 191)
+        |> Table.nullable()
+        |> Table.index(["status", "updated_at"])
+        |> Table.index(["expires_at"])
+      end,
+      if_not_exists: true,
+      connection: conn
+    )
+
+    :ok
+  end
+
+  def initialized?(connection \\ nil) do
+    conn = connection || default_connection()
+    Db.has_connection?(conn) and Schema.has_table?(@jobs_table, conn)
+  end
+
+  def use_connection(conn), do: State.put_global(@ns, :connection, to_string(conn))
+  def set_backoff_base(secs), do: State.put_global(@ns, :backoff_base, max(0, trunc(secs)))
+  def set_progress_ttl(secs), do: State.put_global(@ns, :progress_ttl, max(1, trunc(secs)))
+
+  def register(name, handler) when is_function(handler) do
+    handlers = State.get_global(@ns, :handlers, %{})
+    State.put_global(@ns, :handlers, Map.put(handlers, to_string(name), handler))
+    :ok
+  end
+
+  def dispatch(job_name, payload \\ %{}, opts \\ []) do
+    conn = Keyword.get(opts, :connection) || default_connection()
+    queue = Keyword.get(opts, :queue, "default") |> to_string()
+    delay = max(0, trunc(Keyword.get(opts, :delay, 0)))
+    max_attempts = max(1, trunc(Keyword.get(opts, :max_attempts, 3)))
+    unique_key = Keyword.get(opts, :unique_key)
+    priority = trunc(Keyword.get(opts, :priority, 0))
+    now = Keyword.get(opts, :now) || System.system_time(:second)
+    owner = case Keyword.get(opts, :owner) do nil -> nil; o -> to_string(o) end
+
+    json_payload = JSON.encode!(payload)
+
+    if byte_size(json_payload) > @max_payload_bytes do
+      raise ArgumentError, "Job payload exceeds maximum size (#{@max_payload_bytes} bytes)"
+    end
+
+    ensure_tables(conn)
+    avail = now + delay
+
+    Db.transaction(
+      fn ->
+        id =
+          Db.table(@jobs_table, conn)
+          |> Query.insert_get_id(%{
+            "queue" => queue,
+            "name" => to_string(job_name),
+            "payload" => json_payload,
+            "attempts" => 0,
+            "max_attempts" => max_attempts,
+            "priority" => priority,
+            "available_at" => avail,
+            "unique_key" => unique_key,
+            "created_at" => now,
+            "owner" => owner
+          })
+          |> String.to_integer()
+
+        final_id =
+          if is_binary(unique_key) and unique_key != "" do
+            claim_unique_key(conn, queue, unique_key, id, now)
+          else
+            id
+          end
+
+        if final_id == id and owner != nil do
+          ttl = State.get_global(@ns, :progress_ttl, 3600)
+
+          Db.table(@progress_table, conn)
+          |> Query.insert(%{
+            "job_id" => id,
+            "queue" => queue,
+            "name" => to_string(job_name),
+            "status" => "pending",
+            "progress" => 0,
+            "updated_at" => now,
+            "expires_at" => avail + ttl,
+            "owner" => owner
+          })
+        end
+
+        final_id
+      end,
+      connection: conn
+    )
+  end
+
+  defp claim_unique_key(conn, queue, ukey, new_id, now) do
+    try do
+      Db.transaction(
+        fn ->
+          Db.table(@unique_table, conn)
+          |> Query.insert(%{"queue" => queue, "unique_key" => ukey, "job_id" => new_id, "created_at" => now})
+        end,
+        connection: conn
+      )
+
+      new_id
+    rescue
+      _e in Db.Error ->
+        holder =
+          Db.table(@unique_table, conn)
+          |> Query.where("queue", queue)
+          |> Query.where("unique_key", ukey)
+          |> Query.first()
+
+        holder_id = holder && holder["job_id"]
+        live_holder = holder_id && Db.table(@jobs_table, conn) |> Query.find(holder_id)
+
+        if live_holder do
+          Db.table(@jobs_table, conn) |> Query.where("id", new_id) |> Query.delete()
+          holder_id
+        else
+          # Orphaned unique key; reclaim
+          Db.table(@unique_table, conn)
+          |> Query.where("queue", queue)
+          |> Query.where("unique_key", ukey)
+          |> Query.update(%{"job_id" => new_id, "created_at" => now})
+
+          new_id
+        end
+    end
+  end
+
+  def reserve(queue \\ "default", opts \\ []) do
+    conn = Keyword.get(opts, :connection) || default_connection()
+    worker_id = Keyword.get(opts, :worker_id) || "worker-#{System.pid()}-#{:erlang.phash2(self())}"
+    lease = max(1, trunc(Keyword.get(opts, :lease_seconds, 60)))
+    now = Keyword.get(opts, :now) || System.system_time(:second)
+    stale_before = now - lease
+
+    ensure_tables(conn)
+
+    Db.transaction(
+      fn ->
+        row =
+          Db.table(@jobs_table, conn)
+          |> Query.where("queue", queue)
+          |> Query.where("available_at", "<=", now)
+          |> Query.where(fn q ->
+            q |> Query.where_null("reserved_at") |> Query.or_where("reserved_at", "<=", stale_before)
+          end)
+          |> Query.order_by("priority", "DESC")
+          |> Query.order_by("available_at", "ASC")
+          |> Query.order_by("id", "ASC")
+          |> Query.first()
+
+        case row do
+          nil ->
+            nil
+
+          r ->
+            affected =
+              Db.statement(
+                "UPDATE \"#{@jobs_table}\" SET \"reserved_at\" = ?, \"reserved_by\" = ?, \"attempts\" = \"attempts\" + 1 WHERE \"id\" = ? AND (\"reserved_at\" IS NULL OR \"reserved_at\" <= ?)",
+                [now, worker_id, r["id"], stale_before],
+                conn
+              )
+
+            if affected == 1 do
+              updated = Db.table(@jobs_table, conn) |> Query.find(r["id"])
+              Job.from_row(updated, conn)
+            else
+              nil
+            end
+        end
+      end,
+      connection: conn
+    )
+  end
+
+  def extend_lease(%Job{} = job, now \\ nil) do
+    ts = now || System.system_time(:second)
+
+    affected =
+      Db.table(@jobs_table, job.connection)
+      |> Query.where("id", job.id)
+      |> Query.where("attempts", job.attempts)
+      |> Query.where("reserved_by", job.reserved_by)
+      |> Query.update(%{"reserved_at" => ts})
+
+    affected == 1
+  end
+
+  def work_next(queue \\ "default", opts \\ []) do
+    case reserve(queue, opts) do
+      nil ->
+        :empty
+
+      %Job{} = job ->
+        run_claimed_job(job, opts)
+    end
+  end
+
+  def work(queues \\ "default", opts \\ []) do
+    q_list = queues |> to_string() |> String.split(",") |> Enum.map(&String.trim/1) |> Enum.reject(&(&1 == ""))
+    sleep_ms = max(10, trunc(Keyword.get(opts, :sleep_ms, 250)))
+    max_jobs = max(0, trunc(Keyword.get(opts, :max_jobs, 0)))
+    stop_when_empty = !!Keyword.get(opts, :stop_when_empty, false)
+    work_loop(q_list, opts, sleep_ms, max_jobs, stop_when_empty, 0)
+  end
+
+  defp work_loop(_qs, _opts, _sleep, max_jobs, _stop, processed) when max_jobs > 0 and processed >= max_jobs,
+    do: processed
+
+  defp work_loop(qs, opts, sleep_ms, max_jobs, stop_when_empty, processed) do
+    found =
+      Enum.find_value(qs, fn q ->
+        case work_next(q, opts) do
+          :empty -> nil
+          status -> status
+        end
+      end)
+
+    case found do
+      nil ->
+        if stop_when_empty do
+          processed
+        else
+          Process.sleep(sleep_ms)
+          work_loop(qs, opts, sleep_ms, max_jobs, stop_when_empty, processed)
+        end
+
+      _ ->
+        work_loop(qs, opts, sleep_ms, max_jobs, stop_when_empty, processed + 1)
+    end
+  end
+
+  defp run_claimed_job(%Job{} = job, opts) do
+    now = Keyword.get(opts, :now) || System.system_time(:second)
+    handlers = State.get_global(@ns, :handlers, %{})
+
+    try do
+      handler =
+        Map.get(handlers, job.name) ||
+          raise RuntimeError, "No queue handler registered for job '#{job.name}'"
+
+      res =
+        case :erlang.fun_info(handler, :arity) do
+          {:arity, 2} -> handler.(job.payload, job)
+          {:arity, 1} -> handler.(job.payload)
+          _ -> handler.()
+        end
+
+      finish_success(job, res, now)
+      :processed
+    rescue
+      e ->
+        finish_failure(job, e, __STACKTRACE__, now)
+        :failed
+    end
+  end
+
+  defp finish_success(%Job{} = job, result, now) do
+    Db.transaction(
+      fn ->
+        deleted =
+          Db.table(@jobs_table, job.connection)
+          |> Query.where("id", job.id)
+          |> Query.where("attempts", job.attempts)
+          |> Query.where("reserved_by", job.reserved_by)
+          |> Query.delete()
+
+        if deleted == 1 do
+          if job.unique_key do
+            Db.table(@unique_table, job.connection)
+            |> Query.where("queue", job.queue)
+            |> Query.where("unique_key", job.unique_key)
+            |> Query.delete()
+          end
+
+          if Db.table(@progress_table, job.connection) |> Query.where("job_id", job.id) |> Query.exists?() do
+            updates = %{"status" => "completed", "progress" => 100, "updated_at" => now}
+            updates = if result != nil, do: Map.put(updates, "result", JSON.encode!(result)), else: updates
+
+            Db.table(@progress_table, job.connection)
+            |> Query.where("job_id", job.id)
+            |> Query.update(updates)
+          end
+        end
+      end,
+      connection: job.connection
+    )
+
+    safe_live_publish("job:#{job.id}", %{"status" => "completed", "progress" => 100}, job.connection)
+  end
+
+  defp finish_failure(%Job{} = job, exception, stacktrace, now) do
+    err_class = inspect(exception.__struct__)
+    err_msg = Exception.message(exception)
+    trace = Exception.format_stacktrace(stacktrace)
+
+    if job.attempts < job.max_attempts do
+      base = State.get_global(@ns, :backoff_base, 5)
+      delay = if base > 0, do: min(3600, base * Bitwise.bsl(1, max(0, job.attempts - 1))), else: 0
+
+      Db.table(@jobs_table, job.connection)
+      |> Query.where("id", job.id)
+      |> Query.where("attempts", job.attempts)
+      |> Query.where("reserved_by", job.reserved_by)
+      |> Query.update(%{
+        "reserved_at" => nil,
+        "reserved_by" => nil,
+        "available_at" => now + delay,
+        "last_error" => "#{err_class}: #{err_msg}"
+      })
+
+      if Db.table(@progress_table, job.connection) |> Query.where("job_id", job.id) |> Query.exists?() do
+        Db.table(@progress_table, job.connection)
+        |> Query.where("job_id", job.id)
+        |> Query.update(%{"status" => "pending", "error" => err_msg, "updated_at" => now})
+      end
+
+      safe_live_publish("job:#{job.id}", %{"status" => "pending", "error" => err_msg}, job.connection)
+    else
+      Db.transaction(
+        fn ->
+          deleted =
+            Db.table(@jobs_table, job.connection)
+            |> Query.where("id", job.id)
+            |> Query.where("attempts", job.attempts)
+            |> Query.where("reserved_by", job.reserved_by)
+            |> Query.delete()
+
+          if deleted == 1 do
+            if job.unique_key do
+              Db.table(@unique_table, job.connection)
+              |> Query.where("queue", job.queue)
+              |> Query.where("unique_key", job.unique_key)
+              |> Query.delete()
+            end
+
+            Db.table(@failed_table, job.connection)
+            |> Query.insert(%{
+              "queue" => job.queue,
+              "name" => job.name,
+              "payload" => JSON.encode!(job.payload),
+              "attempts" => job.attempts,
+              "exception_class" => err_class,
+              "error_message" => err_msg,
+              "trace" => trace,
+              "failed_at" => now
+            })
+
+            if Db.table(@progress_table, job.connection) |> Query.where("job_id", job.id) |> Query.exists?() do
+              Db.table(@progress_table, job.connection)
+              |> Query.where("job_id", job.id)
+              |> Query.update(%{"status" => "failed", "error" => err_msg, "updated_at" => now})
+            end
+          end
+        end,
+        connection: job.connection
+      )
+
+      safe_live_publish("job:#{job.id}", %{"status" => "failed", "error" => err_msg}, job.connection)
+    end
+  end
+
+  def report_progress(job_id, percent, message \\ nil, result \\ nil, queue \\ "default", name \\ "", conn \\ nil, now \\ nil) do
+    c = conn || default_connection()
+    ts = now || System.system_time(:second)
+    ttl = State.get_global(@ns, :progress_ttl, 3600)
+    pct = min(100, max(0, trunc(percent)))
+    res_json = if result != nil, do: JSON.encode!(result), else: nil
+
+    ensure_tables(c)
+
+    if Db.table(@progress_table, c) |> Query.where("job_id", job_id) |> Query.exists?() do
+      updates = %{"status" => "running", "progress" => pct, "message" => message, "updated_at" => ts, "expires_at" => ts + ttl}
+      updates = if res_json != nil, do: Map.put(updates, "result", res_json), else: updates
+      Db.table(@progress_table, c) |> Query.where("job_id", job_id) |> Query.update(updates)
+    else
+      Db.table(@progress_table, c)
+      |> Query.insert(%{
+        "job_id" => job_id,
+        "queue" => queue,
+        "name" => name,
+        "status" => "running",
+        "progress" => pct,
+        "message" => message,
+        "result" => res_json,
+        "updated_at" => ts,
+        "expires_at" => ts + ttl
+      })
+    end
+
+    safe_live_publish("job:#{job_id}", %{"status" => "running", "progress" => pct, "message" => message}, c)
+    :ok
+  end
+
+  def progress(job_id, connection \\ nil) do
+    c = connection || default_connection()
+
+    if not initialized?(c) do
+      nil
+    else
+      case Db.table(@progress_table, c) |> Query.where("job_id", job_id) |> Query.first() do
+        nil ->
+          case Db.table(@jobs_table, c) |> Query.find(job_id) do
+            nil ->
+              nil
+
+            j ->
+              %{
+                "jobId" => j["id"],
+                "queue" => j["queue"],
+                "name" => j["name"],
+                "status" => if(j["reserved_at"] != nil, do: "running", else: "pending"),
+                "progress" => 0,
+                "message" => nil,
+                "result" => nil,
+                "error" => j["last_error"],
+                "updatedAt" => j["reserved_at"] || j["created_at"]
+              }
+          end
+
+        row ->
+          %{
+            "jobId" => row["job_id"],
+            "queue" => row["queue"],
+            "name" => row["name"],
+            "status" => row["status"],
+            "progress" => row["progress"],
+            "message" => row["message"],
+            "result" => row["result"] && (case JSON.decode(row["result"]) do {:ok, v} -> v; _ -> row["result"] end),
+            "error" => row["error"],
+            "updatedAt" => row["updated_at"]
+          }
+      end
+    end
+  end
+
+  def recent_progress(limit \\ 25, connection \\ nil) do
+    c = connection || default_connection()
+
+    if not initialized?(c) do
+      []
+    else
+      Db.table(@progress_table, c)
+      |> Query.order_by("updated_at", "DESC")
+      |> Query.limit(limit)
+      |> Query.get()
+      |> Enum.map(fn row ->
+        %{
+          "jobId" => row["job_id"],
+          "queue" => row["queue"],
+          "name" => row["name"],
+          "status" => row["status"],
+          "progress" => row["progress"],
+          "message" => row["message"],
+          "error" => row["error"],
+          "updatedAt" => row["updated_at"]
+        }
+      end)
+    end
+  end
+
+  def stats(connection \\ nil, now \\ nil) do
+    c = connection || default_connection()
+    ts = now || System.system_time(:second)
+
+    if not initialized?(c) do
+      %{"pending" => 0, "delayed" => 0, "reserved" => 0, "failed" => 0, "queues" => %{}}
+    else
+      jobs = Db.table(@jobs_table, c) |> Query.get()
+      reserved = Enum.count(jobs, &(&1["reserved_at"] != nil))
+      delayed = Enum.count(jobs, &(&1["reserved_at"] == nil and (&1["available_at"] || 0) > ts))
+      pending = Enum.count(jobs, &(&1["reserved_at"] == nil and (&1["available_at"] || 0) <= ts))
+      failed_cnt = Db.table(@failed_table, c) |> Query.count()
+      queues = Enum.frequencies_by(jobs, &(&1["queue"] || "default"))
+      %{"pending" => pending, "delayed" => delayed, "reserved" => reserved, "failed" => failed_cnt, "queues" => queues}
+    end
+  end
+
+  def list(queue \\ nil, limit \\ 50, connection \\ nil) do
+    c = connection || default_connection()
+
+    if not initialized?(c) do
+      []
+    else
+      q = Db.table(@jobs_table, c)
+      q = if queue, do: Query.where(q, "queue", queue), else: q
+      q |> Query.order_by("priority", "DESC") |> Query.order_by("id", "ASC") |> Query.limit(limit) |> Query.get() |> Enum.map(&Job.from_row(&1, c))
+    end
+  end
+
+  def failed(limit \\ 50, connection \\ nil) do
+    c = connection || default_connection()
+
+    if not initialized?(c) do
+      []
+    else
+      Db.table(@failed_table, c) |> Query.order_by("failed_at", "DESC") |> Query.limit(limit) |> Query.get()
+    end
+  end
+
+  def retry(failed_id, connection \\ nil, now \\ nil) do
+    c = connection || default_connection()
+    ts = now || System.system_time(:second)
+    ensure_tables(c)
+
+    Db.transaction(
+      fn ->
+        row = Db.table(@failed_table, c) |> Query.find(failed_id) || raise(RuntimeError, "Failed job #{failed_id} not found")
+        payload = case JSON.decode(row["payload"] || "{}") do {:ok, m} -> m; _ -> %{} end
+        new_id = dispatch(row["name"], payload, queue: row["queue"], connection: c, now: ts)
+        Db.table(@failed_table, c) |> Query.where("id", failed_id) |> Query.delete()
+        new_id
+      end,
+      connection: c
+    )
+  end
+
+  def retry_all(connection \\ nil) do
+    c = connection || default_connection()
+    failed(500, c) |> Enum.map(&retry(&1["id"], c))
+  end
+
+  def forget(failed_id, connection \\ nil) do
+    c = connection || default_connection()
+    if not initialized?(c), do: false, else: (Db.table(@failed_table, c) |> Query.where("id", failed_id) |> Query.delete()) > 0
+  end
+
+  def flush_failed(connection \\ nil) do
+    c = connection || default_connection()
+    if not initialized?(c), do: 0, else: Db.table(@failed_table, c) |> Query.delete()
+  end
+
+  def clear(queue \\ nil, connection \\ nil) do
+    c = connection || default_connection()
+
+    if not initialized?(c) do
+      0
+    else
+      jq = Db.table(@jobs_table, c)
+      uq = Db.table(@unique_table, c)
+      jq = if queue, do: Query.where(jq, "queue", queue), else: jq
+      uq = if queue, do: Query.where(uq, "queue", queue), else: uq
+      Query.delete(uq)
+      Query.delete(jq)
+    end
+  end
+
+  @doc "H-19: Ownership check + Live channel guard for `job:{id}`."
+  def owner_of(job_id, connection \\ nil) do
+    c = connection || default_connection()
+
+    if not initialized?(c) do
+      nil
+    else
+      case Db.table(@progress_table, c) |> Query.where("job_id", job_id) |> Query.first() do
+        %{"owner" => o} when is_binary(o) -> o
+        _ ->
+          case Db.table(@jobs_table, c) |> Query.find(job_id) do
+            %{"owner" => o} when is_binary(o) -> o
+            _ -> nil
+          end
+      end
+    end
+  end
+
+  def is_owner?(job_id, user_id, connection \\ nil) do
+    case {owner_of(job_id, connection), user_id} do
+      {o, u} when is_binary(o) and u != nil ->
+        us = to_string(u)
+        byte_size(o) == byte_size(us) and :crypto.hash_equals(o, us)
+
+      _ ->
+        false
+    end
+  end
+
+  def job_guard(user_key \\ "id", connection \\ nil) do
+    fn user, id ->
+      cond do
+        not is_map(user) -> false
+        not is_binary(id) or not Regex.match?(~r/^[1-9][0-9]{0,17}\z/, id) -> false
+        true -> is_owner?(String.to_integer(id), Map.get(user, user_key), connection)
+      end
+    end
+  end
+
+  def reset do
+    State.clear_global(@ns)
+    :ok
+  end
+
+  defp default_connection, do: State.get_global(@ns, :connection, "default")
+
+  defp safe_live_publish(channel, payload, conn) do
+    if Code.ensure_loaded?(Live) do
+      try do
+        Live.publish(channel, payload, "progress", conn)
+      rescue
+        _ -> :ok
+      end
+    end
+  end
+end

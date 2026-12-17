@@ -1,0 +1,71 @@
+defmodule Forum.Ui.Pages.Categories do
+  alias Lyn.Page
+  alias Forum.App.{Auth, Db, Format, Forum}
+
+  def Categories do
+    Page.title("Categories · Agora")
+
+    <div class="content-wide">
+      <div class="page-head"><h1>Categories</h1></div>
+      <CategoryGrid tree={Forum.category_tree(Auth.current_user())} />
+    </div>
+  end
+
+  @route "/c/{slug}"
+  def CategoryPage(slug :: string, sort :: string \\ "hot", filter :: string \\ "", page :: integer \\ 1) do
+    viewer = Auth.current_user()
+    cat = Forum.category_by_slug(slug) || Page.not_found()
+
+    if not Forum.can_see_category(viewer, %{"staff_only" => if(cat["staffOnly"], do: 1, else: 0)}) do
+      Page.not_found()
+    end
+
+    children =
+      case Enum.find(Forum.category_tree(viewer), fn c -> c["id"] == cat["id"] end) do
+        %{"children" => ch} -> ch
+        _ -> []
+      end
+
+    ids = [cat["id"] | Enum.map(children, & &1["id"])]
+    parent = if cat["parentId"] != nil, do: Db.row("SELECT name, slug, color FROM categories WHERE id = ?", [cat["parentId"]]), else: nil
+    sort = if sort in ["hot", "active", "new", "top", "views"], do: sort, else: "hot"
+    page = max(1, page)
+    feed = Forum.thread_feed(viewer, %{sort: sort, filter: filter, page: page, categoryIds: ids})
+    Page.title(cat["name"] <> " · Agora")
+
+    <div class="with-sidebar">
+      <div class="content">
+        <div class="category-hero" style={%{"--c" => cat["color"]}}>
+          {if parent != nil do
+            <a class="crumb" href={"/c/" <> parent["slug"]}>{parent["name"]} ›</a>
+          else
+            nil
+          end}
+          <h1>{cat["name"]}</h1>
+          <p>{cat["description"]}</p>
+          <div class="category-hero-meta">
+            <span>{Format.short_num(cat["threadCount"])} threads</span>
+            {if cat["qa"], do: <span class="chip">Q&amp;A: answers can be accepted</span>, else: nil}
+            {if cat["minTrust"] > 0, do: <span class="chip">Starting threads needs trust level {cat["minTrust"]}</span>, else: nil}
+            {if viewer != nil do
+              <a class="btn btn-primary btn-sm" href={"/new?category=" <> Integer.to_string(cat["id"])}>+ New thread here</a>
+            else
+              nil
+            end}
+          </div>
+          {if length(children) > 0 do
+            <div class="subcat-strip">
+              {Enum.map(children, fn c -> <CategoryChip category={c} /> end)}
+            </div>
+          else
+            nil
+          end}
+        </div>
+        <FeedTabs base={"/c/" <> slug} sort={sort} filter={filter} signed_in={viewer != nil} />
+        <ThreadList threads={feed["threads"]} show_category={length(children) > 0} empty="No threads in this category yet. Start one!" />
+        <Pagination page={page} pages={feed["pages"]} base={"/c/" <> slug <> "?sort=" <> sort <> if(filter != "", do: "&filter=" <> filter, else: "")} />
+      </div>
+      <ForumSidebar viewer={viewer} />
+    </div>
+  end
+end

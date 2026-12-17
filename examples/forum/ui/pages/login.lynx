@@ -1,0 +1,13 @@
+defmodule Forum.Ui.Pages.Login do
+  alias Lyn.Page
+  alias Forum.App.Auth
+
+  def Login(next :: string \\ "/") do
+    if Auth.current_user() != nil do
+      Page.redirect(Auth.safe_next(next))
+    end
+
+    Page.title("Sign in · Agora")
+    <div class="auth-page"><LoginForm next={Auth.safe_next(next)} /></div>
+  end
+end

@@ -1,0 +1,28 @@
+defmodule Coop.Ui.Pages.Appliances do
+  alias Coop.Ui.Actions.Auth
+  alias Coop.Ui.Data.Store
+
+  def Appliances do
+    m = Auth.page_member()
+    data = Store.get_loan_page_data(m["id"])
+    badges = Auth.member_badges(m["id"])
+
+    app_cfg =
+      Enum.find(data["configs"] || [], fn c -> c["isAppliance"] and c["active"] end) ||
+        List.first(data["configs"] || [])
+
+    first_app = List.first(data["appliances"] || [])
+    first_price = if first_app, do: first_app["memberPrice"], else: 0
+    quote_data = Store.preview_loan_quote(app_cfg["id"], max(1000, first_price - 2500), 12, 2500)
+
+    <Shell
+      title="Appliance Loans"
+      subtitle="Finance Coop Mart appliances & laptops with flexible member terms"
+      active_path="/appliances"
+      member={data["member"]}
+      badges={badges}
+    >
+      <AppliancePortal initial={data} app_cfg={app_cfg} initial_quote={quote_data} />
+    </Shell>
+  end
+end

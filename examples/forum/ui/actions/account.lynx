@@ -1,0 +1,89 @@
+defmodule Forum.Ui.Actions.Account do
+  alias Lyn.Runtime.RpcError
+  alias Forum.App.{Auth, Format, Messages, Moderation, Notify, Users}
+
+  def unread_now do
+    Notify.unread_counts(Format.to_int(Auth.require_user()["id"]))
+  end
+
+  def load_notifications(filter :: string \\ "all", limit :: integer \\ 60) do
+    Notify.notification_list(Format.to_int(Auth.require_user()["id"]), filter, min(100, max(1, limit)))
+  end
+
+  def read_notifications(ids :: list \\ []) do
+    user = Auth.require_user()
+    uid = Format.to_int(user["id"])
+    Notify.mark_notifications_read(uid, ids)
+    Notify.unread_counts(uid)
+  end
+
+  def save_profile(
+        display_name :: string,
+        bio :: string,
+        location :: string,
+        hue :: integer,
+        notify_mentions :: boolean,
+        notify_reactions :: boolean
+      ) do
+    Users.update_profile(Format.to_int(Auth.require_user()["id"]), display_name, bio, location, hue, notify_mentions, notify_reactions)
+  end
+
+  def save_password(current :: string, new_pw :: string, confirm :: string) do
+    if new_pw != confirm do
+      raise RpcError.new("The new passwords don't match.", 422)
+    end
+
+    Users.change_password(Format.to_int(Auth.require_user()["id"]), current, new_pw)
+    "Password changed."
+  end
+
+  def send_message(conversation_id :: integer, body :: string) do
+    Messages.add_message(Auth.require_user(), conversation_id, body)
+  end
+
+  def poll_messages(conversation_id :: integer, after_id :: integer) do
+    user = Auth.require_user()
+    uid = Format.to_int(user["id"])
+
+    if is_nil(Messages.conversation_view(conversation_id, uid)) do
+      raise RpcError.new("Conversation not found.", 404)
+    end
+
+    list = Messages.messages_after(conversation_id, after_id)
+    Messages.mark_conversation_read(conversation_id, uid)
+    list
+  end
+
+  def new_conversation(to :: string, subject :: string, body :: string) do
+    names = Regex.split(~r/[\s,]+/, to_string(to), trim: true)
+    id = Messages.start_conversation(Auth.require_user(), names, subject, body)
+    "/messages/#{id}"
+  end
+
+  def resolve_report(post_id :: integer, action :: string, note :: string \\ "") do
+    mod = Auth.require_user()
+    Moderation.resolve_flags(mod, post_id, action, String.trim(note))
+    Moderation.report_queue("open")
+  end
+
+  def suspend_member(user_id :: integer, days :: integer, reason :: string) do
+    mod = Auth.require_user()
+
+    if days > 0 and String.trim(reason) == "" do
+      raise RpcError.new("Give a reason: the member will see it.", 422)
+    end
+
+    Moderation.suspend_user(mod, user_id, max(0, min(365, days)), String.trim(reason))
+    Moderation.admin_user_list("", "recent")
+  end
+
+  def change_role(user_id :: integer, role :: string) do
+    Moderation.set_role(Auth.require_user(), user_id, role)
+    Moderation.admin_user_list("", "recent")
+  end
+
+  def find_members(q :: string, sort :: string) do
+    Moderation.require_staff(Auth.require_user())
+    Moderation.admin_user_list(String.trim(q), sort)
+  end
+end

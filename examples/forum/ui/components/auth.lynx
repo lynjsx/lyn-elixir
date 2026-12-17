@@ -1,0 +1,200 @@
+defmodule Forum.Ui.Components.Auth do
+  alias Forum.Ui.Actions.Auth, as: AuthActions, warn: false
+
+  def LoginForm(next \\ "/") do
+    login = state("")
+    password = state("")
+    error = state("")
+    busy = state(false)
+
+    <div class="auth-card">
+      <h1>Sign in to Agora</h1>
+      {if error != "", do: <div class="flash flash-danger" role="alert">{error}</div>, else: nil}
+      <form
+        class="stack"
+        onSubmit={fn e ->
+          e.preventDefault()
+          busy = true
+          error = ""
+
+          try do
+            url = AuthActions.sign_in(login, password, next)
+            location.assign(url)
+          rescue
+            ex ->
+              error = Exception.message(ex)
+              busy = false
+          end
+        end}
+      >
+        <label class="field">
+          Username or email
+          <input class="input" name="login" autocomplete="username" required value={login} onInput={fn e -> login = e.target.value end} />
+        </label>
+        <label class="field">
+          Password
+          <input class="input" type="password" name="password" autocomplete="current-password" required value={password} onInput={fn e -> password = e.target.value end} />
+        </label>
+        <button class="btn btn-primary btn-block" type="submit" disabled={busy}>
+          {if busy, do: "Signing in…", else: "Sign in"}
+        </button>
+      </form>
+      <p class="muted center">New here? <a href="/signup">Create an account</a></p>
+      <div class="demo-accounts">
+        <div class="demo-title">Demo accounts (password <code>agora-demo</code>)</div>
+        <div class="demo-grid">
+          <button
+            type="button"
+            class="demo"
+            disabled={busy}
+            onClick={fn ->
+              busy = true
+              url = AuthActions.demo_sign_in("ada", next)
+              location.assign(url)
+            end}
+          >
+            <strong>Ada</strong><span>Admin</span>
+          </button>
+          <button
+            type="button"
+            class="demo"
+            disabled={busy}
+            onClick={fn ->
+              busy = true
+              url = AuthActions.demo_sign_in("mira", next)
+              location.assign(url)
+            end}
+          >
+            <strong>Mira</strong><span>Moderator</span>
+          </button>
+          <button
+            type="button"
+            class="demo"
+            disabled={busy}
+            onClick={fn ->
+              busy = true
+              url = AuthActions.demo_sign_in("tomas", next)
+              location.assign(url)
+            end}
+          >
+            <strong>Tomás</strong><span>Top helper</span>
+          </button>
+          <button
+            type="button"
+            class="demo"
+            disabled={busy}
+            onClick={fn ->
+              busy = true
+              url = AuthActions.demo_sign_in("sam", next)
+              location.assign(url)
+            end}
+          >
+            <strong>Sam</strong><span>Asks questions</span>
+          </button>
+          <button
+            type="button"
+            class="demo"
+            disabled={busy}
+            onClick={fn ->
+              busy = true
+              url = AuthActions.demo_sign_in("felix", next)
+              location.assign(url)
+            end}
+          >
+            <strong>Felix</strong><span>New member</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  end
+
+  def SignupForm do
+    username = state("")
+    name = state("")
+    email = state("")
+    password = state("")
+    error = state("")
+    busy = state(false)
+
+    u_chars = Enum.reject(String.split(username, ""), fn ch -> ch == "" end)
+    valid_name =
+      String.length(username) >= 3 and
+        String.length(username) <= 20 and
+        Enum.all?(u_chars, fn ch -> String.contains?("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", ch) end)
+
+    pw_len = String.length(password)
+    pw_chars = Enum.reject(String.split(password, ""), fn ch -> ch == "" end)
+    has_lower = String.upcase(password) != password
+    has_upper = String.downcase(password) != password
+    has_digit = Enum.any?(pw_chars, fn ch -> String.contains?("0123456789", ch) end)
+    has_sym = Enum.any?(pw_chars, fn ch -> not String.contains?("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", ch) end)
+
+    classes =
+      (if has_lower, do: 1, else: 0) +
+        (if has_upper, do: 1, else: 0) +
+        (if has_digit, do: 1, else: 0) +
+        (if has_sym, do: 1, else: 0)
+
+    score =
+      if pw_len < 8 do
+        0
+      else
+        min(4, (if pw_len >= 12, do: 2, else: 1) + (if classes >= 3, do: 2, else: if(classes >= 2, do: 1, else: 0)))
+      end
+
+    score_label = Enum.at(["Too short", "Weak", "Okay", "Good", "Strong"], score)
+
+    <div class="auth-card">
+      <h1>Join Agora</h1>
+      <p class="muted">Ask questions, help others, earn reputation and badges.</p>
+      {if error != "", do: <div class="flash flash-danger" role="alert">{error}</div>, else: nil}
+      <form
+        class="stack"
+        onSubmit={fn e ->
+          e.preventDefault()
+          busy = true
+          error = ""
+
+          try do
+            url = AuthActions.sign_up(username, name, email, password)
+            location.assign(url)
+          rescue
+            ex ->
+              error = Exception.message(ex)
+              busy = false
+          end
+        end}
+      >
+        <label class="field">
+          Username
+          <input class="input" autocomplete="username" required maxlength="20" value={username} onInput={fn e -> username = e.target.value end} />
+          <span class={if username != "" and not valid_name, do: "hint warn", else: "hint"}>
+            {if username != "" and not valid_name do
+              "3 to 20 letters, digits or _"
+            else
+              "People will mention you as @" <> if(username != "", do: username, else: "username")
+            end}
+          </span>
+        </label>
+        <label class="field">
+          Display name
+          <input class="input" autocomplete="name" maxlength="40" value={name} onInput={fn e -> name = e.target.value end} />
+        </label>
+        <label class="field">
+          Email
+          <input class="input" type="email" autocomplete="email" required value={email} onInput={fn e -> email = e.target.value end} />
+        </label>
+        <label class="field">
+          Password
+          <input class="input" type="password" autocomplete="new-password" required minlength="8" value={password} onInput={fn e -> password = e.target.value end} />
+          <span class="strength" aria-hidden="true"><span class={"strength-bar s" <> to_string(score)}></span></span>
+          <span class="hint">{if password == "", do: "At least 8 characters", else: score_label}</span>
+        </label>
+        <button class="btn btn-primary btn-block" type="submit" disabled={busy or not valid_name or score == 0}>
+          {if busy, do: "Creating account…", else: "Create account"}
+        </button>
+      </form>
+      <p class="muted center">Already a member? <a href="/login">Sign in</a></p>
+    </div>
+  end
+end

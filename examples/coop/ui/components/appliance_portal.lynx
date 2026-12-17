@@ -1,0 +1,447 @@
+defmodule Coop.Ui.Components.AppliancePortal do
+  alias Coop.Ui.Actions.Auth
+  alias Coop.Ui.Data.Store
+  alias Lyn.Runtime.RpcError
+
+  def get_appliance_quote(config_id :: integer, principal :: float, term_months :: float, down_payment :: float) do
+    case Auth.require_active_member() do
+      nil -> nil
+      _m -> Store.preview_loan_quote(config_id, principal, term_months, down_payment)
+    end
+  end
+
+  def submit_appliance_loan(config_id :: integer, appliance_product_id :: integer, principal :: float, term_months :: float, down_payment :: float, co_maker_ids :: list) do
+    case Auth.require_active_member() do
+      nil ->
+        %{"ok" => false, "error" => "Sign in required."}
+
+      m ->
+        Store.apply_for_loan(m["id"], %{
+          "configId" => config_id,
+          "applianceProductId" => appliance_product_id,
+          "principal" => principal,
+          "termMonths" => term_months,
+          "downPayment" => down_payment,
+          "coMakerIds" => co_maker_ids
+        })
+    end
+  end
+
+  def submit_appliance_delivery(loan_id :: integer) do
+    case Auth.require_active_member() do
+      nil -> %{"ok" => false, "error" => "Sign in required."}
+      m -> Store.mark_appliance_delivered(m["id"], loan_id)
+    end
+  end
+
+  def fetch_appliance_refresh do
+    case Auth.require_active_member() do
+      nil -> raise RpcError.new("Unauthorized", 401)
+      m -> Store.get_loan_page_data(m["id"])
+    end
+  end
+
+  def AppliancePortal(initial, app_cfg, initial_quote \\ nil) do
+    first_app = List.first(initial["appliances"] || [])
+    data = state(initial)
+    selected_prod_id = state(if first_app, do: first_app["id"], else: 0)
+    down_payment = state("2500")
+    down_payment_num = state(2500)
+    term_months = state("12")
+    term_months_num = state(12)
+    selected_co_makers = state([])
+    busy = state(false)
+    feedback = state("")
+    feedback_tone = state("info")
+    quote_data = state(initial_quote)
+
+    selected_prod = Enum.find(data["appliances"] || [], fn item -> item["id"] == selected_prod_id end) || List.first(data["appliances"] || [])
+    cash_price = if selected_prod != nil, do: selected_prod["memberPrice"], else: 0
+    financed_principal = max(1000, cash_price - down_payment_num)
+    my_appliance_loans = Enum.filter(data["myLoans"] || [], fn loan -> loan["isAppliance"] end)
+    can_staff = initial["member"]["isEmployee"] or initial["member"]["isDirector"]
+
+    <div style={%{"display" => "flex", "flex-direction" => "column", "gap" => "20px"}}>
+      {if feedback != "" do
+        <div class={["alert", "alert-" <> feedback_tone]}>{feedback}</div>
+      else
+        nil
+      end}
+
+      <div class="grid grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Appliance Loan Configurator</h2>
+              <div class="card-sub">{app_cfg["name"]} · {app_cfg["interestRateAnnual"]}% {app_cfg["interestMethod"]} p.a.</div>
+            </div>
+            <a class="btn btn-sm" href="/store">Browse Store</a>
+          </div>
+
+          <form
+            class="form-grid"
+            onSubmit={fn evt ->
+              evt.preventDefault()
+
+              if selected_prod != nil do
+                busy = true
+                res = submit_appliance_loan(app_cfg["id"], selected_prod["id"], financed_principal, term_months_num, down_payment_num, selected_co_makers)
+                busy = false
+
+                if not res["ok"] do
+                  feedback_tone = "danger"
+                  feedback = res["error"] || "Appliance loan submission failed."
+                else
+                  selected_co_makers = []
+                  feedback_tone = "success"
+                  feedback = "Appliance Loan " <> to_string(res["loanNumber"] || "") <> " submitted!"
+                  data = fetch_appliance_refresh()
+                end
+              end
+            end}
+          >
+            <div class="field full">
+              <label for="app-prod">Select Appliance / Gadget</label>
+              <select
+                id="app-prod"
+                value={to_string(selected_prod_id)}
+                onChange={fn evt ->
+                  pid = parseInt(evt.target.value, 10) || 0
+                  selected_prod_id = pid
+                  picked = Enum.find(data["appliances"] || [], fn item -> item["id"] == pid end)
+                  price = if picked != nil, do: picked["memberPrice"], else: 0
+                  fin = max(1000, price - down_payment_num)
+                  quote_data = get_appliance_quote(app_cfg["id"], fin, term_months_num, down_payment_num)
+                end}
+              >
+                {Enum.map(data["appliances"], fn item ->
+                  <option key={item["id"]} value={to_string(item["id"])}>
+                    {item["name"]} — Member ₱{case number_format(item["memberPrice"], 3) do
+                      fv ->
+                        cond do
+                          String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                          String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                          String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                          true -> fv
+                        end
+                    end} ({item["stock"]} left)
+                  </option>
+                end)}
+              </select>
+            </div>
+
+            {if selected_prod != nil do
+              <div class="field full">
+                <div class="alert alert-info">
+                  <strong>{selected_prod["sku"]}</strong> · Warranty: {selected_prod["warrantyMonths"]} months · Member Price:{" "}
+                  <strong>
+                    ₱{case number_format(selected_prod["memberPrice"], 3) do
+                      fv ->
+                        cond do
+                          String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                          String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                          String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                          true -> fv
+                        end
+                    end}
+                  </strong>{" "}
+                  (Retail ₱{case number_format(selected_prod["retailPrice"], 3) do
+                    fv ->
+                      cond do
+                        String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                        String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                        String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                        true -> fv
+                      end
+                  end})
+                </div>
+              </div>
+            else
+              nil
+            end}
+
+            <div class="field">
+              <label for="app-dp">Down Payment (₱)</label>
+              <input
+                id="app-dp"
+                type="number"
+                min="0"
+                step="500"
+                value={down_payment}
+                onInput={fn evt ->
+                  raw_dp = evt.target.value
+                  dp_val = parseFloat(raw_dp) || 0
+                  down_payment = raw_dp
+                  down_payment_num = dp_val
+                  fin = max(1000, cash_price - dp_val)
+                  quote_data = get_appliance_quote(app_cfg["id"], fin, term_months_num, dp_val)
+                end}
+              />
+            </div>
+
+            <div class="field">
+              <label for="app-term">Installment Term (Months)</label>
+              <input
+                id="app-term"
+                type="number"
+                min={app_cfg["minTermMonths"]}
+                max={app_cfg["maxTermMonths"]}
+                value={term_months}
+                onInput={fn evt ->
+                  raw_tm = evt.target.value
+                  tm_val = parseFloat(raw_tm) || 1
+                  term_months = raw_tm
+                  term_months_num = tm_val
+                  quote_data = get_appliance_quote(app_cfg["id"], financed_principal, tm_val, down_payment_num)
+                end}
+              />
+            </div>
+
+            <div class="field full">
+              <label>Co-Maker Selection (Need {app_cfg["requiredCoMakers"]})</label>
+              <div style={%{"display" => "flex", "flex-wrap" => "wrap", "gap" => "8px", "margin-top" => "4px"}}>
+                {Enum.map(data["peers"], fn peer ->
+                  <button
+                    key={peer["id"]}
+                    type="button"
+                    class={["btn btn-sm", if(Enum.member?(selected_co_makers, peer["id"]), do: "btn-primary")]}
+                    onClick={fn ->
+                      selected_co_makers =
+                        if Enum.member?(selected_co_makers, peer["id"]) do
+                          Enum.filter(selected_co_makers, fn cid -> cid != peer["id"] end)
+                        else
+                          selected_co_makers ++ [peer["id"]]
+                        end
+                    end}
+                  >
+                    {if Enum.member?(selected_co_makers, peer["id"]), do: "✓ ", else: "+ "}{peer["name"]}
+                  </button>
+                end)}
+              </div>
+            </div>
+
+            <div class="field full">
+              <button class="btn btn-primary" type="submit" disabled={busy or selected_prod == nil}>
+                Apply for Appliance Loan (₱{case number_format(financed_principal, 3) do
+                  fv ->
+                    cond do
+                      String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                      String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                      String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                      true -> fv
+                    end
+                end})
+              </button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Financing Breakdown</h2>
+          </div>
+          {if quote_data == nil do
+            <div class="empty-state">Calculating installment plan...</div>
+          else
+            <div style={%{"display" => "flex", "flex-direction" => "column", "gap" => "12px"}}>
+              <div class="grid grid-2">
+                <div class="stat-card">
+                  <span class="stat-label">Financed Amount</span>
+                  <span class="stat-value">
+                    ₱{case number_format(quote_data["quote"]["principal"], 3) do
+                      fv ->
+                        cond do
+                          String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                          String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                          String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                          true -> fv
+                        end
+                    end}
+                  </span>
+                </div>
+                <div class="stat-card">
+                  <span class="stat-label">Monthly Amortization</span>
+                  <span class="stat-value">
+                    ₱{case number_format(quote_data["quote"]["monthlyPayment"], 3) do
+                      fv ->
+                        cond do
+                          String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                          String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                          String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                          true -> fv
+                        end
+                    end}
+                  </span>
+                </div>
+              </div>
+              <table>
+                <tbody>
+                  <tr>
+                    <td>Member Cash Price</td>
+                    <td class="num">
+                      ₱{case number_format(cash_price, 3) do
+                        fv ->
+                          cond do
+                            String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                            String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                            String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                            true -> fv
+                          end
+                      end}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>Less: Down Payment</td>
+                    <td class="num">
+                      -₱{case number_format(down_payment_num, 3) do
+                        fv ->
+                          cond do
+                            String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                            String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                            String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                            true -> fv
+                          end
+                      end}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>Processing Fee</td>
+                    <td class="num">
+                      ₱{case number_format(quote_data["quote"]["processingFee"], 3) do
+                        fv ->
+                          cond do
+                            String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                            String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                            String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                            true -> fv
+                          end
+                      end}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>Total Interest ({quote_data["quote"]["termMonths"]} mos)</td>
+                    <td class="num">
+                      ₱{case number_format(quote_data["quote"]["totalInterest"], 3) do
+                        fv ->
+                          cond do
+                            String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                            String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                            String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                            true -> fv
+                          end
+                      end}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td><strong>Total Financed Payable</strong></td>
+                    <td class="num">
+                      <strong>
+                        ₱{case number_format(quote_data["quote"]["totalPayable"], 3) do
+                          fv ->
+                            cond do
+                              String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                              String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                              String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                              true -> fv
+                            end
+                        end}
+                      </strong>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          end}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">My Appliance Loan Applications &amp; Delivery Status</h2>
+        </div>
+        {if length(my_appliance_loans) == 0 do
+          <div class="empty-state">No appliance loans yet.</div>
+        else
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Loan #</th>
+                  <th>Appliance</th>
+                  <th class="num">Financed</th>
+                  <th class="num">Monthly</th>
+                  <th>Loan Status</th>
+                  <th>Delivery</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {Enum.map(my_appliance_loans, fn loan ->
+                  <tr key={loan["id"]}>
+                    <td class="mono">{loan["loanNumber"]}</td>
+                    <td>{if loan["applianceName"] != nil and loan["applianceName"] != "", do: loan["applianceName"], else: loan["purpose"]}</td>
+                    <td class="num">
+                      ₱{case number_format(loan["principal"], 3) do
+                        fv ->
+                          cond do
+                            String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                            String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                            String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                            true -> fv
+                          end
+                      end}
+                    </td>
+                    <td class="num">
+                      ₱{case number_format(loan["monthlyPayment"], 3) do
+                        fv ->
+                          cond do
+                            String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                            String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                            String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                            true -> fv
+                          end
+                      end}
+                    </td>
+                    <td><span class="badge">{loan["status"]}</span></td>
+                    <td>
+                      <span class="badge badge-info">
+                        {if loan["deliveryStatus"] != nil and loan["deliveryStatus"] != "", do: loan["deliveryStatus"], else: "pending"}
+                      </span>
+                    </td>
+                    <td>
+                      {if can_staff and loan["deliveryStatus"] == "approved_for_release" do
+                        <button
+                          type="button"
+                          class="btn btn-primary btn-sm"
+                          disabled={busy}
+                          onClick={fn ->
+                            busy = true
+                            res = submit_appliance_delivery(loan["id"])
+                            busy = false
+
+                            if not res["ok"] do
+                              feedback_tone = "danger"
+                              feedback = res["error"] || "Update failed."
+                            else
+                              feedback_tone = "success"
+                              feedback = "Appliance marked as delivered & released!"
+                              data = fetch_appliance_refresh()
+                            end
+                          end}
+                        >
+                          Mark Delivered
+                        </button>
+                      else
+                        nil
+                      end}
+                    </td>
+                  </tr>
+                end)}
+              </tbody>
+            </table>
+          </div>
+        end}
+      </div>
+    </div>
+  end
+end

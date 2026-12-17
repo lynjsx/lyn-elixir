@@ -1,0 +1,7 @@
+{
+  "sources": {
+    "ui": "Site.Ui"
+  },
+  "cache": ".lyn-cache",
+  "navigation": "spa"
+}

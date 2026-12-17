@@ -1,0 +1,108 @@
+defmodule Forum.Ui.Components.Sidebar do
+  alias Forum.App.{Format, Forum, Users}
+
+  def ForumSidebar(viewer, trending \\ []) do
+    stats = Forum.forum_stats()
+    tags = if trending != [], do: trending, else: Forum.trending_tags(viewer, 12)
+    top = Users.leaderboard("week", 5)
+    online = Users.online_users()
+
+    <aside class="sidebar" aria-label="Forum overview">
+      {if viewer == nil do
+        <section class="side-card side-cta">
+          <h2>New here?</h2>
+          <p>Agora is a community for people who build for the web. Ask questions, share projects, earn reputation.</p>
+          <a class="btn btn-primary" href="/signup">Create an account</a>
+        </section>
+      else
+        nil
+      end}
+      <section class="side-card">
+        <h2>Forum</h2>
+        <div class="stat-grid">
+          <Stat label="threads" value={Format.short_num(stats["threads"])} />
+          <Stat label="posts" value={Format.short_num(stats["posts"])} />
+          <Stat label="members" value={Format.short_num(stats["users"])} />
+          <Stat label="solved" value={Format.short_num(stats["solved"])} />
+        </div>
+        <p class="muted small">
+          {stats["postsToday"]} posts in the last 24 hours.{if stats["newest"] != nil, do: " Newest member: ", else: ""}
+          {if stats["newest"] != nil do
+            <a href={"/u/" <> String.downcase(stats["newest"]["username"])}>{stats["newest"]["name"]}</a>
+          else
+            nil
+          end}
+        </p>
+      </section>
+      <section class="side-card">
+        <h2>Trending tags</h2>
+        <div class="tag-cloud">
+          {Enum.map(tags, fn t ->
+            <a
+              class="tag"
+              href={"/tag/" <> URI.encode_www_form(t["name"])}
+              title={"#{t["count"]} threads, #{t["recent"]} in the last two weeks"}
+            >
+              #{t["name"]} <span class="tag-count">{t["count"]}</span>
+            </a>
+          end)}
+        </div>
+      </section>
+      <section class="side-card">
+        <h2>Top this week <a class="side-more" href="/leaderboard">all →</a></h2>
+        <ol class="mini-board">
+          {Enum.map(top, fn u ->
+            <li>
+              <UserLink user={u} size="xs" />
+              <span class="gain">+{u["gained"]}</span>
+            </li>
+          end)}
+        </ol>
+      </section>
+      <section class="side-card">
+        <h2>Online now <span class="muted">({length(online)})</span></h2>
+        <div class="online">
+          {Enum.map(online, fn u ->
+            <Avatar name={u["name"]} hue={u["hue"]} size="sm" username={u["username"]} />
+          end)}
+        </div>
+      </section>
+    </aside>
+  end
+
+  def CategoryGrid(tree) do
+    <div class="category-grid">
+      {Enum.map(tree, fn c ->
+        <section class="category-card" style={%{"--c" => c["color"]}}>
+          <h2>
+            <a href={"/c/" <> c["slug"]}>{c["name"]}</a>
+            {if c["staffOnly"], do: <span class="role role-mod">staff</span>, else: nil}
+          </h2>
+          <p>{c["description"]}</p>
+          {if length(c["children"]) > 0 do
+            <ul class="subcats">
+              {Enum.map(c["children"], fn s ->
+                <li>
+                  <a href={"/c/" <> s["slug"]} style={%{"--c" => s["color"]}}>
+                    <span class="cat-dot"></span>{s["name"]}
+                  </a>{" "}
+                  <span class="muted">{s["threadCount"]}</span>
+                </li>
+              end)}
+            </ul>
+          else
+            nil
+          end}
+          <div class="category-foot">
+            <span>{Format.short_num(c["threadCount"])} threads · {Format.short_num(c["postCount"])} posts</span>
+            {if c["latest"] != nil do
+              <a class="latest" href={"/t/" <> Integer.to_string(c["latest"]["id"])}>Latest: {c["latest"]["title"]}</a>
+            else
+              nil
+            end}
+          </div>
+        </section>
+      end)}
+    </div>
+  end
+end

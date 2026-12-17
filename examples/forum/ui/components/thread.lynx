@@ -1,0 +1,456 @@
+defmodule Forum.Ui.Components.Thread do
+  alias Forum.App.Format
+  alias Forum.Ui.Actions.Posts, warn: false
+
+  def ThreadList(threads, empty \\ "No threads here yet.", show_category \\ true) do
+    if threads == [] do
+      <EmptyState title={empty} />
+    else
+      <ol class="thread-list">
+        {Enum.map(threads, fn t ->
+          unread = t["unread"]
+          has_unread = unread != nil and unread > 0
+
+          <li
+            class={[
+              "thread-row",
+              if(has_unread, do: "has-unread"),
+              if(unread == nil, do: "is-new"),
+              if(t["pinned"], do: "is-pinned")
+            ]}
+          >
+            <div class="thread-votes" title="Score of the opening post">
+              <span class={["score", if(t["score"] > 0, do: "pos")]}>{t["score"]}</span>
+              <span class="thread-votes-label">votes</span>
+            </div>
+            <div
+              class={["thread-replies", if(t["solved"], do: "solved", else: if(t["replies"] == 0, do: "none"))]}
+              title={if t["solved"], do: "Solved", else: "Replies"}
+            >
+              <span>{if t["solved"], do: "✓ ", else: ""}{t["replies"]}</span>
+              <span class="thread-votes-label">{if t["replies"] == 1, do: "reply", else: "replies"}</span>
+            </div>
+            <div class="thread-main">
+              <div class="thread-title-line">
+                {if t["pinned"], do: <span class="pin" title="Pinned">📌</span>, else: nil}
+                {if t["locked"], do: <span class="lock" title="Locked">🔒</span>, else: nil}
+                {if t["hasPoll"], do: <span class="poll-mark" title="Has a poll">📊</span>, else: nil}
+                <a class="thread-title" href={"/t/" <> Integer.to_string(t["id"]) <> if(has_unread, do: "#unread", else: "")}>
+                  {t["title"]}
+                </a>
+                {if has_unread do
+                  <a class="unread-pill" href={"/t/" <> Integer.to_string(t["id"]) <> "#unread"} title="New posts since your last visit">
+                    {unread} new
+                  </a>
+                else
+                  nil
+                end}
+              </div>
+              <p class="thread-excerpt">{t["excerpt"]}</p>
+              <div class="thread-meta">
+                {if show_category, do: <CategoryChip category={t["category"]} />, else: nil}
+                {Enum.map(t["tags"], fn tag -> <TagChip name={tag} /> end)}
+                <span class="thread-by">
+                  <UserLink user={t["author"]} size="xs" /> <When ts={t["createdAt"]} />
+                </span>
+              </div>
+            </div>
+            <div class="thread-side">
+              <div class="participants" aria-label="Participants">
+                {Enum.map(t["participants"], fn p ->
+                  <Avatar name={p["name"]} hue={p["hue"]} size="xs" username={p["username"]} />
+                end)}
+              </div>
+              <div class="thread-activity">
+                <span title="Views">{Format.short_num(t["views"])} views</span>
+                <span>last <When ts={t["lastPostAt"]} /></span>
+              </div>
+            </div>
+          </li>
+        end)}
+      </ol>
+    end
+  end
+
+  def FeedTabs(base, sort, filter, signed_in) do
+    sep = if String.contains?(base, "?"), do: "&", else: "?"
+    tabs = [{"hot", "Hot"}, {"active", "Active"}, {"new", "New"}, {"top", "Top"}]
+    base_filters = [{"", "All"}, {"unanswered", "Unanswered"}, {"unsolved", "Unsolved"}, {"solved", "Solved"}]
+    filters = if signed_in, do: base_filters ++ [{"following", "Following"}, {"unread", "Unread"}], else: base_filters
+
+    <div class="feed-tabs">
+      <nav class="tabs" aria-label="Sort">
+        {Enum.map(tabs, fn {k, label} ->
+          <a
+            class={["tab", if(sort == k, do: "on")]}
+            aria-current={if sort == k, do: "true", else: nil}
+            href={"#{base}#{sep}sort=#{k}" <> if(filter != "", do: "&filter=#{filter}", else: "")}
+          >
+            {label}
+          </a>
+        end)}
+      </nav>
+      <nav class="filters" aria-label="Filter">
+        {Enum.map(filters, fn {k, label} ->
+          <a
+            class={["chip", if(filter == k, do: "on")]}
+            href={"#{base}#{sep}sort=#{sort}" <> if(k != "", do: "&filter=#{k}", else: "")}
+          >
+            {label}
+          </a>
+        end)}
+      </nav>
+    </div>
+  end
+
+  def PollWidget(initial, signed_in, can_close) do
+    poll = state(initial)
+    choice = state(initial["myVotes"] || [])
+    show_results = state(length(initial["myVotes"] || []) > 0 or initial["closed"] == true)
+    busy = state(false)
+    error = state("")
+
+    options = poll["options"] || []
+    my_votes = poll["myVotes"] || []
+    total = Enum.reduce(options, 0, fn o, acc -> acc + o["votes"] end)
+    leader = Enum.reduce(options, 0, fn o, acc -> max(acc, o["votes"]) end)
+
+    <section class="poll" aria-labelledby="poll-q">
+      <div class="poll-head">
+        <h2 id="poll-q" class="poll-q">📊 {poll["question"]}</h2>
+        <span class="muted">
+          {poll["voters"]} {if poll["voters"] == 1, do: "voter", else: "voters"}{if poll["multiple"], do: " · several choices allowed", else: ""}{if poll["closed"], do: " · closed", else: ""}
+        </span>
+      </div>
+      {if show_results do
+        <ul class="poll-results">
+          {Enum.map(options, fn o ->
+            pct = if total > 0, do: round(o["votes"] * 100 / total), else: 0
+            is_mine = Enum.member?(my_votes, o["id"])
+            is_leader = o["votes"] == leader and leader > 0
+
+            <li key={o["id"]} class={[if(is_leader, do: "leader"), if(is_mine, do: "mine")]}>
+              <div class="poll-bar" style={%{"--w" => to_string(pct) <> "%"}}></div>
+              <span class="poll-label">{if is_mine, do: "✓ ", else: ""}{o["label"]}</span>
+              <span class="poll-pct">{pct}% · {o["votes"]}</span>
+            </li>
+          end)}
+        </ul>
+      else
+        <div class="poll-options" role={if poll["multiple"], do: "group", else: "radiogroup"}>
+          {Enum.map(options, fn o ->
+            checked = Enum.member?(choice, o["id"])
+
+            <label key={o["id"]} class={["poll-option", if(checked, do: "on")]}>
+              <input
+                type={if poll["multiple"], do: "checkbox", else: "radio"}
+                name="poll-choice"
+                checked={checked}
+                disabled={not signed_in}
+                onChange={fn ->
+                  if poll["multiple"] do
+                    choice =
+                      if Enum.member?(choice, o["id"]) do
+                        Enum.filter(choice, fn c -> c != o["id"] end)
+                      else
+                        choice ++ [o["id"]]
+                      end
+                  else
+                    choice = [o["id"]]
+                  end
+                end}
+              />
+              {o["label"]}
+            </label>
+          end)}
+        </div>
+      end}
+      {if error != "", do: <div class="flash flash-danger">{error}</div>, else: nil}
+      <div class="poll-actions">
+        {if not show_results and signed_in do
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            disabled={busy or length(choice) == 0}
+            onClick={fn ->
+              busy = true
+              error = ""
+
+              try do
+                poll = Posts.vote_poll(poll["id"], choice)
+                show_results = true
+              rescue
+                ex -> error = Exception.message(ex)
+              end
+
+              busy = false
+            end}
+          >
+            Vote
+          </button>
+        else
+          nil
+        end}
+        {if not signed_in and not show_results, do: <a class="btn btn-sm" href="/login">Sign in to vote</a>, else: nil}
+        <button type="button" class="link-btn" onClick={fn -> show_results = not show_results end}>
+          {if show_results, do: if(poll["closed"], do: "", else: "Change my vote"), else: "Show results"}
+        </button>
+        {if can_close do
+          <button
+            type="button"
+            class="link-btn"
+            onClick={fn ->
+              poll = Posts.close_poll(poll["id"], not poll["closed"])
+              show_results = true
+            end}
+          >
+            {if poll["closed"], do: "Reopen poll", else: "Close poll"}
+          </button>
+        else
+          nil
+        end}
+      </div>
+    </section>
+  end
+
+  def ThreadTools(thread_id, title, tags, subscription, signed_in, staff, is_author, pinned, locked, category_id, categories, can_delete) do
+    if not signed_in do
+      nil
+    else
+      <ThreadToolsBar
+        thread_id={thread_id}
+        title={title}
+        tags={tags}
+        subscription={subscription}
+        staff={staff}
+        is_author={is_author}
+        pinned={pinned}
+        locked={locked}
+        category_id={category_id}
+        categories={categories}
+        can_delete={can_delete}
+      />
+    end
+  end
+
+  def ThreadToolsBar(thread_id, title, tags, subscription, staff, is_author, pinned, locked, category_id, categories, can_delete) do
+    level = state(subscription)
+    panel = state("")
+    new_title = state(title)
+    new_tags = state(Enum.join(tags, ", "))
+    move_to = state(category_id)
+    error = state("")
+    busy = state(false)
+    can_edit = staff or (is_author and not locked)
+
+    <div class="thread-tools">
+      <label class="notify-level">
+        <span class="sr-only">Notifications for this thread</span>
+        <select
+          class="input input-sm"
+          value={level}
+          onChange={fn e ->
+            prev = level
+            level = e.target.value
+
+            try do
+              level = Posts.set_thread_notify(thread_id, level)
+            rescue
+              ex ->
+                level = prev
+                error = Exception.message(ex)
+            end
+          end}
+        >
+          <option value="watching">🔔 Watching: every post</option>
+          <option value="tracking">👁 Tracking: unread count</option>
+          <option value="normal">Normal: mentions and replies</option>
+          <option value="muted">🔕 Muted: nothing</option>
+        </select>
+      </label>
+      {if can_edit do
+        <button type="button" class="btn btn-sm" onClick={fn -> panel = if panel == "edit", do: "", else: "edit" end}>
+          Edit title &amp; tags
+        </button>
+      else
+        nil
+      end}
+      {if staff do
+        <>
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={busy}
+            onClick={fn ->
+              busy = true
+              navigate(Posts.moderate_thread(thread_id, %{"pinned" => not pinned}))
+            end}
+          >
+            {if pinned, do: "Unpin", else: "📌 Pin"}
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={busy}
+            onClick={fn ->
+              busy = true
+              navigate(Posts.moderate_thread(thread_id, %{"locked" => not locked}))
+            end}
+          >
+            {if locked, do: "🔓 Unlock", else: "🔒 Lock"}
+          </button>
+          <button type="button" class="btn btn-sm" onClick={fn -> panel = if panel == "move", do: "", else: "move" end}>
+            Move
+          </button>
+        </>
+      else
+        nil
+      end}
+      {if can_delete do
+        <button
+          type="button"
+          class="btn btn-sm btn-danger"
+          onClick={fn ->
+            reason = if staff, do: prompt("Reason for deleting the thread (sent to the author):", ""), else: ""
+
+            if reason != nil and confirm("Delete this thread?") do
+              try do
+                navigate(Posts.delete_whole_thread(thread_id, to_string(reason)))
+              rescue
+                ex -> error = Exception.message(ex)
+              end
+            end
+          end}
+        >
+          Delete
+        </button>
+      else
+        nil
+      end}
+
+      {if error != "", do: <div class="flash flash-danger">{error}</div>, else: nil}
+
+      {if panel == "edit" do
+        <form
+          class="panel tools-panel"
+          onSubmit={fn e ->
+            e.preventDefault()
+            busy = true
+
+            try do
+              navigate(Posts.moderate_thread(thread_id, %{"title" => new_title, "tags" => String.split(new_tags, ",")}))
+              panel = ""
+            rescue
+              ex -> error = Exception.message(ex)
+            end
+
+            busy = false
+          end}
+        >
+          <label>Title <input class="input" value={new_title} onInput={fn e -> new_title = e.target.value end} /></label>
+          <label>Tags, comma separated <input class="input" value={new_tags} onInput={fn e -> new_tags = e.target.value end} /></label>
+          <div class="edit-row">
+            <button type="button" class="btn btn-ghost btn-sm" onClick={fn -> panel = "" end}>Cancel</button>
+            <button type="submit" class="btn btn-primary btn-sm" disabled={busy}>Save</button>
+          </div>
+        </form>
+      else
+        nil
+      end}
+
+      {if panel == "move" do
+        <div class="panel tools-panel">
+          <label>
+            Move to{" "}
+            <select class="input" value={to_string(move_to)} onChange={fn e -> move_to = String.to_integer(e.target.value) end}>
+              {Enum.map(categories, fn c -> <option key={c["id"]} value={to_string(c["id"])}>{c["label"]}</option> end)}
+            </select>
+          </label>
+          <div class="edit-row">
+            <button type="button" class="btn btn-ghost btn-sm" onClick={fn -> panel = "" end}>Cancel</button>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              disabled={busy or move_to == category_id}
+              onClick={fn ->
+                busy = true
+                navigate(Posts.moderate_thread(thread_id, %{"categoryId" => move_to}))
+              end}
+            >
+              Move thread
+            </button>
+          </div>
+        </div>
+      else
+        nil
+      end}
+    </div>
+  end
+
+  def LiveBanner(thread_id, last_number, last_page, current_page) do
+    _ = current_page
+    live_on = state(false)
+    timer = state(0)
+    seen = state(last_number)
+    fresh = state(0)
+    authors = state([])
+    error = state("")
+
+    {_, _, _, _, run_pulse, _} =
+      call(
+        fn ->
+          try do
+            p = Posts.pulse(thread_id, seen)
+            fresh = p["count"]
+            authors = p["authors"]
+            error = ""
+          rescue
+            ex -> error = "Live updates paused: " <> Exception.message(ex)
+          end
+        end,
+        lazy: true
+      )
+
+    fresh_label =
+      if fresh > 0 do
+        cnt_s = if fresh == 1, do: "1 new reply", else: to_string(fresh) <> " new replies"
+        who = Enum.join(Enum.take(authors, 3), ", ") <> if(length(authors) > 3, do: " and others", else: "")
+        cnt_s <> " from " <> who
+      else
+        if live_on, do: "Watching for new replies every 8 seconds…", else: "Turn on to see new replies as they are posted."
+      end
+
+    target_page = max(last_page, ceil((seen + 1) / 15))
+
+    <div class={["live-banner", if(fresh > 0, do: "has-new")]} aria-live="polite">
+      <button
+        type="button"
+        class={["live-toggle", if(live_on, do: "on")]}
+        aria-pressed={if live_on, do: "true", else: "false"}
+        onClick={fn ->
+          live_on = not live_on
+          clearInterval(timer)
+
+          if live_on do
+            timer = setInterval(run_pulse, 8000)
+          end
+        end}
+      >
+        <span class="live-dot" aria-hidden="true"></span>{if live_on, do: "Live", else: "Go live"}
+      </button>
+      <span class="live-text">{fresh_label}</span>
+      {if fresh > 0 do
+        <a
+          class="btn btn-primary btn-sm"
+          href={"/t/" <> to_string(thread_id) <> "?page=" <> to_string(target_page) <> "#p" <> to_string(seen + 1)}
+          onClick={fn -> fresh = 0 end}
+        >
+          Show
+        </a>
+      else
+        nil
+      end}
+      {if error != "", do: <span class="live-error">{error}</span>, else: nil}
+    </div>
+  end
+end

@@ -1,0 +1,8 @@
+def Avatar(name :: string) do
+  initials =
+    name
+    |> String.split(" ", trim: true)
+    |> Enum.map_join("", &String.slice(&1, 0, 1))
+
+  <span class="avatar" title={name}>{initials}</span>
+end

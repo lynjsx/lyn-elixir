@@ -1,0 +1,47 @@
+defmodule Forum.Ui.Pages.Index do
+  alias Lyn.Page
+  alias Forum.App.{Auth, Forum}
+
+  def Index(sort :: string \\ "hot", filter :: string \\ "", page :: integer \\ 1, welcome :: boolean \\ false) do
+    viewer = Auth.current_user()
+    sort = if sort in ["hot", "active", "new", "top", "views"], do: sort, else: "hot"
+    page = max(1, page)
+    feed = Forum.thread_feed(viewer, %{sort: sort, filter: filter, page: page})
+    Page.title(if filter == "following", do: "Following · Agora", else: "Agora: questions and conversations about building for the web")
+    Page.head("<meta name=\"description\" content=\"A community forum for web developers: questions, answers, projects and discussion.\">")
+
+    heading =
+      case filter do
+        "following" -> "Threads you follow"
+        "unread" -> "Unread threads"
+        _ -> "Latest discussions"
+      end
+
+    empty_msg =
+      if filter == "following" do
+        "You aren’t following any threads yet. Reply to one or set it to Watching."
+      else
+        "Nothing matches this filter."
+      end
+
+    <div class="with-sidebar">
+      <div class="content">
+        {if welcome and viewer != nil do
+          <div class="flash flash-success welcome">
+            <strong>Welcome to Agora, {viewer["display_name"]}!</strong> You start at trust level 0. Read <a href="/t/1">how the forum works</a>, then say hello or ask your first question.
+          </div>
+        else
+          nil
+        end}
+        <div class="page-head">
+          <h1>{heading}</h1>
+          <span class="muted">{feed["total"]} threads</span>
+        </div>
+        <FeedTabs base="/" sort={sort} filter={filter} signed_in={viewer != nil} />
+        <ThreadList threads={feed["threads"]} empty={empty_msg} />
+        <Pagination page={page} pages={feed["pages"]} base={"/?sort=" <> sort <> if(filter != "", do: "&filter=" <> filter, else: "")} />
+      </div>
+      <ForumSidebar viewer={viewer} />
+    </div>
+  end
+end

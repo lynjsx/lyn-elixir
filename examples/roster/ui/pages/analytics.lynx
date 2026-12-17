@@ -1,0 +1,188 @@
+defmodule Roster.Ui.Pages.Analytics do
+  alias Lyn.Page
+  alias Roster.Ui.Actions.RosterActions, as: Actions
+
+  def Analytics(week \\ "") do
+    user = Actions.current_persona()
+    if user == nil, do: Page.redirect("/login")
+    is_manager = is_map(user) and to_string(user["role"] || "") in ["manager", "lead"]
+
+    data = live(Actions.get_analytics(week))
+    toast = context("toast", "")
+    week_iso = to_string(Map.get(data || %{}, "week", ""))
+    week_label = to_string(Map.get(data || %{}, "weekLabel", ""))
+
+    Page.title("Budget & Payroll · " <> week_label <> " — ShiftGrid")
+
+    # Durable Queue Payroll CSV export wrapped in call() (zero async/await!)
+    export_job_id = state(0)
+
+    {_export_job, exp_status, exp_err, exp_loading, run_export, _exp_prog} =
+      call(
+        fn ->
+          d = Actions.dispatch_payroll_export(week_iso)
+          Actions.process_queued_jobs(3)
+          export_job_id = d["jobId"]
+          d
+        end,
+        lazy: true
+      )
+
+    do_export = fn ->
+      run_export.()
+      toast = "Dispatched Payroll CSV export job for " <> week_label <> "..."
+    end
+
+    sum = Map.get(data || %{}, "summary", %{})
+
+    <div class="page">
+      <header class="page-head">
+        <div>
+          <div class="week-nav">
+            <a href={"/analytics?week=" <> URI.encode_www_form(to_string(Map.get(data || %{}, "prevWeek", "")))} class="btn btn-sm btn-ghost">← Prev</a>
+            <h1 class="week-title">Budget &amp; Payroll · {week_label}</h1>
+            <a href={"/analytics?week=" <> URI.encode_www_form(to_string(Map.get(data || %{}, "nextWeek", "")))} class="btn btn-sm btn-ghost">Next →</a>
+          </div>
+          <p class="muted">Real-time labor cost, 1.5× overtime compliance, durable CSV payroll exports &amp; audit trail</p>
+        </div>
+
+        {if is_manager do
+          <button type="button" class="btn btn-primary" onClick={fn -> do_export.() end} disabled={exp_loading}>
+            {if exp_loading, do: "Generating CSV...", else: "⤓ Export Payroll CSV (Queue Job)"}
+          </button>
+        else
+          nil
+        end}
+      </header>
+
+      {if exp_status == "success" and export_job_id > 0 do
+        <div class="alert alert-ok row-between">
+          <span>Payroll export job <strong>#{export_job_id}</strong> completed!</span>
+          <div class="row-gap">
+            <a href={"/api/payroll/" <> to_string(export_job_id) <> "/download"} class="btn btn-sm btn-primary" data-reload>
+              Download CSV
+            </a>
+            <a href={"/jobs/" <> to_string(export_job_id)} class="btn btn-sm btn-ghost">
+              View Job Monitor →
+            </a>
+          </div>
+        </div>
+      else
+        nil
+      end}
+      {if exp_err != nil, do: <div class="alert alert-danger">{exp_err}</div>, else: nil}
+
+      <section class="kpi-strip">
+        <div class="kpi-card">
+          <div class="kpi-label">Total Weekly Payroll</div>
+          <div class="kpi-val">${number_format(Map.get(sum, "cost", 0), 2)}</div>
+          <div class="kpi-sub">Regular + 1.5× Overtime</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Scheduled Hours</div>
+          <div class="kpi-val">{Map.get(sum, "hours", 0)}h</div>
+          <div class="kpi-sub">{Map.get(sum, "assigned", 0)} assigned shifts</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Overtime Exposure</div>
+          <div class={["kpi-val", if(Map.get(sum, "overtime", 0) > 0, do: "text-danger")]}>{Map.get(sum, "overtime", 0)}h</div>
+          <div class="kpi-sub">{length(Map.get(data || %{}, "overtimeList", []))} employee(s) over cap</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Unfilled Shifts</div>
+          <div class={["kpi-val", if(Map.get(sum, "open", 0) > 0, do: "text-warn")]}>{Map.get(sum, "open", 0)}</div>
+          <div class="kpi-sub">Open coverage gaps</div>
+        </div>
+      </section>
+
+      <div class="two-col">
+        <section class="panel">
+          <h2>Department Budget Utilization</h2>
+          <div class="stack">
+            {Enum.map(Map.get(data || %{}, "departments", []), fn d ->
+              <div key={d["id"]} class="budget-row">
+                <div class="row-between">
+                  <strong><span class="dot" style={%{"background" => d["color"]}}></span>{d["name"]} ({d["hours"]}h)</strong>
+                  <span>${number_format(d["cost"], 0)} / ${number_format(d["budget"], 0)} ({d["pct"]}%)</span>
+                </div>
+                <div class="progress-track">
+                  <div
+                    class={[
+                      "progress-fill",
+                      if(d["pct"] > 100, do: "fill-danger"),
+                      if(d["pct"] > 85 and d["pct"] <= 100, do: "fill-warn")
+                    ]}
+                    style={%{"width" => to_string(min(100, d["pct"])) <> "%"}}
+                  ></div>
+                </div>
+              </div>
+            end)}
+          </div>
+        </section>
+
+        <section class="panel">
+          <h2>Overtime Compliance Watchlist</h2>
+          {if length(Map.get(data || %{}, "overtimeList", [])) == 0 do
+            <p class="muted">No employees exceed their weekly hour cap this week ✓</p>
+          else
+            <table class="simple-table">
+              <thead>
+                <tr><th>Employee</th><th>Dept</th><th>Hours</th><th>Overtime</th><th>Cost</th></tr>
+              </thead>
+              <tbody>
+                {Enum.map(Map.get(data || %{}, "overtimeList", []), fn o ->
+                  <tr key={o["name"]}>
+                    <td><strong>{o["name"]}</strong></td>
+                    <td>{o["dept_code"]}</td>
+                    <td>{o["hours"]} / {o["cap"]}h</td>
+                    <td><span class="pill pill-danger">+{o["overtime"]}h</span></td>
+                    <td>${number_format(o["cost"], 2)}</td>
+                  </tr>
+                end)}
+              </tbody>
+            </table>
+          end}
+        </section>
+      </div>
+
+      <div class="two-col">
+        <section class="panel">
+          <h2>Recent Durable Queue Jobs</h2>
+          {if length(Map.get(data || %{}, "jobs", [])) == 0 do
+            <p class="muted">No background jobs run yet. Click "Export Payroll CSV" above or "Auto-Fill Open Shifts" on the Roster.</p>
+          else
+            <div class="req-list">
+              {Enum.map(Map.get(data || %{}, "jobs", []), fn j ->
+                <div key={j["jobId"]} class="req-card row-between">
+                  <div>
+                    <strong>#{j["jobId"]} · {j["name"]}</strong>
+                    <div class="small muted">{j["message"] || j["status"]}</div>
+                  </div>
+                  <div class="row-gap">
+                    <span class={["pill", "pill-" <> to_string(j["status"])]}>{String.upcase(to_string(j["status"]))} {j["progress"]}%</span>
+                    <a href={"/jobs/" <> to_string(j["jobId"])} class="btn btn-sm btn-ghost">Open</a>
+                  </div>
+                </div>
+              end)}
+            </div>
+          end}
+        </section>
+
+        <section class="panel">
+          <h2>Live Audit Trail</h2>
+          <div class="audit-list">
+            {Enum.map(Map.get(data || %{}, "audit", []), fn a ->
+              <div key={a["id"]} class="audit-row">
+                <div class="row-between">
+                  <strong>{a["actor"]}</strong>
+                  <span class="small muted">{a["time"]}</span>
+                </div>
+                <div class="small">{a["summary"]}</div>
+              </div>
+            end)}
+          </div>
+        </section>
+      </div>
+    </div>
+  end
+end

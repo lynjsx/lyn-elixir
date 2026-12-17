@@ -1,0 +1,8 @@
+defmodule Coop.Ui.Pages.Signup do
+  alias Lyn.Page
+
+  def Signup do
+    Page.title("Membership Signup — BayaniCoop")
+    <div class="auth-page"><SignupCard /></div>
+  end
+end

@@ -1,0 +1,418 @@
+defmodule Forum.Ui.Components.Inbox do
+  alias Forum.App.Format
+  alias Forum.Ui.Actions.Account, warn: false
+
+  def NotificationCenter(initial, now) do
+    items = state(initial)
+    filter = state("all")
+    unread = context("unread", %{"notifications" => 0, "messages" => 0})
+    busy = state(false)
+    clock = state(now)
+
+    filters = [
+      %{"key" => "all", "label" => "All"},
+      %{"key" => "unread", "label" => "Unread"},
+      %{"key" => "replies", "label" => "Replies"},
+      %{"key" => "mentions", "label" => "Mentions"},
+      %{"key" => "other", "label" => "Reactions & badges"}
+    ]
+
+    notif_cnt = unread["notifications"] || 0
+
+    <div class="notification-center">
+      <div class="nc-bar">
+        <nav class="filters" aria-label="Filter notifications">
+          {Enum.map(filters, fn f ->
+            <button
+              key={f["key"]}
+              type="button"
+              class={["chip", if(filter == f["key"], do: "on")]}
+              onClick={fn ->
+                filter = f["key"]
+                busy = true
+                items = Account.load_notifications(f["key"], 60)
+                busy = false
+              end}
+            >
+              {f["label"]}
+            </button>
+          end)}
+        </nav>
+        <button
+          type="button"
+          class="btn btn-sm"
+          disabled={notif_cnt == 0}
+          onClick={fn ->
+            unread = Account.read_notifications([])
+            items = Enum.map(items, fn n -> Map.put(n, "read", true) end)
+          end}
+        >
+          Mark all read ({notif_cnt})
+        </button>
+      </div>
+      {if length(items) == 0 do
+        <div class="empty"><div class="empty-title">{if busy, do: "Loading…", else: "Nothing here."}</div></div>
+      else
+        nil
+      end}
+      <ol class="nc-list">
+        {Enum.map(items, fn n ->
+          who = if n["actor"] != nil, do: n["actor"]["name"], else: "Agora"
+          nt = n["type"]
+
+          icon =
+            cond do
+              nt == "reply" or nt == "reply_post" or nt == "watching" -> "↩"
+              nt == "quote" -> "❝"
+              nt == "mention" -> "@"
+              nt == "reaction" -> "♥"
+              nt == "accepted" -> "✓"
+              nt == "badge" -> "★"
+              nt == "trust" -> "▲"
+              nt == "mod" -> "⚑"
+              true -> "•"
+            end
+
+          txt =
+            cond do
+              nt == "reply" -> who <> " replied to your thread"
+              nt == "reply_post" -> who <> " replied to your post"
+              nt == "quote" -> who <> " quoted you"
+              nt == "mention" -> who <> " mentioned you"
+              nt == "watching" -> who <> " posted in a thread you watch"
+              nt == "reaction" -> who <> " reacted " <> n["detail"] <> " to your post"
+              nt == "accepted" -> who <> " accepted your answer ✅"
+              nt == "badge" -> "You earned the badge " <> n["detail"]
+              true -> n["detail"]
+            end
+
+          diff = max(0, clock - n["createdAt"])
+
+          ago_s =
+            cond do
+              diff < 45 -> "just now"
+              diff < 3600 -> to_string(div(diff + 30, 60)) <> "m ago"
+              diff < 86_400 -> to_string(div(diff, 3600)) <> "h ago"
+              diff < 86_400 * 30 -> to_string(div(diff, 86_400)) <> "d ago"
+              diff < 86_400 * 365 -> to_string(div(diff, 86_400 * 30)) <> "mo ago"
+              true -> to_string(div(diff, 86_400 * 365)) <> "y ago"
+            end
+
+          actor_init =
+            if n["actor"] != nil do
+              ap = Enum.reject(String.split(String.trim(n["actor"]["name"]), " "), fn w -> w == "" end)
+              String.upcase(String.slice(Enum.at(ap, 0) || "", 0, 1) <> if(length(ap) > 1, do: String.slice(Enum.at(ap, length(ap) - 1) || "", 0, 1), else: ""))
+            else
+              "A"
+            end
+
+          <li key={n["id"]} class={["nc-item", if(not n["read"], do: "unread")]}>
+            <span class={"notif-icon notif-" <> nt} aria-hidden="true">{icon}</span>
+            {if n["actor"] != nil do
+              <span class="avatar avatar-sm" style={%{"--h" => n["actor"]["hue"]}}>{actor_init}</span>
+            else
+              <span class="avatar avatar-sm system">A</span>
+            end}
+            <a
+              class="nc-main"
+              href={n["href"]}
+              onClick={fn ->
+                if not n["read"] do
+                  unread = Account.read_notifications([n["id"]])
+                end
+              end}
+            >
+              <span class="notif-text">{txt}</span>
+              {if n["title"] != "", do: <span class="notif-title">{n["title"]}</span>, else: nil}
+            </a>
+            <span class="notif-time">{ago_s}</span>
+            {if not n["read"] do
+              <button
+                type="button"
+                class="link-btn"
+                aria-label="Mark read"
+                onClick={fn ->
+                  unread = Account.read_notifications([n["id"]])
+                  items = Enum.map(items, fn x -> if x["id"] == n["id"], do: Map.put(x, "read", true), else: x end)
+                end}
+              >
+                ✓
+              </button>
+            else
+              nil
+            end}
+          </li>
+        end)}
+      </ol>
+    </div>
+  end
+
+  def MessageHistory(messages, viewer_id, last_read_id) do
+    <ol class="messages">
+      {Enum.map(messages, fn m ->
+        mine = m["userId"] == viewer_id
+        is_new = m["id"] > last_read_id and not mine
+
+        <li class={["msg", if(mine, do: "mine"), if(is_new, do: "new")]}>
+          <span class="avatar avatar-sm" style={%{"--h" => m["author"]["hue"]}}>{Format.initials(m["author"]["name"])}</span>
+          <div class="msg-bubble">
+            <div class="msg-head"><strong>{m["author"]["name"]}</strong> <When ts={m["createdAt"]} /></div>
+            <div class="msg-body md">{raw_html(m["html"])}</div>
+          </div>
+        </li>
+      end)}
+    </ol>
+  end
+
+  def ChatThread(conversation_id, last_id, viewer_id, now) do
+    messages = state([])
+    text = state("")
+    busy = state(false)
+    error = state("")
+    live_on = state(false)
+    timer = state(0)
+    clock = state(now)
+    newest = if length(messages) > 0, do: Enum.at(messages, length(messages) - 1)["id"], else: last_id
+
+    {_, _, _, _, run_poll, _} =
+      call(
+        fn ->
+          fresh = Account.poll_messages(conversation_id, newest)
+          mine_ids = Enum.map(messages, fn m -> m["id"] end)
+          messages = messages ++ Enum.filter(fresh, fn f -> not Enum.member?(mine_ids, f["id"]) end)
+          clock = div(Date.now(), 1000)
+        end,
+        lazy: true
+      )
+
+    <div class="conversation">
+      <ol class="messages" aria-live="polite">
+        {Enum.map(messages, fn m ->
+          ap = Enum.reject(String.split(String.trim(m["author"]["name"]), " "), fn w -> w == "" end)
+          ainit = String.upcase(String.slice(Enum.at(ap, 0) || "", 0, 1) <> if(length(ap) > 1, do: String.slice(Enum.at(ap, length(ap) - 1) || "", 0, 1), else: ""))
+          diff = max(0, clock - m["createdAt"])
+
+          ago_s =
+            cond do
+              diff < 45 -> "just now"
+              diff < 3600 -> to_string(div(diff + 30, 60)) <> "m ago"
+              diff < 86_400 -> to_string(div(diff, 3600)) <> "h ago"
+              diff < 86_400 * 30 -> to_string(div(diff, 86_400)) <> "d ago"
+              diff < 86_400 * 365 -> to_string(div(diff, 86_400 * 30)) <> "mo ago"
+              true -> to_string(div(diff, 86_400 * 365)) <> "y ago"
+            end
+
+          <li key={m["id"]} class={if m["userId"] == viewer_id, do: "msg mine", else: "msg new"}>
+            <span class="avatar avatar-sm" style={%{"--h" => m["author"]["hue"]}}>{ainit}</span>
+            <div class="msg-bubble">
+              <div class="msg-head"><strong>{m["author"]["name"]}</strong> <span class="muted">{ago_s}</span></div>
+              <div class="msg-body">{m["body"]}</div>
+            </div>
+          </li>
+        end)}
+      </ol>
+      <form
+        class="send-box"
+        onSubmit={fn e ->
+          e.preventDefault()
+          busy = true
+          error = ""
+
+          try do
+            m = Account.send_message(conversation_id, text)
+            messages = messages ++ [m]
+            text = ""
+            clock = div(Date.now(), 1000)
+          rescue
+            ex -> error = Exception.message(ex)
+          end
+
+          busy = false
+        end}
+      >
+        <label class="sr-only" for="msg-text">Message</label>
+        <textarea
+          id="msg-text"
+          class="input"
+          rows="3"
+          placeholder="Write a message… (Ctrl+Enter to send)"
+          value={text}
+          onInput={fn e -> text = e.target.value end}
+          onKeyDown={fn e ->
+            if (e.ctrlKey or e.metaKey) and e.key == "Enter" do
+              e.preventDefault()
+              btn = document.getElementById("msg-send")
+              if btn, do: btn.click()
+            end
+          end}
+        ></textarea>
+        {if error != "", do: <div class="flash flash-danger">{error}</div>, else: nil}
+        <div class="send-row">
+          <button
+            type="button"
+            class={["live-toggle", if(live_on, do: "on")]}
+            aria-pressed={if live_on, do: "true", else: "false"}
+            onClick={fn ->
+              live_on = not live_on
+              clearInterval(timer)
+
+              if live_on do
+                timer = setInterval(run_poll, 4000)
+              end
+            end}
+          >
+            <span class="live-dot" aria-hidden="true"></span>{if live_on, do: "Live: checking every 4 s", else: "Go live"}
+          </button>
+          <button id="msg-send" type="submit" class="btn btn-primary" disabled={busy or String.trim(text) == ""}>
+            Send
+          </button>
+        </div>
+      </form>
+    </div>
+  end
+
+  def NewConversationForm(to) do
+    recipients = state(to)
+    subject = state("")
+    body = state("")
+    error = state("")
+    busy = state(false)
+
+    <form
+      class="stack"
+      onSubmit={fn e ->
+        e.preventDefault()
+        busy = true
+        error = ""
+
+        try do
+          navigate(Account.new_conversation(recipients, subject, body))
+        rescue
+          ex ->
+            error = Exception.message(ex)
+            busy = false
+        end
+      end}
+    >
+      <label class="field">
+        To <span class="muted">(usernames, separated by commas)</span>
+        <input class="input" placeholder="tomas, priya" value={recipients} onInput={fn e -> recipients = e.target.value end} />
+      </label>
+      <label class="field">
+        Subject
+        <input class="input" maxlength="100" value={subject} onInput={fn e -> subject = e.target.value end} />
+      </label>
+      <label class="field">
+        Message
+        <textarea class="input" rows="6" value={body} onInput={fn e -> body = e.target.value end}></textarea>
+      </label>
+      {if error != "", do: <div class="flash flash-danger" role="alert">{error}</div>, else: nil}
+      <button type="submit" class="btn btn-primary" disabled={busy}>Send message</button>
+    </form>
+  end
+
+  def ProfileForm(initial) do
+    f = state(initial)
+    msg = state("")
+    tone = state("success")
+    busy = state(false)
+
+    dn = if f["name"] != "", do: f["name"], else: "?"
+    dn_parts = Enum.reject(String.split(String.trim(dn), " "), fn w -> w == "" end)
+    dn_init = String.upcase(String.slice(Enum.at(dn_parts, 0) || "", 0, 1) <> if(length(dn_parts) > 1, do: String.slice(Enum.at(dn_parts, length(dn_parts) - 1) || "", 0, 1), else: ""))
+    bio_len = String.length(f["bio"] || "")
+
+    <form
+      class="stack settings-form"
+      onSubmit={fn e ->
+        e.preventDefault()
+        busy = true
+
+        try do
+          saved = Account.save_profile(f["name"], f["bio"], f["location"], String.to_integer(to_string(f["hue"])), f["notifyMentions"] == true, f["notifyReactions"] == true)
+          tone = "success"
+          msg = "Saved. Your profile now shows “" <> saved["name"] <> "”."
+        rescue
+          ex ->
+            tone = "danger"
+            msg = Exception.message(ex)
+        end
+
+        busy = false
+      end}
+    >
+      <div class="avatar-preview">
+        <span class="avatar avatar-xl" style={%{"--h" => f["hue"]}}>{dn_init}</span>
+        <label class="field grow">
+          Avatar color
+          <input type="range" min="0" max="359" value={to_string(f["hue"])} onInput={fn e -> f = Map.put(f, "hue", String.to_integer(e.target.value)) end} />
+        </label>
+      </div>
+      <label class="field">
+        Display name
+        <input class="input" maxlength="40" value={f["name"]} onInput={fn e -> f = Map.put(f, "name", e.target.value) end} />
+      </label>
+      <label class="field">
+        Location
+        <input class="input" maxlength="60" value={f["location"]} onInput={fn e -> f = Map.put(f, "location", e.target.value) end} />
+      </label>
+      <label class="field">
+        Bio <span class="muted">({bio_len} / 600)</span>
+        <textarea class="input" rows="4" value={f["bio"]} onInput={fn e -> f = Map.put(f, "bio", e.target.value) end}></textarea>
+      </label>
+      <fieldset class="field">
+        <legend>Notify me about</legend>
+        <label class="check">
+          <input type="checkbox" checked={f["notifyMentions"] == true} onChange={fn e -> f = Map.put(f, "notifyMentions", e.target.checked) end} /> @mentions
+        </label>
+        <label class="check">
+          <input type="checkbox" checked={f["notifyReactions"] == true} onChange={fn e -> f = Map.put(f, "notifyReactions", e.target.checked) end} /> Reactions to my posts
+        </label>
+      </fieldset>
+      {if msg != "", do: <div class={"flash flash-" <> tone} role="status">{msg}</div>, else: nil}
+      <button type="submit" class="btn btn-primary" disabled={busy or bio_len > 600}>Save profile</button>
+    </form>
+  end
+
+  def PasswordForm do
+    current = state("")
+    next_pw = state("")
+    confirm_pw = state("")
+    msg = state("")
+    tone = state("success")
+
+    <form
+      class="stack settings-form"
+      onSubmit={fn e ->
+        e.preventDefault()
+
+        try do
+          msg = Account.save_password(current, next_pw, confirm_pw)
+          tone = "success"
+          current = ""
+          next_pw = ""
+          confirm_pw = ""
+        rescue
+          ex ->
+            tone = "danger"
+            msg = Exception.message(ex)
+        end
+      end}
+    >
+      <label class="field">
+        Current password <input class="input" type="password" autocomplete="current-password" value={current} onInput={fn e -> current = e.target.value end} />
+      </label>
+      <label class="field">
+        New password <input class="input" type="password" autocomplete="new-password" value={next_pw} onInput={fn e -> next_pw = e.target.value end} />
+      </label>
+      <label class="field">
+        Confirm <input class="input" type="password" autocomplete="new-password" value={confirm_pw} onInput={fn e -> confirm_pw = e.target.value end} />
+        {if confirm_pw != "" and confirm_pw != next_pw, do: <span class="hint warn">Doesn’t match</span>, else: nil}
+      </label>
+      {if msg != "", do: <div class={"flash flash-" <> tone} role="status">{msg}</div>, else: nil}
+      <button type="submit" class="btn" disabled={current == "" or String.length(next_pw) < 8 or next_pw != confirm_pw}>
+        Change password
+      </button>
+    </form>
+  end
+end

@@ -1,0 +1,3740 @@
+defmodule Coop.Ui.Data.Store do
+  alias Coop.Ui.Lib.Format
+  alias Lyn.{Auth, Db}
+  alias Lyn.Db.Migrator
+
+  # --- Helpers ---
+
+  defp norm_num(x) when is_integer(x), do: x
+
+  defp norm_num(x) when is_float(x) do
+    if Float.floor(x) == x and abs(x) <= 9_007_199_254_740_991 do
+      trunc(x)
+    else
+      x
+    end
+  end
+
+  defp norm_num(_), do: 0
+
+  defp to_num(nil), do: 0
+  defp to_num(false), do: 0
+  defp to_num(true), do: 1
+  defp to_num(n) when is_integer(n), do: n
+  defp to_num(n) when is_float(n), do: norm_num(n)
+
+  defp to_num(s) when is_binary(s) do
+    trimmed = String.trim(s)
+
+    if trimmed == "" do
+      0
+    else
+      case Float.parse(trimmed) do
+        {f, ""} -> norm_num(f)
+        {f, _} -> norm_num(f)
+        :error -> 0
+      end
+    end
+  end
+
+  defp to_num(_), do: 0
+
+  defp to_num_or(map, key, default) when is_map(map) do
+    case Map.fetch(map, key) do
+      {:ok, v} when v not in [nil, ""] ->
+        n = to_num(v)
+        if n == 0 and to_string(v) not in ["0", "0.0"], do: default, else: n
+
+      _ ->
+        default
+    end
+  end
+
+  defp id_arg(v) when is_integer(v), do: v
+  defp id_arg(v) when is_float(v), do: norm_num(v)
+
+  defp id_arg(v) when is_binary(v) do
+    case Integer.parse(String.trim(v)) do
+      {n, ""} -> n
+      _ ->
+        case Float.parse(String.trim(v)) do
+          {f, ""} -> norm_num(f)
+          _ -> v
+        end
+    end
+  end
+
+  defp id_arg(v), do: v
+
+  defp js_truthy?(v), do: v not in [nil, false, "", 0, 0.0]
+
+  defp str_or(v, fallback) do
+    s = if is_nil(v), do: "", else: String.trim(to_string(v))
+    if s == "", do: fallback, else: s
+  end
+
+  defp round2(n) do
+    f = to_num(n) * 1.0
+    r = Float.floor((f + 1.0e-12) * 100.0 + 0.5) / 100.0
+    norm_num(r)
+  end
+
+  defp js_round(n) do
+    f = to_num(n) * 1.0
+    norm_num(Float.floor(f + 0.5))
+  end
+
+  defp pad_zero(v, len) do
+    v |> to_string() |> String.pad_leading(len, "0")
+  end
+
+  defp now_iso do
+    DateTime.utc_now() |> DateTime.truncate(:millisecond) |> DateTime.to_iso8601()
+  end
+
+  defp today_str do
+    Date.utc_today() |> Date.to_iso8601()
+  end
+
+  defp now_millis_suffix do
+    System.system_time(:millisecond) |> Integer.to_string() |> String.slice(-5, 5)
+  end
+
+  defp add_months_date(start_str, months) do
+    date_part = String.slice(to_string(start_str || today_str()), 0, 10)
+
+    start_date =
+      case Date.from_iso8601(date_part) do
+        {:ok, d} -> d
+        _ -> Date.utc_today()
+      end
+
+    total_months = start_date.year * 12 + (start_date.month - 1) + months
+    target_year = div(total_months, 12)
+    target_month = rem(total_months, 12) + 1
+    first_of_month = Date.new!(target_year, target_month, 1)
+    Date.add(first_of_month, start_date.day - 1) |> Date.to_iso8601()
+  end
+
+  defp hash_password(pw) do
+    Auth.hash(to_string(pw), iterations: 100_000)
+  end
+
+  defp verify_password(pw, stored) when is_binary(stored) and stored != "" do
+    Auth.verify(to_string(pw), stored)
+  end
+
+  defp verify_password(_, _), do: false
+
+  defp sanitize_member(nil), do: nil
+  defp sanitize_member(m) when is_map(m), do: Map.delete(m, "passwordHash")
+
+  defp member_by_id(db, id) do
+    Enum.find(db["members"], fn m -> m["id"] == id end)
+  end
+
+  defp update_member(db, member_id, fun) do
+    members =
+      Enum.map(db["members"], fn m ->
+        if m["id"] == member_id, do: fun.(m), else: m
+      end)
+
+    Map.put(db, "members", members)
+  end
+
+  defp add_audit(db, actor_name, action, target, detail) do
+    id = db["nextIds"]["audit"]
+    next_ids = Map.put(db["nextIds"], "audit", id + 1)
+
+    entry = %{
+      "id" => id,
+      "actorName" => actor_name,
+      "action" => action,
+      "target" => target,
+      "detail" => detail,
+      "createdAt" => now_iso()
+    }
+
+    logs = [entry | db["auditLogs"]] |> Enum.take(200)
+
+    db
+    |> Map.put("nextIds", next_ids)
+    |> Map.put("auditLogs", logs)
+  end
+
+  defp add_savings_txn(db, member, account_type, txn_type, amount, balance_after, reference, note) do
+    id = db["nextIds"]["txn"]
+    next_ids = Map.put(db["nextIds"], "txn", id + 1)
+
+    entry = %{
+      "id" => id,
+      "memberId" => member["id"],
+      "memberName" => member["name"],
+      "accountType" => account_type,
+      "txnType" => txn_type,
+      "amount" => round2(amount),
+      "balanceAfter" => round2(balance_after),
+      "reference" => reference,
+      "note" => note,
+      "createdAt" => now_iso()
+    }
+
+    db
+    |> Map.put("nextIds", next_ids)
+    |> Map.put("savingsTxns", [entry | db["savingsTxns"]])
+  end
+
+  defp new_session(db, member) do
+    sid = :crypto.strong_rand_bytes(24) |> Base.encode16(case: :lower)
+    sess = %{"memberId" => member["id"], "createdAt" => now_iso()}
+    sessions = Map.put(db["sessions"], sid, sess)
+    {Map.put(db, "sessions", sessions), sid}
+  end
+
+  # --- Amortization Engine ---
+
+  defp compute_quote_internal(config, principal, term_months, down_payment) do
+    financed = max(0, round2(principal))
+    months = max(1, trunc(js_round(term_months)))
+    annual_rate = to_num(config["interestRateAnnual"]) / 100.0
+    processing_fee = round2(financed * (to_num(config["processingFeePct"]) / 100.0))
+    net_proceeds = round2(financed - processing_fee)
+
+    {monthly_payment, total_interest} =
+      if config["interestMethod"] == "flat" do
+        ti = round2(financed * annual_rate * (months / 12.0))
+        mp = round2((financed + ti) / months)
+        {mp, ti}
+      else
+        r = annual_rate / 12.0
+
+        if r == 0.0 do
+          {round2(financed / months), 0}
+        else
+          factor = :math.pow(1.0 + r, months)
+          mp = round2(financed * r * factor / (factor - 1.0))
+          ti = round2(mp * months - financed)
+          {mp, ti}
+        end
+      end
+
+    total_payable = round2(financed + total_interest)
+
+    %{
+      "principal" => financed,
+      "downPayment" => round2(down_payment),
+      "termMonths" => months,
+      "interestRateAnnual" => to_num(config["interestRateAnnual"]),
+      "interestMethod" => config["interestMethod"],
+      "processingFee" => processing_fee,
+      "netProceeds" => net_proceeds,
+      "monthlyPayment" => monthly_payment,
+      "totalInterest" => total_interest,
+      "totalPayable" => total_payable
+    }
+  end
+
+  defp build_schedule_internal(quote_map, start_date_str) do
+    start = str_or(start_date_str, today_str())
+    r = to_num(quote_map["interestRateAnnual"]) / 100.0 / 12.0
+    months = trunc(to_num(quote_map["termMonths"]))
+
+    {rows, _rem} =
+      Enum.reduce(1..months, {[], to_num(quote_map["principal"])}, fn i, {acc, remaining} ->
+        due_date = add_months_date(start, i)
+
+        {interest_portion, principal_portion} =
+          if quote_map["interestMethod"] == "flat" do
+            ip = round2(to_num(quote_map["totalInterest"]) / months)
+
+            pp =
+              if i == months,
+                do: round2(remaining),
+                else: round2(to_num(quote_map["principal"]) / months)
+
+            {ip, pp}
+          else
+            ip = round2(remaining * r)
+
+            pp =
+              if i == months,
+                do: round2(remaining),
+                else: round2(to_num(quote_map["monthlyPayment"]) - ip)
+
+            {ip, pp}
+          end
+
+        new_rem = max(0, round2(remaining - principal_portion))
+
+        row = %{
+          "installment" => i,
+          "dueDate" => due_date,
+          "principal" => principal_portion,
+          "interest" => interest_portion,
+          "total" => round2(principal_portion + interest_portion),
+          "balanceAfter" => new_rem,
+          "paid" => false,
+          "paidAt" => nil
+        }
+
+        {acc ++ [row], new_rem}
+      end)
+
+    rows
+  end
+
+  # --- Seed Data ---
+
+  defp create_seed_data do
+    demo_hash = hash_password("coop1234")
+
+    members = [
+      %{
+        "id" => 1,
+        "memberCode" => "COOP-2026-001",
+        "name" => "Elena Santos",
+        "email" => "elena@coop.local",
+        "passwordHash" => demo_hash,
+        "phone" => "0917-555-0101",
+        "department" => "Executive Governance",
+        "address" => "14 Mabini St, Quezon City",
+        "status" => "active",
+        "isEmployee" => false,
+        "staffRole" => "none",
+        "monthlySalary" => 0,
+        "isDirector" => true,
+        "boardRole" => "chair",
+        "shareCapital" => 85000,
+        "regularSavings" => 42000,
+        "timeDeposit" => 50000,
+        "rewardPoints" => 420,
+        "pledgedShareCapital" => 0,
+        "createdAt" => "2025-01-10T09:00:00.000Z",
+        "approvedBy" => "Founding Assembly",
+        "approvedAt" => "2025-01-10T09:00:00.000Z"
+      },
+      %{
+        "id" => 2,
+        "memberCode" => "COOP-2026-002",
+        "name" => "Marco Reyes",
+        "email" => "marco@coop.local",
+        "passwordHash" => demo_hash,
+        "phone" => "0917-555-0102",
+        "department" => "Credit & Loans Desk",
+        "address" => "88 Rizal Ave, Pasig City",
+        "status" => "active",
+        "isEmployee" => true,
+        "staffRole" => "loan_officer",
+        "monthlySalary" => 38000,
+        "isDirector" => false,
+        "boardRole" => "none",
+        "shareCapital" => 45000,
+        "regularSavings" => 26500,
+        "timeDeposit" => 15000,
+        "rewardPoints" => 210,
+        "pledgedShareCapital" => 0,
+        "createdAt" => "2025-02-01T09:00:00.000Z",
+        "approvedBy" => "Elena Santos",
+        "approvedAt" => "2025-02-01T10:00:00.000Z"
+      },
+      %{
+        "id" => 3,
+        "memberCode" => "COOP-2026-003",
+        "name" => "Carla Mendoza",
+        "email" => "carla@coop.local",
+        "passwordHash" => demo_hash,
+        "phone" => "0917-555-0103",
+        "department" => "Operations",
+        "address" => "22 Katipunan Rd, Quezon City",
+        "status" => "active",
+        "isEmployee" => false,
+        "staffRole" => "none",
+        "monthlySalary" => 0,
+        "isDirector" => false,
+        "boardRole" => "none",
+        "shareCapital" => 32000,
+        "regularSavings" => 19800,
+        "timeDeposit" => 10000,
+        "rewardPoints" => 185,
+        "pledgedShareCapital" => 0,
+        "createdAt" => "2025-03-14T09:00:00.000Z",
+        "approvedBy" => "Marco Reyes",
+        "approvedAt" => "2025-03-14T11:30:00.000Z"
+      },
+      %{
+        "id" => 4,
+        "memberCode" => "COOP-2026-004",
+        "name" => "David Lim",
+        "email" => "david@coop.local",
+        "passwordHash" => demo_hash,
+        "phone" => "0917-555-0104",
+        "department" => "Treasury & Audit",
+        "address" => "5 Ayala Ext, Makati City",
+        "status" => "active",
+        "isEmployee" => true,
+        "staffRole" => "accountant",
+        "monthlySalary" => 44000,
+        "isDirector" => true,
+        "boardRole" => "treasurer",
+        "shareCapital" => 72000,
+        "regularSavings" => 54000,
+        "timeDeposit" => 40000,
+        "rewardPoints" => 340,
+        "pledgedShareCapital" => 0,
+        "createdAt" => "2025-01-15T09:00:00.000Z",
+        "approvedBy" => "Founding Assembly",
+        "approvedAt" => "2025-01-15T09:00:00.000Z"
+      },
+      %{
+        "id" => 5,
+        "memberCode" => "COOP-2026-005",
+        "name" => "Sofia Cruz",
+        "email" => "sofia@coop.local",
+        "passwordHash" => demo_hash,
+        "phone" => "0917-555-0105",
+        "department" => "Coop Mart & Petty Cash",
+        "address" => "41 Shaw Blvd, Mandaluyong",
+        "status" => "active",
+        "isEmployee" => true,
+        "staffRole" => "store_clerk",
+        "monthlySalary" => 29500,
+        "isDirector" => false,
+        "boardRole" => "none",
+        "shareCapital" => 28000,
+        "regularSavings" => 14200,
+        "timeDeposit" => 0,
+        "rewardPoints" => 160,
+        "pledgedShareCapital" => 0,
+        "createdAt" => "2025-04-02T09:00:00.000Z",
+        "approvedBy" => "Elena Santos",
+        "approvedAt" => "2025-04-02T12:00:00.000Z"
+      },
+      %{
+        "id" => 6,
+        "memberCode" => "COOP-2026-006",
+        "name" => "Ramon Torres",
+        "email" => "ramon@coop.local",
+        "passwordHash" => demo_hash,
+        "phone" => "0917-555-0106",
+        "department" => "Engineering",
+        "address" => "9 Ortigas Ave, San Juan",
+        "status" => "active",
+        "isEmployee" => false,
+        "staffRole" => "none",
+        "monthlySalary" => 0,
+        "isDirector" => true,
+        "boardRole" => "director",
+        "shareCapital" => 60000,
+        "regularSavings" => 31000,
+        "timeDeposit" => 25000,
+        "rewardPoints" => 260,
+        "pledgedShareCapital" => 0,
+        "createdAt" => "2025-02-20T09:00:00.000Z",
+        "approvedBy" => "Elena Santos",
+        "approvedAt" => "2025-02-20T10:00:00.000Z"
+      },
+      %{
+        "id" => 7,
+        "memberCode" => "COOP-2026-007",
+        "name" => "Lia Navarro",
+        "email" => "lia@coop.local",
+        "passwordHash" => demo_hash,
+        "phone" => "0917-555-0107",
+        "department" => "Customer Care",
+        "address" => "77 Taft Ave, Manila",
+        "status" => "pending",
+        "isEmployee" => false,
+        "staffRole" => "none",
+        "monthlySalary" => 0,
+        "isDirector" => false,
+        "boardRole" => "none",
+        "shareCapital" => 0,
+        "regularSavings" => 0,
+        "timeDeposit" => 0,
+        "rewardPoints" => 0,
+        "pledgedShareCapital" => 5000,
+        "createdAt" => "2026-11-29T14:20:00.000Z",
+        "approvedBy" => nil,
+        "approvedAt" => nil
+      }
+    ]
+
+    loan_configs = [
+      %{
+        "id" => 1,
+        "code" => "REG",
+        "name" => "Regular Multi-Purpose Loan",
+        "description" => "Flexible member loan for education, home repair, or personal needs.",
+        "interestRateAnnual" => 12,
+        "interestMethod" => "diminishing",
+        "minAmount" => 5000,
+        "maxAmount" => 150000,
+        "minTermMonths" => 3,
+        "maxTermMonths" => 24,
+        "processingFeePct" => 2,
+        "requiredCoMakers" => 2,
+        "minShareCapitalRatio" => 0.25,
+        "boardApprovalAbove" => 50000,
+        "isAppliance" => false,
+        "active" => true
+      },
+      %{
+        "id" => 2,
+        "code" => "EMG",
+        "name" => "Emergency Assistance Loan",
+        "description" => "Fast-track assistance for medical or urgent family needs.",
+        "interestRateAnnual" => 6,
+        "interestMethod" => "flat",
+        "minAmount" => 2000,
+        "maxAmount" => 30000,
+        "minTermMonths" => 3,
+        "maxTermMonths" => 12,
+        "processingFeePct" => 1,
+        "requiredCoMakers" => 1,
+        "minShareCapitalRatio" => 0.1,
+        "boardApprovalAbove" => 25000,
+        "isAppliance" => false,
+        "active" => true
+      },
+      %{
+        "id" => 3,
+        "code" => "APP",
+        "name" => "Appliance & Gadget Loan",
+        "description" => "Zero-hassle financing for Coop Mart appliances and laptops.",
+        "interestRateAnnual" => 10,
+        "interestMethod" => "flat",
+        "minAmount" => 5000,
+        "maxAmount" => 100000,
+        "minTermMonths" => 6,
+        "maxTermMonths" => 24,
+        "processingFeePct" => 1.5,
+        "requiredCoMakers" => 1,
+        "minShareCapitalRatio" => 0.15,
+        "boardApprovalAbove" => 40000,
+        "isAppliance" => true,
+        "active" => true
+      },
+      %{
+        "id" => 4,
+        "code" => "CAL",
+        "name" => "Calamity & Livelihood Loan",
+        "description" => "Low-rate recovery and small-enterprise support for active members.",
+        "interestRateAnnual" => 4,
+        "interestMethod" => "diminishing",
+        "minAmount" => 5000,
+        "maxAmount" => 80000,
+        "minTermMonths" => 6,
+        "maxTermMonths" => 36,
+        "processingFeePct" => 0.5,
+        "requiredCoMakers" => 1,
+        "minShareCapitalRatio" => 0.1,
+        "boardApprovalAbove" => 50000,
+        "isAppliance" => false,
+        "active" => true
+      }
+    ]
+
+    store_products = [
+      %{
+        "id" => 1,
+        "sku" => "APP-REF-230",
+        "name" => "FrostFree Inverter Refrigerator 8.2 cu.ft",
+        "category" => "Appliances",
+        "retailPrice" => 24990,
+        "memberPrice" => 22490,
+        "stock" => 8,
+        "applianceEligible" => true,
+        "warrantyMonths" => 24,
+        "description" => "Energy-saving dual-cooling inverter refrigerator with tempered glass shelves."
+      },
+      %{
+        "id" => 2,
+        "sku" => "APP-AC-150",
+        "name" => "EcoCool Split-Type Inverter Aircon 1.5HP",
+        "category" => "Appliances",
+        "retailPrice" => 32500,
+        "memberPrice" => 29500,
+        "stock" => 6,
+        "applianceEligible" => true,
+        "warrantyMonths" => 36,
+        "description" => "Whisper-quiet 1.5HP inverter air conditioner with fast cool mode."
+      },
+      %{
+        "id" => 3,
+        "sku" => "APP-WM-080",
+        "name" => "TurboWash Automatic Washing Machine 8.5kg",
+        "category" => "Appliances",
+        "retailPrice" => 18500,
+        "memberPrice" => 16800,
+        "stock" => 10,
+        "applianceEligible" => true,
+        "warrantyMonths" => 24,
+        "description" => "Top-load fully automatic washer with tub clean and air-dry spin."
+      },
+      %{
+        "id" => 4,
+        "sku" => "APP-TV-055",
+        "name" => "VisionPlus 55\" 4K UHD Google Smart TV",
+        "category" => "Appliances",
+        "retailPrice" => 27900,
+        "memberPrice" => 24900,
+        "stock" => 5,
+        "applianceEligible" => true,
+        "warrantyMonths" => 24,
+        "description" => "4K HDR display with Dolby Audio and built-in streaming apps."
+      },
+      %{
+        "id" => 5,
+        "sku" => "TECH-LT-014",
+        "name" => "WorkPro 14\" Ryzen 5 Laptop (16GB / 512GB)",
+        "category" => "Tech & Work",
+        "retailPrice" => 36900,
+        "memberPrice" => 33500,
+        "stock" => 7,
+        "applianceEligible" => true,
+        "warrantyMonths" => 12,
+        "description" => "Lightweight productivity laptop suitable for work-from-home & students."
+      },
+      %{
+        "id" => 6,
+        "sku" => "GRO-RICE-25",
+        "name" => "Dinorado Premium Rice (25kg Sack)",
+        "category" => "Groceries",
+        "retailPrice" => 1650,
+        "memberPrice" => 1480,
+        "stock" => 65,
+        "applianceEligible" => false,
+        "warrantyMonths" => 0,
+        "description" => "Fresh harvest aromatic white rice sourced directly from partner farmers."
+      },
+      %{
+        "id" => 7,
+        "sku" => "GRO-OIL-05",
+        "name" => "Coop Harvest Cooking Oil (5L)",
+        "category" => "Groceries",
+        "retailPrice" => 540,
+        "memberPrice" => 485,
+        "stock" => 42,
+        "applianceEligible" => false,
+        "warrantyMonths" => 0,
+        "description" => "Pure fortified vegetable cooking oil for household kitchens."
+      },
+      %{
+        "id" => 8,
+        "sku" => "HOM-FAN-016",
+        "name" => "BreezeMax DC Inverter Stand Fan 16\"",
+        "category" => "Home & Living",
+        "retailPrice" => 2890,
+        "memberPrice" => 2490,
+        "stock" => 18,
+        "applianceEligible" => false,
+        "warrantyMonths" => 12,
+        "description" => "12-speed brushless DC stand fan with remote control and timer."
+      }
+    ]
+
+    active_quote = compute_quote_internal(Enum.at(loan_configs, 0), 30000, 6, 0)
+
+    active_schedule =
+      build_schedule_internal(active_quote, "2026-09-01")
+      |> List.update_at(0, fn r -> Map.merge(r, %{"paid" => true, "paidAt" => "2026-10-01T10:15:00.000Z"}) end)
+      |> List.update_at(1, fn r -> Map.merge(r, %{"paid" => true, "paidAt" => "2026-11-01T10:15:00.000Z"}) end)
+
+    paid_first_two = Enum.at(active_schedule, 0)["total"] + Enum.at(active_schedule, 1)["total"]
+
+    loans = [
+      %{
+        "id" => 1,
+        "loanNumber" => "LN-2026-0001",
+        "memberId" => 3,
+        "memberName" => "Carla Mendoza",
+        "configId" => 1,
+        "configCode" => "REG",
+        "configName" => "Regular Multi-Purpose Loan",
+        "isAppliance" => false,
+        "applianceProductId" => nil,
+        "applianceName" => nil,
+        "orderId" => nil,
+        "cashPrice" => 0,
+        "downPayment" => 0,
+        "principal" => 30000,
+        "termMonths" => 6,
+        "interestRateAnnual" => 12,
+        "interestMethod" => "diminishing",
+        "processingFee" => active_quote["processingFee"],
+        "netProceeds" => active_quote["netProceeds"],
+        "monthlyPayment" => active_quote["monthlyPayment"],
+        "totalInterest" => active_quote["totalInterest"],
+        "totalPayable" => active_quote["totalPayable"],
+        "remainingBalance" => round2(active_quote["totalPayable"] - paid_first_two),
+        "purpose" => "Tuition & semester books",
+        "status" => "active",
+        "deliveryStatus" => nil,
+        "staffReviewedBy" => "Marco Reyes",
+        "boardVotes" => [],
+        "rejectionReason" => nil,
+        "schedule" => active_schedule,
+        "createdAt" => "2026-08-25T09:30:00.000Z",
+        "disbursedAt" => "2026-09-01T09:00:00.000Z"
+      },
+      %{
+        "id" => 2,
+        "loanNumber" => "LN-2026-0002",
+        "memberId" => 5,
+        "memberName" => "Sofia Cruz",
+        "configId" => 3,
+        "configCode" => "APP",
+        "configName" => "Appliance & Gadget Loan",
+        "isAppliance" => true,
+        "applianceProductId" => 1,
+        "applianceName" => "FrostFree Inverter Refrigerator 8.2 cu.ft",
+        "orderId" => 2,
+        "cashPrice" => 22490,
+        "downPayment" => 2490,
+        "principal" => 20000,
+        "termMonths" => 12,
+        "interestRateAnnual" => 10,
+        "interestMethod" => "flat",
+        "processingFee" => 300,
+        "netProceeds" => 19700,
+        "monthlyPayment" => 1833.33,
+        "totalInterest" => 2000,
+        "totalPayable" => 22000,
+        "remainingBalance" => 22000,
+        "purpose" => "Appliance Loan: FrostFree Inverter Refrigerator 8.2 cu.ft",
+        "status" => "awaiting_comakers",
+        "deliveryStatus" => "pending_approval",
+        "staffReviewedBy" => nil,
+        "boardVotes" => [],
+        "rejectionReason" => nil,
+        "schedule" => [],
+        "createdAt" => "2026-11-28T11:00:00.000Z",
+        "disbursedAt" => nil
+      },
+      %{
+        "id" => 3,
+        "loanNumber" => "LN-2026-0003",
+        "memberId" => 3,
+        "memberName" => "Carla Mendoza",
+        "configId" => 1,
+        "configCode" => "REG",
+        "configName" => "Regular Multi-Purpose Loan",
+        "isAppliance" => false,
+        "applianceProductId" => nil,
+        "applianceName" => nil,
+        "orderId" => nil,
+        "cashPrice" => 0,
+        "downPayment" => 0,
+        "principal" => 65000,
+        "termMonths" => 12,
+        "interestRateAnnual" => 12,
+        "interestMethod" => "diminishing",
+        "processingFee" => 1300,
+        "netProceeds" => 63700,
+        "monthlyPayment" => 5775.17,
+        "totalInterest" => 4302.04,
+        "totalPayable" => 69302.04,
+        "remainingBalance" => 69302.04,
+        "purpose" => "Home solar backup installation",
+        "status" => "pending_board",
+        "deliveryStatus" => nil,
+        "staffReviewedBy" => "Marco Reyes",
+        "boardVotes" => [
+          %{
+            "memberId" => 1,
+            "memberName" => "Elena Santos",
+            "vote" => "approve",
+            "note" => "Good standing & ample CBU.",
+            "votedAt" => "2026-11-30T10:00:00.000Z"
+          }
+        ],
+        "rejectionReason" => nil,
+        "schedule" => [],
+        "createdAt" => "2026-11-27T15:00:00.000Z",
+        "disbursedAt" => nil
+      }
+    ]
+
+    co_maker_requests = [
+      %{
+        "id" => 1,
+        "loanId" => 1,
+        "loanNumber" => "LN-2026-0001",
+        "borrowerId" => 3,
+        "borrowerName" => "Carla Mendoza",
+        "coMakerId" => 2,
+        "coMakerName" => "Marco Reyes",
+        "guaranteedAmount" => 15000,
+        "status" => "accepted",
+        "note" => "Approved co-maker commitment.",
+        "respondedAt" => "2026-08-26T08:00:00.000Z"
+      },
+      %{
+        "id" => 2,
+        "loanId" => 1,
+        "loanNumber" => "LN-2026-0001",
+        "borrowerId" => 3,
+        "borrowerName" => "Carla Mendoza",
+        "coMakerId" => 6,
+        "coMakerName" => "Ramon Torres",
+        "guaranteedAmount" => 15000,
+        "status" => "accepted",
+        "note" => "Happy to co-make.",
+        "respondedAt" => "2026-08-26T09:15:00.000Z"
+      },
+      %{
+        "id" => 3,
+        "loanId" => 2,
+        "loanNumber" => "LN-2026-0002",
+        "borrowerId" => 5,
+        "borrowerName" => "Sofia Cruz",
+        "coMakerId" => 3,
+        "coMakerName" => "Carla Mendoza",
+        "guaranteedAmount" => 20000,
+        "status" => "pending",
+        "note" => nil,
+        "respondedAt" => nil
+      },
+      %{
+        "id" => 4,
+        "loanId" => 3,
+        "loanNumber" => "LN-2026-0003",
+        "borrowerId" => 3,
+        "borrowerName" => "Carla Mendoza",
+        "coMakerId" => 2,
+        "coMakerName" => "Marco Reyes",
+        "guaranteedAmount" => 32500,
+        "status" => "accepted",
+        "note" => "Verified repayment capacity.",
+        "respondedAt" => "2026-11-28T09:00:00.000Z"
+      },
+      %{
+        "id" => 5,
+        "loanId" => 3,
+        "loanNumber" => "LN-2026-0003",
+        "borrowerId" => 3,
+        "borrowerName" => "Carla Mendoza",
+        "coMakerId" => 4,
+        "coMakerName" => "David Lim",
+        "guaranteedAmount" => 32500,
+        "status" => "accepted",
+        "note" => "CBU ratio verified.",
+        "respondedAt" => "2026-11-28T11:30:00.000Z"
+      }
+    ]
+
+    store_orders = [
+      %{
+        "id" => 1,
+        "orderNumber" => "ORD-2026-001",
+        "memberId" => 3,
+        "memberName" => "Carla Mendoza",
+        "items" => [
+          %{
+            "productId" => 6,
+            "name" => "Dinorado Premium Rice (25kg Sack)",
+            "qty" => 2,
+            "unitPrice" => 1480,
+            "subtotal" => 2960,
+            "applianceEligible" => false
+          },
+          %{
+            "productId" => 7,
+            "name" => "Coop Harvest Cooking Oil (5L)",
+            "qty" => 1,
+            "unitPrice" => 485,
+            "subtotal" => 485,
+            "applianceEligible" => false
+          }
+        ],
+        "totalAmount" => 3445,
+        "paymentMethod" => "savings_deduct",
+        "fulfillmentType" => "pickup",
+        "deliveryAddress" => "Coop Mart Counter",
+        "status" => "completed",
+        "loanId" => nil,
+        "createdAt" => "2026-11-15T10:30:00.000Z"
+      },
+      %{
+        "id" => 2,
+        "orderNumber" => "ORD-2026-002",
+        "memberId" => 5,
+        "memberName" => "Sofia Cruz",
+        "items" => [
+          %{
+            "productId" => 1,
+            "name" => "FrostFree Inverter Refrigerator 8.2 cu.ft",
+            "qty" => 1,
+            "unitPrice" => 22490,
+            "subtotal" => 22490,
+            "applianceEligible" => true
+          }
+        ],
+        "totalAmount" => 22490,
+        "paymentMethod" => "appliance_loan",
+        "fulfillmentType" => "delivery",
+        "deliveryAddress" => "41 Shaw Blvd, Mandaluyong",
+        "status" => "awaiting_loan_approval",
+        "loanId" => 2,
+        "createdAt" => "2026-11-28T11:00:00.000Z"
+      }
+    ]
+
+    petty_cash = %{
+      "fundLimit" => 25000,
+      "balance" => 18450,
+      "lowThreshold" => 5000,
+      "custodianName" => "Sofia Cruz",
+      "vouchers" => [
+        %{
+          "id" => 1,
+          "voucherNo" => "PCV-2026-011",
+          "requestedById" => 2,
+          "requestedByName" => "Marco Reyes",
+          "payee" => "Metro Office Depot",
+          "category" => "Office Supplies",
+          "purpose" => "Loan voucher forms, thermal paper rolls, and toner",
+          "amount" => 3200,
+          "actualSpent" => 3150,
+          "receiptRef" => "OR-88412",
+          "status" => "liquidated",
+          "approvedBy" => "David Lim",
+          "createdAt" => "2026-11-10T09:00:00.000Z",
+          "updatedAt" => "2026-11-11T15:00:00.000Z"
+        },
+        %{
+          "id" => 2,
+          "voucherNo" => "PCV-2026-012",
+          "requestedById" => 5,
+          "requestedByName" => "Sofia Cruz",
+          "payee" => "QuickFix Logistics",
+          "category" => "Delivery Fuel",
+          "purpose" => "Appliance van fuel & toll for member deliveries",
+          "amount" => 3400,
+          "actualSpent" => nil,
+          "receiptRef" => "TMP-9920",
+          "status" => "disbursed",
+          "approvedBy" => "David Lim",
+          "createdAt" => "2026-11-24T13:20:00.000Z",
+          "updatedAt" => "2026-11-24T14:00:00.000Z"
+        },
+        %{
+          "id" => 3,
+          "voucherNo" => "PCV-2026-013",
+          "requestedById" => 5,
+          "requestedByName" => "Sofia Cruz",
+          "payee" => "Bayanihan Catering",
+          "category" => "Board Meeting",
+          "purpose" => "Refreshments for December Board & Credit Committee review",
+          "amount" => 2400,
+          "actualSpent" => nil,
+          "receiptRef" => "EST-104",
+          "status" => "requested",
+          "approvedBy" => nil,
+          "createdAt" => "2026-12-01T09:10:00.000Z",
+          "updatedAt" => "2026-12-01T09:10:00.000Z"
+        }
+      ],
+      "replenishments" => [
+        %{
+          "id" => 1,
+          "amount" => 12000,
+          "byName" => "David Lim",
+          "note" => "November mid-month replenishment",
+          "createdAt" => "2026-11-05T16:00:00.000Z"
+        }
+      ]
+    }
+
+    board_resolutions = [
+      %{
+        "id" => 1,
+        "code" => "RES-2026-01",
+        "title" => "Adopt 4.5% Annual Share Capital Dividend Target",
+        "category" => "Dividends & Savings",
+        "summary" => "Authorize Treasurer to target a 4.5% annual share capital dividend and 2.5% regular savings interest rate for year-end distribution.",
+        "proposedBy" => "David Lim",
+        "status" => "passed",
+        "votes" => [
+          %{"memberId" => 1, "memberName" => "Elena Santos", "vote" => "approve", "remark" => "Supports member retention.", "votedAt" => "2026-11-12T10:00:00.000Z"},
+          %{"memberId" => 4, "memberName" => "David Lim", "vote" => "approve", "remark" => "Covered by net surplus.", "votedAt" => "2026-11-12T10:05:00.000Z"},
+          %{"memberId" => 6, "memberName" => "Ramon Torres", "vote" => "approve", "remark" => "Concur.", "votedAt" => "2026-11-12T10:20:00.000Z"}
+        ],
+        "createdAt" => "2026-11-11T09:00:00.000Z"
+      },
+      %{
+        "id" => 2,
+        "code" => "RES-2026-02",
+        "title" => "Increase Petty Cash Fund Ceiling from ₱25,000 to ₱35,000",
+        "category" => "Treasury & Petty Cash",
+        "summary" => "Expand revolving petty cash fund ceiling to accommodate higher Coop Mart delivery volume.",
+        "proposedBy" => "Elena Santos",
+        "status" => "open",
+        "votes" => [
+          %{"memberId" => 1, "memberName" => "Elena Santos", "vote" => "approve", "remark" => "Necessary for Q4 delivery volume.", "votedAt" => "2026-11-29T09:30:00.000Z"}
+        ],
+        "createdAt" => "2026-11-29T09:00:00.000Z"
+      },
+      %{
+        "id" => 3,
+        "code" => "RES-2026-03",
+        "title" => "Approve 2026 General Assembly Raffle Budget (₱60,000)",
+        "category" => "Member Engagement",
+        "summary" => "Allocate ₱60,000 from Member Welfare Reserve for prizes in the Annual General Assembly Grand Raffle.",
+        "proposedBy" => "Ramon Torres",
+        "status" => "open",
+        "votes" => [
+          %{"memberId" => 6, "memberName" => "Ramon Torres", "vote" => "approve", "remark" => "Boosts savings & store patronage.", "votedAt" => "2026-11-30T11:00:00.000Z"}
+        ],
+        "createdAt" => "2026-11-30T10:45:00.000Z"
+      }
+    ]
+
+    raffles = [
+      %{
+        "id" => 1,
+        "title" => "Annual General Assembly Grand Raffle 2026",
+        "description" => "Every ₱5,000 in Share Capital or Savings earns 1 official raffle stub!",
+        "drawDate" => "2026-12-20",
+        "status" => "open",
+        "prizes" => [
+          %{"tier" => "Grand Prize", "prizeName" => "55\" 4K UHD Google Smart TV", "winnerTicketNo" => nil, "winnerMemberId" => nil, "winnerName" => nil, "drawnAt" => nil},
+          %{"tier" => "2nd Prize", "prizeName" => "₱15,000 Savings Credit", "winnerTicketNo" => nil, "winnerMemberId" => nil, "winnerName" => nil, "drawnAt" => nil},
+          %{"tier" => "3rd Prize", "prizeName" => "Coop Mart ₱5,000 Grocery Basket", "winnerTicketNo" => nil, "winnerMemberId" => nil, "winnerName" => nil, "drawnAt" => nil}
+        ],
+        "tickets" => [
+          %{"id" => 1, "ticketNo" => "GA26-0001", "memberId" => 1, "memberName" => "Elena Santos", "reason" => "Share Capital Loyalty", "issuedAt" => "2026-11-20T09:00:00.000Z"},
+          %{"id" => 2, "ticketNo" => "GA26-0002", "memberId" => 1, "memberName" => "Elena Santos", "reason" => "Share Capital Loyalty", "issuedAt" => "2026-11-20T09:00:00.000Z"},
+          %{"id" => 3, "ticketNo" => "GA26-0003", "memberId" => 2, "memberName" => "Marco Reyes", "reason" => "Early Bird Member", "issuedAt" => "2026-11-20T09:05:00.000Z"},
+          %{"id" => 4, "ticketNo" => "GA26-0004", "memberId" => 3, "memberName" => "Carla Mendoza", "reason" => "Store Patronage", "issuedAt" => "2026-11-20T09:10:00.000Z"},
+          %{"id" => 5, "ticketNo" => "GA26-0005", "memberId" => 3, "memberName" => "Carla Mendoza", "reason" => "On-Time Loan Payor", "issuedAt" => "2026-11-20T09:12:00.000Z"},
+          %{"id" => 6, "ticketNo" => "GA26-0006", "memberId" => 4, "memberName" => "David Lim", "reason" => "Share Capital Loyalty", "issuedAt" => "2026-11-20T09:15:00.000Z"},
+          %{"id" => 7, "ticketNo" => "GA26-0007", "memberId" => 5, "memberName" => "Sofia Cruz", "reason" => "Staff Welfare Bonus", "issuedAt" => "2026-11-20T09:20:00.000Z"},
+          %{"id" => 8, "ticketNo" => "GA26-0008", "memberId" => 6, "memberName" => "Ramon Torres", "reason" => "Share Capital Loyalty", "issuedAt" => "2026-11-20T09:25:00.000Z"}
+        ]
+      },
+      %{
+        "id" => 2,
+        "title" => "Mid-Year Savers Loyalty Draw",
+        "description" => "Mid-year appreciation draw for active savers with zero late loan payments.",
+        "drawDate" => "2026-07-15",
+        "status" => "completed",
+        "prizes" => [
+          %{"tier" => "1st Prize", "prizeName" => "₱10,000 Time Deposit Boost", "winnerTicketNo" => "MY26-0004", "winnerMemberId" => 3, "winnerName" => "Carla Mendoza", "drawnAt" => "2026-07-15T16:00:00.000Z"},
+          %{"tier" => "2nd Prize", "prizeName" => "BreezeMax DC Inverter Stand Fan", "winnerTicketNo" => "MY26-0002", "winnerMemberId" => 2, "winnerName" => "Marco Reyes", "drawnAt" => "2026-07-15T16:05:00.000Z"}
+        ],
+        "tickets" => [
+          %{"id" => 1, "ticketNo" => "MY26-0001", "memberId" => 1, "memberName" => "Elena Santos", "reason" => "Mid-Year Saver", "issuedAt" => "2026-07-01T09:00:00.000Z"},
+          %{"id" => 2, "ticketNo" => "MY26-0002", "memberId" => 2, "memberName" => "Marco Reyes", "reason" => "Mid-Year Saver", "issuedAt" => "2026-07-01T09:00:00.000Z"},
+          %{"id" => 3, "ticketNo" => "MY26-0003", "memberId" => 6, "memberName" => "Ramon Torres", "reason" => "Mid-Year Saver", "issuedAt" => "2026-07-01T09:00:00.000Z"},
+          %{"id" => 4, "ticketNo" => "MY26-0004", "memberId" => 3, "memberName" => "Carla Mendoza", "reason" => "Mid-Year Saver", "issuedAt" => "2026-07-01T09:00:00.000Z"}
+        ]
+      }
+    ]
+
+    savings_txns = [
+      %{"id" => 1, "memberId" => 3, "memberName" => "Carla Mendoza", "accountType" => "share_capital", "txnType" => "deposit", "amount" => 32000, "balanceAfter" => 32000, "reference" => "CBU-INIT", "note" => "Initial & monthly CBU buildup", "createdAt" => "2026-08-01T09:00:00.000Z"},
+      %{"id" => 2, "memberId" => 3, "memberName" => "Carla Mendoza", "accountType" => "regular_savings", "txnType" => "loan_disbursement", "amount" => 29400, "balanceAfter" => 29400, "reference" => "LN-2026-0001", "note" => "Net proceeds credited (fee ₱600)", "createdAt" => "2026-09-01T09:00:00.000Z"},
+      %{"id" => 3, "memberId" => 3, "memberName" => "Carla Mendoza", "accountType" => "regular_savings", "txnType" => "loan_repayment", "amount" => -5176.45, "balanceAfter" => 24223.55, "reference" => "LN-2026-0001", "note" => "Installment #1 payment from savings", "createdAt" => "2026-10-01T10:15:00.000Z"},
+      %{"id" => 4, "memberId" => 3, "memberName" => "Carla Mendoza", "accountType" => "regular_savings", "txnType" => "loan_repayment", "amount" => -5176.45, "balanceAfter" => 19047.10, "reference" => "LN-2026-0001", "note" => "Installment #2 payment from savings", "createdAt" => "2026-11-01T10:15:00.000Z"},
+      %{"id" => 5, "memberId" => 3, "memberName" => "Carla Mendoza", "accountType" => "regular_savings", "txnType" => "store_purchase", "amount" => -3445, "balanceAfter" => 19800, "reference" => "ORD-2026-001", "note" => "Coop Mart rice & cooking oil", "createdAt" => "2026-11-15T10:30:00.000Z"},
+      %{"id" => 6, "memberId" => 1, "memberName" => "Elena Santos", "accountType" => "share_capital", "txnType" => "deposit", "amount" => 85000, "balanceAfter" => 85000, "reference" => "CBU-2026", "note" => "Share capital contributions", "createdAt" => "2026-10-10T09:00:00.000Z"},
+      %{"id" => 7, "memberId" => 2, "memberName" => "Marco Reyes", "accountType" => "regular_savings", "txnType" => "deposit", "amount" => 26500, "balanceAfter" => 26500, "reference" => "SAV-2026", "note" => "Payroll savings allocation", "createdAt" => "2026-11-05T09:00:00.000Z"}
+    ]
+
+    audit_logs = [
+      %{"id" => 1, "actorName" => "Elena Santos", "action" => "BOARD_RESOLUTION", "target" => "RES-2026-01", "detail" => "Passed 4.5% dividend target resolution", "createdAt" => "2026-11-12T10:20:00.000Z"},
+      %{"id" => 2, "actorName" => "Marco Reyes", "action" => "LOAN_REVIEW", "target" => "LN-2026-0003", "detail" => "Endorsed ₱65,000 loan to Board for approval", "createdAt" => "2026-11-29T16:10:00.000Z"},
+      %{"id" => 3, "actorName" => "Lia Navarro", "action" => "MEMBER_SIGNUP", "target" => "COOP-2026-007", "detail" => "New membership application submitted", "createdAt" => "2026-11-29T14:20:00.000Z"}
+    ]
+
+    %{
+      "nextIds" => %{
+        "member" => 8,
+        "loanConfig" => 5,
+        "loan" => 4,
+        "coMaker" => 6,
+        "product" => 9,
+        "order" => 3,
+        "voucher" => 4,
+        "replenishment" => 2,
+        "resolution" => 4,
+        "raffle" => 3,
+        "ticket" => 15,
+        "txn" => 8,
+        "audit" => 4
+      },
+      "treasury" => %{
+        "cashOnHand" => 420000,
+        "interestEarned" => 18450,
+        "feesEarned" => 3250,
+        "storeRevenue" => 48920,
+        "dividendsPaid" => 12400
+      },
+      "sessions" => %{},
+      "members" => members,
+      "loanConfigs" => loan_configs,
+      "loans" => loans,
+      "coMakerRequests" => co_maker_requests,
+      "storeProducts" => store_products,
+      "storeOrders" => store_orders,
+      "pettyCash" => petty_cash,
+      "boardResolutions" => board_resolutions,
+      "raffles" => raffles,
+      "savingsTxns" => savings_txns,
+      "auditLogs" => audit_logs
+    }
+  end
+
+  # --- SQLite Persistence ---
+
+  defp ensure_sqlite_ready do
+    if not Db.has_connection?() do
+      data_dir =
+        case System.get_env("COOP_DATA_DIR") do
+          d when is_binary(d) and d != "" -> String.trim_trailing(d, "/")
+          _ -> Path.expand("../../data", __DIR__)
+        end
+
+      File.mkdir_p!(data_dir)
+      Db.connect("sqlite:" <> Path.join(data_dir, "coop.sqlite"), wal: true)
+      mig_dir = Path.expand("../../database/migrations", __DIR__)
+      if File.dir?(mig_dir), do: Migrator.new(mig_dir) |> Migrator.migrate()
+    end
+
+    :ok
+  end
+
+  defp decode_list(table) do
+    Db.select("SELECT \"payload\" FROM \"#{table}\" ORDER BY rowid ASC")
+    |> Enum.map(fn r -> JSON.decode!(to_string(r["payload"])) end)
+  end
+
+  defp load_db do
+    ensure_sqlite_ready()
+
+    state =
+      Db.select("SELECT \"key\", \"value\" FROM \"coop_state\"")
+      |> Map.new(fn r -> {to_string(r["key"]), JSON.decode!(to_string(r["value"]))} end)
+
+    if not Map.has_key?(state, "nextIds") do
+      seed = create_seed_data()
+      save_db(seed, :all)
+      seed
+    else
+      sessions =
+        Db.select("SELECT \"sid\", \"payload\" FROM \"sessions\"")
+        |> Map.new(fn r -> {to_string(r["sid"]), JSON.decode!(to_string(r["payload"]))} end)
+
+      pc_meta =
+        Map.get(state, "pettyCash", %{
+          "fundLimit" => 25000,
+          "balance" => 25000,
+          "lowThreshold" => 5000,
+          "custodianName" => ""
+        })
+
+      petty_cash =
+        pc_meta
+        |> Map.put("vouchers", decode_list("petty_cash_vouchers"))
+        |> Map.put("replenishments", decode_list("petty_cash_replenishments"))
+
+      %{
+        "nextIds" => Map.get(state, "nextIds", %{}),
+        "treasury" => Map.get(state, "treasury", %{}),
+        "sessions" => sessions,
+        "members" => decode_list("members"),
+        "loanConfigs" => decode_list("loan_configs"),
+        "loans" => decode_list("loans"),
+        "coMakerRequests" => decode_list("co_maker_requests"),
+        "storeProducts" => decode_list("store_products"),
+        "storeOrders" => decode_list("store_orders"),
+        "pettyCash" => petty_cash,
+        "boardResolutions" => decode_list("board_resolutions"),
+        "raffles" => decode_list("raffles"),
+        "savingsTxns" => decode_list("savings_txns"),
+        "auditLogs" => decode_list("audit_logs")
+      }
+    end
+  end
+
+  defp save_db(db, sections) do
+    ensure_sqlite_ready()
+    save_section? = fn key -> sections == :all or key in sections end
+
+    Db.transaction(fn ->
+      Db.statement(
+        "INSERT OR REPLACE INTO \"coop_state\" (\"key\", \"value\") VALUES (?, ?)",
+        ["nextIds", JSON.encode!(db["nextIds"] || %{})]
+      )
+
+      Db.statement(
+        "INSERT OR REPLACE INTO \"coop_state\" (\"key\", \"value\") VALUES (?, ?)",
+        ["treasury", JSON.encode!(db["treasury"] || %{})]
+      )
+
+      if save_section?.(:petty_cash) do
+        pc = db["pettyCash"] || %{}
+        pc_meta = Map.drop(pc, ["vouchers", "replenishments"])
+
+        Db.statement(
+          "INSERT OR REPLACE INTO \"coop_state\" (\"key\", \"value\") VALUES (?, ?)",
+          ["pettyCash", JSON.encode!(pc_meta)]
+        )
+
+        Db.statement("DELETE FROM \"petty_cash_vouchers\"")
+
+        for v <- pc["vouchers"] || [] do
+          Db.statement(
+            "INSERT INTO \"petty_cash_vouchers\" (\"id\", \"voucher_no\", \"amount\", \"status\", \"payload\") VALUES (?, ?, ?, ?, ?)",
+            [trunc(to_num(v["id"])), v["voucherNo"], to_num(v["amount"]) * 1.0, v["status"], JSON.encode!(v)]
+          )
+        end
+
+        Db.statement("DELETE FROM \"petty_cash_replenishments\"")
+
+        for r <- pc["replenishments"] || [] do
+          Db.statement(
+            "INSERT INTO \"petty_cash_replenishments\" (\"id\", \"amount\", \"status\", \"payload\") VALUES (?, ?, ?, ?)",
+            [trunc(to_num(r["id"])), to_num(r["amount"]) * 1.0, r["status"], JSON.encode!(r)]
+          )
+        end
+      end
+
+      if save_section?.(:sessions) do
+        Db.statement("DELETE FROM \"sessions\"")
+
+        for {sid, s} <- db["sessions"] || %{} do
+          Db.statement(
+            "INSERT INTO \"sessions\" (\"sid\", \"member_id\", \"created_at\", \"payload\") VALUES (?, ?, ?, ?)",
+            [to_string(sid), s["memberId"], s["createdAt"], JSON.encode!(s)]
+          )
+        end
+      end
+
+      if save_section?.(:members) do
+        Db.statement("DELETE FROM \"members\"")
+
+        for m <- db["members"] || [] do
+          Db.statement(
+            "INSERT INTO \"members\" (\"id\", \"member_no\", \"full_name\", \"email\", \"status\", \"is_director\", \"board_role\", \"is_employee\", \"staff_role\", \"share_capital\", \"savings_balance\", \"payload\") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+              trunc(to_num(m["id"])),
+              m["memberCode"],
+              m["name"],
+              m["email"],
+              m["status"],
+              if(js_truthy?(m["isDirector"]), do: 1, else: 0),
+              m["boardRole"],
+              if(js_truthy?(m["isEmployee"]), do: 1, else: 0),
+              m["staffRole"],
+              to_num(m["shareCapital"]) * 1.0,
+              to_num(m["regularSavings"]) * 1.0,
+              JSON.encode!(m)
+            ]
+          )
+        end
+      end
+
+      if save_section?.(:loan_configs) do
+        Db.statement("DELETE FROM \"loan_configs\"")
+
+        for c <- db["loanConfigs"] || [] do
+          Db.statement(
+            "INSERT INTO \"loan_configs\" (\"id\", \"code\", \"name\", \"category\", \"interest_rate\", \"max_amount\", \"payload\") VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+              trunc(to_num(c["id"])),
+              c["code"],
+              c["name"],
+              c["interestMethod"],
+              to_num(c["interestRateAnnual"]) * 1.0,
+              to_num(c["maxAmount"]) * 1.0,
+              JSON.encode!(c)
+            ]
+          )
+        end
+      end
+
+      if save_section?.(:loans) do
+        Db.statement("DELETE FROM \"loans\"")
+
+        for l <- db["loans"] || [] do
+          Db.statement(
+            "INSERT INTO \"loans\" (\"id\", \"loan_no\", \"member_id\", \"config_id\", \"principal\", \"balance\", \"status\", \"payload\") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+              trunc(to_num(l["id"])),
+              l["loanNumber"],
+              l["memberId"],
+              l["configId"],
+              to_num(l["principal"]) * 1.0,
+              to_num(l["remainingBalance"]) * 1.0,
+              l["status"],
+              JSON.encode!(l)
+            ]
+          )
+        end
+      end
+
+      if save_section?.(:co_maker_requests) do
+        Db.statement("DELETE FROM \"co_maker_requests\"")
+
+        for cm <- db["coMakerRequests"] || [] do
+          Db.statement(
+            "INSERT INTO \"co_maker_requests\" (\"id\", \"loan_id\", \"co_maker_id\", \"status\", \"payload\") VALUES (?, ?, ?, ?, ?)",
+            [trunc(to_num(cm["id"])), cm["loanId"], cm["coMakerId"], cm["status"], JSON.encode!(cm)]
+          )
+        end
+      end
+
+      if save_section?.(:store_products) do
+        Db.statement("DELETE FROM \"store_products\"")
+
+        for p <- db["storeProducts"] || [] do
+          Db.statement(
+            "INSERT INTO \"store_products\" (\"id\", \"sku\", \"name\", \"category\", \"price\", \"stock\", \"payload\") VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+              trunc(to_num(p["id"])),
+              p["sku"],
+              p["name"],
+              p["category"],
+              to_num(p["memberPrice"]) * 1.0,
+              trunc(to_num(p["stock"])),
+              JSON.encode!(p)
+            ]
+          )
+        end
+      end
+
+      if save_section?.(:store_orders) do
+        Db.statement("DELETE FROM \"store_orders\"")
+
+        for o <- db["storeOrders"] || [] do
+          Db.statement(
+            "INSERT INTO \"store_orders\" (\"id\", \"order_no\", \"member_id\", \"total\", \"status\", \"payload\") VALUES (?, ?, ?, ?, ?, ?)",
+            [
+              trunc(to_num(o["id"])),
+              o["orderNumber"],
+              o["memberId"],
+              to_num(o["totalAmount"]) * 1.0,
+              o["status"],
+              JSON.encode!(o)
+            ]
+          )
+        end
+      end
+
+      if save_section?.(:board_resolutions) do
+        Db.statement("DELETE FROM \"board_resolutions\"")
+
+        for b <- db["boardResolutions"] || [] do
+          Db.statement(
+            "INSERT INTO \"board_resolutions\" (\"id\", \"resolution_no\", \"title\", \"status\", \"payload\") VALUES (?, ?, ?, ?, ?)",
+            [trunc(to_num(b["id"])), b["code"], b["title"], b["status"], JSON.encode!(b)]
+          )
+        end
+      end
+
+      if save_section?.(:raffles) do
+        Db.statement("DELETE FROM \"raffles\"")
+
+        for raf <- db["raffles"] || [] do
+          Db.statement(
+            "INSERT INTO \"raffles\" (\"id\", \"title\", \"ticket_price\", \"status\", \"payload\") VALUES (?, ?, ?, ?, ?)",
+            [trunc(to_num(raf["id"])), raf["title"], 0.0, raf["status"], JSON.encode!(raf)]
+          )
+        end
+      end
+
+      if save_section?.(:savings_txns) do
+        Db.statement("DELETE FROM \"savings_txns\"")
+
+        for tx <- db["savingsTxns"] || [] do
+          Db.statement(
+            "INSERT INTO \"savings_txns\" (\"id\", \"member_id\", \"type\", \"amount\", \"balance_after\", \"created_at\", \"payload\") VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+              trunc(to_num(tx["id"])),
+              tx["memberId"],
+              tx["txnType"],
+              to_num(tx["amount"]) * 1.0,
+              to_num(tx["balanceAfter"]) * 1.0,
+              tx["createdAt"],
+              JSON.encode!(tx)
+            ]
+          )
+        end
+      end
+
+      if save_section?.(:audit_logs) do
+        Db.statement("DELETE FROM \"audit_logs\"")
+
+        for al <- db["auditLogs"] || [] do
+          Db.statement(
+            "INSERT INTO \"audit_logs\" (\"id\", \"actor_id\", \"action\", \"entity\", \"created_at\", \"payload\") VALUES (?, ?, ?, ?, ?, ?)",
+            [trunc(to_num(al["id"])), nil, al["action"], al["target"], al["createdAt"], JSON.encode!(al)]
+          )
+        end
+      end
+    end)
+
+    :ok
+  end
+
+  # --- Public API ---
+
+  def list_sanitized_members do
+    db = load_db()
+    Enum.map(db["members"], &sanitize_member/1)
+  end
+
+  def get_member_by_id(member_id) do
+    mid = id_arg(member_id)
+    db = load_db()
+    db |> member_by_id(mid) |> sanitize_member()
+  end
+
+  def authenticate_user(email, password) do
+    Db.transaction(fn ->
+      db = load_db()
+      normalized = email |> to_string() |> String.trim() |> String.downcase()
+      member = Enum.find(db["members"], fn m -> String.downcase(to_string(m["email"] || "")) == normalized end)
+
+      cond do
+        is_nil(member) ->
+          %{"ok" => false, "error" => "Invalid email or password."}
+
+        not verify_password(password, member["passwordHash"]) ->
+          %{"ok" => false, "error" => "Invalid email or password."}
+
+        member["status"] in ["rejected", "suspended"] ->
+          %{"ok" => false, "error" => "Account is #{member["status"]}. Contact the cooperative office."}
+
+        true ->
+          {db2, sid} = new_session(db, member)
+          save_db(db2, [:sessions])
+          %{"ok" => true, "sid" => sid, "member" => sanitize_member(member)}
+      end
+    end)
+  end
+
+  def quick_demo_login(email) do
+    Db.transaction(fn ->
+      db = load_db()
+      wanted = email |> to_string() |> String.trim() |> String.downcase()
+      member = Enum.find(db["members"], fn m -> String.downcase(to_string(m["email"] || "")) == wanted end)
+
+      if is_nil(member) do
+        %{"ok" => false, "error" => "Demo user not found."}
+      else
+        {db2, sid} = new_session(db, member)
+        save_db(db2, [:sessions])
+        %{"ok" => true, "sid" => sid, "member" => sanitize_member(member)}
+      end
+    end)
+  end
+
+  def get_member_by_session(sid) do
+    if not js_truthy?(sid) do
+      nil
+    else
+      db = load_db()
+
+      case Map.get(db["sessions"], to_string(sid)) do
+        nil -> nil
+        sess -> db |> member_by_id(sess["memberId"]) |> sanitize_member()
+      end
+    end
+  end
+
+  def logout_session(sid) do
+    if js_truthy?(sid) do
+      Db.transaction(fn ->
+        db = load_db()
+        key = to_string(sid)
+
+        if Map.has_key?(db["sessions"], key) do
+          db2 = Map.put(db, "sessions", Map.delete(db["sessions"], key))
+          save_db(db2, [:sessions])
+        end
+      end)
+    end
+
+    :ok
+  end
+
+  def signup_member(input) when is_map(input) do
+    Db.transaction(fn ->
+      db = load_db()
+      email = input["email"] |> to_string() |> String.trim() |> String.downcase()
+      name = input["name"] |> to_string() |> String.trim()
+      password = to_string(input["password"] || "")
+
+      cond do
+        name == "" or email == "" or String.length(password) < 4 ->
+          %{"ok" => false, "error" => "Name, valid email, and password (min 4 chars) are required."}
+
+        Enum.any?(db["members"], fn m -> String.downcase(to_string(m["email"] || "")) == email end) ->
+          %{"ok" => false, "error" => "An account with this email already exists."}
+
+        true ->
+          id = db["nextIds"]["member"]
+          member_code = "COOP-2026-" <> pad_zero(id, 3)
+          pledge = max(500, round2(to_num_or(input, "pledgedShareCapital", 2000)))
+
+          member = %{
+            "id" => id,
+            "memberCode" => member_code,
+            "name" => name,
+            "email" => email,
+            "passwordHash" => hash_password(password),
+            "phone" => str_or(input["phone"], "0917-000-0000"),
+            "department" => str_or(input["department"], "General Member"),
+            "address" => str_or(input["address"], "Metro Manila"),
+            "status" => "pending",
+            "isEmployee" => false,
+            "staffRole" => "none",
+            "monthlySalary" => 0,
+            "isDirector" => false,
+            "boardRole" => "none",
+            "shareCapital" => 0,
+            "regularSavings" => 0,
+            "timeDeposit" => 0,
+            "rewardPoints" => 0,
+            "pledgedShareCapital" => pledge,
+            "createdAt" => now_iso(),
+            "approvedBy" => nil,
+            "approvedAt" => nil
+          }
+
+          db2 =
+            db
+            |> Map.put("nextIds", Map.put(db["nextIds"], "member", id + 1))
+            |> Map.put("members", db["members"] ++ [member])
+            |> add_audit(name, "MEMBER_SIGNUP", member_code, "Submitted signup with ₱#{Format.fmt(pledge)} CBU pledge")
+
+          {db3, sid} = new_session(db2, member)
+          save_db(db3, [:members, :audit_logs, :sessions])
+          %{"ok" => true, "sid" => sid, "member" => sanitize_member(member)}
+      end
+    end)
+  end
+
+  def get_nav_badges(member_id) do
+    mid = id_arg(member_id)
+    db = load_db()
+    compute_nav_badges(db, mid)
+  end
+
+  defp compute_nav_badges(db, mid) do
+    pending_cm = Enum.count(db["coMakerRequests"], fn r -> r["coMakerId"] == mid and r["status"] == "pending" end)
+    pending_signups = Enum.count(db["members"], fn m -> m["status"] == "pending" end)
+    pending_staff_loans = Enum.count(db["loans"], fn l -> l["status"] in ["pending_staff", "approved"] end)
+    pending_board_loans = Enum.count(db["loans"], fn l -> l["status"] == "pending_board" end)
+    open_res = Enum.count(db["boardResolutions"], fn r -> r["status"] == "open" end)
+    pending_pc = Enum.count(db["pettyCash"]["vouchers"], fn v -> v["status"] in ["requested", "approved"] end)
+    pending_orders = Enum.count(db["storeOrders"], fn o -> o["status"] in ["pending_fulfillment", "ready_for_release"] end)
+
+    %{
+      "pendingCoMaker" => pending_cm,
+      "pendingApprovals" => pending_signups + pending_staff_loans + pending_pc,
+      "pendingBoard" => pending_board_loans + open_res,
+      "pendingOrders" => pending_orders
+    }
+  end
+
+  def get_dashboard_data(member_id) do
+    mid = id_arg(member_id)
+    db = load_db()
+
+    case member_by_id(db, mid) do
+      nil ->
+        nil
+
+      member ->
+        my_loans = Enum.filter(db["loans"], fn l -> l["memberId"] == mid end)
+        my_cm = Enum.filter(db["coMakerRequests"], fn r -> r["coMakerId"] == mid end)
+        my_txns = db["savingsTxns"] |> Enum.filter(fn t -> t["memberId"] == mid end) |> Enum.take(8)
+        my_orders = Enum.filter(db["storeOrders"], fn o -> o["memberId"] == mid end)
+        open_raffles = Enum.filter(db["raffles"], fn r -> r["status"] == "open" end)
+
+        my_ticket_count =
+          Enum.reduce(open_raffles, 0, fn r, acc ->
+            acc + Enum.count(r["tickets"], fn t -> t["memberId"] == mid end)
+          end)
+
+        loan_balance =
+          my_loans
+          |> Enum.filter(fn l -> l["status"] == "active" end)
+          |> Enum.reduce(0, fn l, acc -> acc + to_num(l["remainingBalance"]) end)
+          |> round2()
+
+        cm_exposure =
+          my_cm
+          |> Enum.filter(fn r -> r["status"] == "accepted" end)
+          |> Enum.reduce(0, fn r, acc ->
+            loan = Enum.find(db["loans"], fn l -> l["id"] == r["loanId"] end)
+
+            if loan && loan["status"] not in ["paid", "rejected"],
+              do: acc + to_num(r["guaranteedAmount"]),
+              else: acc
+          end)
+          |> round2()
+
+        pending_list = Enum.filter(my_cm, fn r -> r["status"] == "pending" end)
+
+        %{
+          "member" => sanitize_member(member),
+          "loanBalance" => loan_balance,
+          "coMakerExposure" => cm_exposure,
+          "pendingCoMakerCount" => length(pending_list),
+          "myLoansCount" => length(my_loans),
+          "myOrdersCount" => length(my_orders),
+          "myTicketCount" => my_ticket_count,
+          "recentTxns" => my_txns,
+          "pendingCoMakerList" => pending_list,
+          "openResolutions" => db["boardResolutions"] |> Enum.filter(fn r -> r["status"] == "open" end) |> Enum.take(4),
+          "recentAudit" => Enum.take(db["auditLogs"], 6),
+          "badges" => compute_nav_badges(db, mid)
+        }
+    end
+  end
+
+  def get_member_balance_view(member_id) do
+    mid = id_arg(member_id)
+    db = load_db()
+
+    case member_by_id(db, mid) do
+      nil ->
+        nil
+
+      member ->
+        total_savings = round2(to_num(member["shareCapital"]) + to_num(member["regularSavings"]) + to_num(member["timeDeposit"]))
+        active_loans = Enum.filter(db["loans"], fn l -> l["memberId"] == mid and l["status"] in ["active", "approved"] end)
+
+        total_loan_balance =
+          active_loans
+          |> Enum.reduce(0, fn l, acc -> acc + to_num(l["remainingBalance"]) end)
+          |> round2()
+
+        cm_liability =
+          db["coMakerRequests"]
+          |> Enum.filter(fn r -> r["coMakerId"] == mid and r["status"] == "accepted" end)
+          |> Enum.reduce(0, fn r, acc ->
+            loan = Enum.find(db["loans"], fn l -> l["id"] == r["loanId"] end)
+            if loan && loan["status"] == "active", do: acc + to_num(r["guaranteedAmount"]), else: acc
+          end)
+          |> round2()
+
+        net_equity = round2(total_savings - total_loan_balance)
+        transactions = Enum.filter(db["savingsTxns"], fn t -> t["memberId"] == mid end)
+
+        %{
+          "member" => sanitize_member(member),
+          "totalSavings" => total_savings,
+          "totalLoanBalance" => total_loan_balance,
+          "coMakerLiability" => cm_liability,
+          "netEquity" => net_equity,
+          "activeLoans" => active_loans,
+          "transactions" => transactions
+        }
+    end
+  end
+
+  def get_coop_balance_sheet do
+    db = load_db()
+    compute_coop_balance_sheet(db)
+  end
+
+  defp compute_coop_balance_sheet(db) do
+    active_members = Enum.filter(db["members"], fn m -> m["status"] == "active" end)
+    member_share_capital = active_members |> Enum.reduce(0, &(&2 + to_num(&1["shareCapital"]))) |> round2()
+    member_regular_savings = active_members |> Enum.reduce(0, &(&2 + to_num(&1["regularSavings"]))) |> round2()
+    member_time_deposits = active_members |> Enum.reduce(0, &(&2 + to_num(&1["timeDeposit"]))) |> round2()
+
+    loans_receivable =
+      db["loans"]
+      |> Enum.filter(fn l -> l["status"] == "active" end)
+      |> Enum.reduce(0, &(&2 + to_num(&1["remainingBalance"])))
+      |> round2()
+
+    store_inventory_value =
+      db["storeProducts"]
+      |> Enum.reduce(0, fn p, acc -> acc + to_num(p["memberPrice"]) * to_num(p["stock"]) end)
+      |> round2()
+
+    petty_cash_balance = round2(db["pettyCash"]["balance"])
+
+    petty_cash_spent =
+      db["pettyCash"]["vouchers"]
+      |> Enum.filter(fn v -> v["status"] in ["disbursed", "liquidated"] end)
+      |> Enum.reduce(0, fn v, acc -> acc + to_num(if(v["actualSpent"] != nil, do: v["actualSpent"], else: v["amount"])) end)
+      |> round2()
+
+    t = db["treasury"]
+    total_assets = round2(to_num(t["cashOnHand"]) + petty_cash_balance + loans_receivable + store_inventory_value)
+    total_liabilities = round2(member_share_capital + member_regular_savings + member_time_deposits)
+
+    net_surplus =
+      round2(to_num(t["interestEarned"]) + to_num(t["feesEarned"]) + to_num(t["storeRevenue"]) - petty_cash_spent - to_num(t["dividendsPaid"]))
+
+    %{
+      "cashOnHand" => t["cashOnHand"],
+      "pettyCashBalance" => petty_cash_balance,
+      "loansReceivable" => loans_receivable,
+      "storeInventoryValue" => store_inventory_value,
+      "totalAssets" => total_assets,
+      "memberShareCapital" => member_share_capital,
+      "memberRegularSavings" => member_regular_savings,
+      "memberTimeDeposits" => member_time_deposits,
+      "totalLiabilities" => total_liabilities,
+      "interestEarned" => t["interestEarned"],
+      "feesEarned" => t["feesEarned"],
+      "storeRevenue" => t["storeRevenue"],
+      "pettyCashSpent" => petty_cash_spent,
+      "dividendsPaid" => t["dividendsPaid"],
+      "netSurplus" => net_surplus,
+      "activeMemberCount" => length(active_members),
+      "pendingMemberCount" => Enum.count(db["members"], fn m -> m["status"] == "pending" end),
+      "activeLoanCount" => Enum.count(db["loans"], fn l -> l["status"] == "active" end)
+    }
+  end
+
+  def get_member_ledger_rows(member_id) do
+    mid = id_arg(member_id)
+    db = load_db()
+    Enum.filter(db["savingsTxns"], fn t -> t["memberId"] == mid end)
+  end
+
+  # --- Savings ---
+
+  def get_savings_page_data(member_id) do
+    mid = id_arg(member_id)
+    db = load_db()
+
+    case member_by_id(db, mid) do
+      nil ->
+        nil
+
+      member ->
+        %{
+          "member" => sanitize_member(member),
+          "transactions" => db["savingsTxns"] |> Enum.filter(fn t -> t["memberId"] == mid end) |> Enum.take(30),
+          "allMembers" => db["members"] |> Enum.filter(fn m -> m["status"] == "active" end) |> Enum.map(&sanitize_member/1)
+        }
+    end
+  end
+
+  def deposit_savings(actor_id, target_member_id, account_type, amount, note \\ nil) do
+    Db.transaction(fn ->
+      aid = id_arg(actor_id)
+      tid = id_arg(target_member_id)
+      db = load_db()
+      actor = member_by_id(db, aid)
+      target = member_by_id(db, tid)
+      amt = round2(amount)
+
+      cond do
+        is_nil(actor) or actor["status"] != "active" ->
+          %{"ok" => false, "error" => "Active account required."}
+
+        is_nil(target) or target["status"] != "active" ->
+          %{"ok" => false, "error" => "Target active member not found."}
+
+        actor["id"] != target["id"] and not actor["isEmployee"] and not actor["isDirector"] ->
+          %{"ok" => false, "error" => "Only staff or directors can deposit to another member."}
+
+        amt <= 0 ->
+          %{"ok" => false, "error" => "Amount must be greater than zero."}
+
+        true ->
+          suf = now_millis_suffix()
+
+          {field, acct, ref, default_note} =
+            case account_type do
+              "share_capital" -> {"shareCapital", "share_capital", "DEP-" <> suf, "Share Capital (CBU) deposit"}
+              "time_deposit" -> {"timeDeposit", "time_deposit", "TD-" <> suf, "Time Deposit placement"}
+              _ -> {"regularSavings", "regular_savings", "SAV-" <> suf, "Regular savings deposit"}
+            end
+
+          new_bal = round2(to_num(target[field]) + amt)
+          updated_target = Map.put(target, field, new_bal)
+
+          db2 =
+            db
+            |> update_member(target["id"], fn _ -> updated_target end)
+            |> add_savings_txn(updated_target, acct, "deposit", amt, new_bal, ref, str_or(note, default_note))
+            |> Map.put("treasury", Map.put(db["treasury"], "cashOnHand", round2(to_num(db["treasury"]["cashOnHand"]) + amt)))
+            |> add_audit(actor["name"], "SAVINGS_DEPOSIT", target["memberCode"], "Deposited ₱#{Format.fmt(amt)} to #{account_type}")
+
+          save_db(db2, [:members, :savings_txns, :audit_logs])
+          %{"ok" => true}
+      end
+    end)
+  end
+
+  def withdraw_savings(member_id, account_type, amount, note \\ nil) do
+    Db.transaction(fn ->
+      mid = id_arg(member_id)
+      db = load_db()
+      member = member_by_id(db, mid)
+      amt = round2(amount)
+
+      cond do
+        is_nil(member) or member["status"] != "active" ->
+          %{"ok" => false, "error" => "Active member required."}
+
+        amt <= 0 ->
+          %{"ok" => false, "error" => "Amount must be positive."}
+
+        account_type == "share_capital" and to_num(member["shareCapital"]) - amt < 1000 ->
+          %{"ok" => false, "error" => "Minimum ₱1,000 Share Capital (CBU) must remain locked."}
+
+        account_type == "time_deposit" and amt > to_num(member["timeDeposit"]) ->
+          %{"ok" => false, "error" => "Insufficient Time Deposit balance."}
+
+        account_type not in ["share_capital", "time_deposit"] and amt > to_num(member["regularSavings"]) ->
+          %{"ok" => false, "error" => "Insufficient Regular Savings balance."}
+
+        true ->
+          ref = "WDR-" <> now_millis_suffix()
+
+          {field, acct, default_note} =
+            case account_type do
+              "share_capital" -> {"shareCapital", "share_capital", "Share Capital withdrawal"}
+              "time_deposit" -> {"timeDeposit", "time_deposit", "Time Deposit redemption"}
+              _ -> {"regularSavings", "regular_savings", "Savings withdrawal"}
+            end
+
+          new_bal = round2(to_num(member[field]) - amt)
+          updated_member = Map.put(member, field, new_bal)
+
+          db2 =
+            db
+            |> update_member(member["id"], fn _ -> updated_member end)
+            |> add_savings_txn(updated_member, acct, "withdrawal", -amt, new_bal, ref, str_or(note, default_note))
+            |> Map.put("treasury", Map.put(db["treasury"], "cashOnHand", round2(to_num(db["treasury"]["cashOnHand"]) - amt)))
+            |> add_audit(member["name"], "SAVINGS_WITHDRAWAL", member["memberCode"], "Withdrew ₱#{Format.fmt(amt)} from #{account_type}")
+
+          save_db(db2, [:members, :savings_txns, :audit_logs])
+          %{"ok" => true}
+      end
+    end)
+  end
+
+  def transfer_savings(member_id, from_account, to_account, amount) do
+    Db.transaction(fn ->
+      mid = id_arg(member_id)
+      db = load_db()
+      member = member_by_id(db, mid)
+      amt = round2(amount)
+      field_map = %{"share_capital" => "shareCapital", "regular_savings" => "regularSavings", "time_deposit" => "timeDeposit"}
+      from_field = Map.get(field_map, to_string(from_account || ""))
+      to_field = Map.get(field_map, to_string(to_account || ""))
+
+      cond do
+        is_nil(member) or member["status"] != "active" ->
+          %{"ok" => false, "error" => "Active member required."}
+
+        from_account == to_account ->
+          %{"ok" => false, "error" => "Choose two different accounts."}
+
+        amt <= 0 ->
+          %{"ok" => false, "error" => "Invalid transfer amount."}
+
+        is_nil(from_field) or is_nil(to_field) ->
+          %{"ok" => false, "error" => "Invalid account type."}
+
+        from_account == "share_capital" and to_num(member["shareCapital"]) - amt < 1000 ->
+          %{"ok" => false, "error" => "Minimum ₱1,000 Share Capital must be retained."}
+
+        to_num(member[from_field]) < amt ->
+          %{"ok" => false, "error" => "Insufficient source balance."}
+
+        true ->
+          new_from = round2(to_num(member[from_field]) - amt)
+          new_to = round2(to_num(member[to_field]) + amt)
+          updated = member |> Map.put(from_field, new_from) |> Map.put(to_field, new_to)
+          ref = "TRF-" <> now_millis_suffix()
+
+          db2 =
+            db
+            |> update_member(member["id"], fn _ -> updated end)
+            |> add_savings_txn(updated, from_account, "transfer_out", -amt, new_from, ref, "Transfer to #{to_account}")
+            |> add_savings_txn(updated, to_account, "transfer_in", amt, new_to, ref, "Transfer from #{from_account}")
+
+          save_db(db2, [:members, :savings_txns])
+          %{"ok" => true}
+      end
+    end)
+  end
+
+  def distribute_dividends(actor_id, savings_interest_pct, cbu_dividend_pct) do
+    Db.transaction(fn ->
+      aid = id_arg(actor_id)
+      db = load_db()
+      actor = member_by_id(db, aid)
+
+      if is_nil(actor) or (not actor["isEmployee"] and not actor["isDirector"]) do
+        %{"ok" => false, "error" => "Only Staff or Board Directors can post dividends."}
+      else
+        s_rate = max(0.0, to_num(savings_interest_pct) * 1.0) / 100.0
+        c_rate = max(0.0, to_num(cbu_dividend_pct) * 1.0) / 100.0
+
+        {db2, total_posted} =
+          Enum.reduce(db["members"], {db, 0}, fn m, {acc_db, tot} ->
+            if m["status"] != "active" do
+              {acc_db, tot}
+            else
+              sav_int = round2(to_num(m["regularSavings"]) * s_rate)
+              cbu_div = round2(to_num(m["shareCapital"]) * c_rate)
+
+              {acc_db, m2, tot} =
+                if sav_int > 0 do
+                  new_sav = round2(to_num(m["regularSavings"]) + sav_int)
+                  m_up = Map.put(m, "regularSavings", new_sav)
+
+                  d =
+                    acc_db
+                    |> update_member(m["id"], fn _ -> m_up end)
+                    |> add_savings_txn(m_up, "regular_savings", "interest", sav_int, new_sav, "INT-POST", "Savings interest (#{savings_interest_pct}%)")
+
+                  {d, m_up, tot + sav_int}
+                else
+                  {acc_db, m, tot}
+                end
+
+              if cbu_div > 0 do
+                new_cbu = round2(to_num(m2["shareCapital"]) + cbu_div)
+                m_up = Map.put(m2, "shareCapital", new_cbu)
+
+                d =
+                  acc_db
+                  |> update_member(m2["id"], fn _ -> m_up end)
+                  |> add_savings_txn(m_up, "share_capital", "dividend", cbu_div, new_cbu, "DIV-POST", "CBU dividend (#{cbu_dividend_pct}%)")
+
+                {d, tot + cbu_div}
+              else
+                {acc_db, tot}
+              end
+            end
+          end)
+
+        posted = round2(total_posted)
+        new_div_paid = round2(to_num(db2["treasury"]["dividendsPaid"]) + posted)
+
+        db3 =
+          db2
+          |> Map.put("treasury", Map.put(db2["treasury"], "dividendsPaid", new_div_paid))
+          |> add_audit(actor["name"], "DIVIDEND_POST", "ALL_MEMBERS", "Posted ₱#{Format.fmt(posted)} in interest & dividends")
+
+        save_db(db3, [:members, :savings_txns, :audit_logs])
+        %{"ok" => true, "totalPosted" => posted}
+      end
+    end)
+  end
+
+  # --- Loans & Co-Makers & Configurable Loan Products ---
+
+  def get_loan_page_data(member_id) do
+    mid = id_arg(member_id)
+    db = load_db()
+
+    case member_by_id(db, mid) do
+      nil ->
+        nil
+
+      member ->
+        peers =
+          db["members"]
+          |> Enum.filter(fn m -> m["status"] == "active" and m["id"] != mid end)
+          |> Enum.map(fn m ->
+            %{"id" => m["id"], "name" => m["name"], "memberCode" => m["memberCode"], "shareCapital" => m["shareCapital"]}
+          end)
+
+        %{
+          "member" => sanitize_member(member),
+          "configs" => db["loanConfigs"],
+          "myLoans" => Enum.filter(db["loans"], fn l -> l["memberId"] == mid end),
+          "incomingCoMaker" => Enum.filter(db["coMakerRequests"], fn r -> r["coMakerId"] == mid end),
+          "coMakerDetails" => Enum.filter(db["coMakerRequests"], fn r -> r["borrowerId"] == mid end),
+          "peers" => peers,
+          "appliances" => Enum.filter(db["storeProducts"], fn p -> p["applianceEligible"] and to_num(p["stock"]) > 0 end)
+        }
+    end
+  end
+
+  def preview_loan_quote(config_id, principal, term_months, down_payment \\ 0) do
+    db = load_db()
+    cid = id_arg(config_id)
+    cfg = Enum.find(db["loanConfigs"], fn c -> c["id"] == cid end)
+
+    if is_nil(cfg) do
+      nil
+    else
+      quote_map = compute_quote_internal(cfg, principal, term_months, down_payment)
+      schedule = build_schedule_internal(quote_map, today_str())
+      %{"quote" => quote_map, "schedule" => schedule}
+    end
+  end
+
+  def save_loan_config(actor_id, input) when is_map(input) do
+    Db.transaction(fn ->
+      aid = id_arg(actor_id)
+      db = load_db()
+      actor = member_by_id(db, aid)
+
+      if is_nil(actor) or (not actor["isEmployee"] and not actor["isDirector"]) do
+        %{"ok" => false, "error" => "Only Staff or Board Directors can configure loan products."}
+      else
+        id = trunc(to_num(input["id"]))
+
+        clean = %{
+          "code" => input["code"] |> str_or("CUSTOM") |> String.upcase() |> String.slice(0, 8),
+          "name" => input["name"] |> to_string() |> String.trim(),
+          "description" => input["description"] |> to_string() |> String.trim(),
+          "interestRateAnnual" => max(0, to_num(input["interestRateAnnual"])),
+          "interestMethod" => if(input["interestMethod"] == "flat", do: "flat", else: "diminishing"),
+          "minAmount" => max(500, to_num(input["minAmount"])),
+          "maxAmount" => max(1000, to_num(input["maxAmount"])),
+          "minTermMonths" => max(1, trunc(js_round(input["minTermMonths"]))),
+          "maxTermMonths" => max(1, trunc(js_round(input["maxTermMonths"]))),
+          "processingFeePct" => max(0, to_num(input["processingFeePct"])),
+          "requiredCoMakers" => max(0, min(4, trunc(js_round(input["requiredCoMakers"])))),
+          "minShareCapitalRatio" => max(0, min(1, to_num(input["minShareCapitalRatio"]))),
+          "boardApprovalAbove" => max(0, to_num(input["boardApprovalAbove"])),
+          "isAppliance" => js_truthy?(input["isAppliance"]),
+          "active" => Map.get(input, "active", true) != false
+        }
+
+        cond do
+          clean["name"] == "" ->
+            %{"ok" => false, "error" => "Loan product name is required."}
+
+          clean["minAmount"] > clean["maxAmount"] ->
+            %{"ok" => false, "error" => "Min amount cannot exceed max amount."}
+
+          clean["minTermMonths"] > clean["maxTermMonths"] ->
+            %{"ok" => false, "error" => "Min term cannot exceed max term."}
+
+          id > 0 ->
+            case Enum.find_index(db["loanConfigs"], fn c -> c["id"] == id end) do
+              nil ->
+                %{"ok" => false, "error" => "Loan config not found."}
+
+              idx ->
+                updated = Map.put(clean, "id", id)
+                configs = List.replace_at(db["loanConfigs"], idx, updated)
+
+                db2 =
+                  db
+                  |> Map.put("loanConfigs", configs)
+                  |> add_audit(actor["name"], "LOAN_CONFIG_UPDATE", clean["code"], "Updated #{clean["name"]} (#{clean["interestRateAnnual"]}% #{clean["interestMethod"]})")
+
+                save_db(db2, [:loan_configs, :audit_logs])
+                %{"ok" => true}
+            end
+
+          true ->
+            new_id = db["nextIds"]["loanConfig"]
+            created = Map.put(clean, "id", new_id)
+
+            db2 =
+              db
+              |> Map.put("nextIds", Map.put(db["nextIds"], "loanConfig", new_id + 1))
+              |> Map.put("loanConfigs", db["loanConfigs"] ++ [created])
+              |> add_audit(actor["name"], "LOAN_CONFIG_CREATE", clean["code"], "Created loan product #{clean["name"]}")
+
+            save_db(db2, [:loan_configs, :audit_logs])
+            %{"ok" => true}
+        end
+      end
+    end)
+  end
+
+  def apply_for_loan(member_id, input) when is_map(input) do
+    Db.transaction(fn ->
+      db = load_db()
+
+      case apply_for_loan_in_db(db, member_id, input) do
+        {:ok, db2, res} ->
+          save_db(db2, [:loans, :co_maker_requests, :audit_logs])
+          res
+
+        {:error, err} ->
+          err
+      end
+    end)
+  end
+
+  defp apply_for_loan_in_db(db, member_id, input) do
+    mid = id_arg(member_id)
+    member = member_by_id(db, mid)
+    config_id = id_arg(input["configId"])
+    cfg = Enum.find(db["loanConfigs"], fn c -> c["id"] == config_id end)
+
+    principal = round2(input["principal"])
+    term_months = trunc(js_round(input["termMonths"]))
+    down_payment = round2(to_num_or(input, "downPayment", 0))
+
+    raw_cms = if is_list(input["coMakerIds"]), do: input["coMakerIds"], else: []
+
+    co_maker_ids =
+      raw_cms
+      |> Enum.map(&id_arg/1)
+      |> Enum.filter(fn cid -> is_integer(cid) and cid > 0 and cid != mid end)
+      |> Enum.uniq()
+
+    cond do
+      is_nil(member) or member["status"] != "active" ->
+        {:error, %{"ok" => false, "error" => "Only approved active members can apply for a loan."}}
+
+      is_nil(cfg) or not cfg["active"] ->
+        {:error, %{"ok" => false, "error" => "Selected loan product is unavailable."}}
+
+      principal < to_num(cfg["minAmount"]) or principal > to_num(cfg["maxAmount"]) ->
+        {:error, %{"ok" => false, "error" => "Amount must be between ₱#{Format.fmt(cfg["minAmount"])} and ₱#{Format.fmt(cfg["maxAmount"])}."}}
+
+      term_months < to_num(cfg["minTermMonths"]) or term_months > to_num(cfg["maxTermMonths"]) ->
+        {:error, %{"ok" => false, "error" => "Term must be between #{cfg["minTermMonths"]} and #{cfg["maxTermMonths"]} months."}}
+
+      to_num(member["shareCapital"]) < round2(principal * to_num(cfg["minShareCapitalRatio"])) ->
+        req_cbu = round2(principal * to_num(cfg["minShareCapitalRatio"]))
+        pct = trunc(js_round(to_num(cfg["minShareCapitalRatio"]) * 100))
+        {:error, %{"ok" => false, "error" => "Minimum Share Capital required is ₱#{Format.fmt(req_cbu)} (#{pct}% of loan)."}}
+
+      length(co_maker_ids) < to_num(cfg["requiredCoMakers"]) ->
+        {:error, %{"ok" => false, "error" => "This loan requires at least #{cfg["requiredCoMakers"]} co-maker(s)."}}
+
+      true ->
+        app_check =
+          if js_truthy?(input["applianceProductId"]) do
+            pid = id_arg(input["applianceProductId"])
+            prod = Enum.find(db["storeProducts"], fn p -> p["id"] == pid end)
+
+            cond do
+              is_nil(prod) or not prod["applianceEligible"] ->
+                {:error, %{"ok" => false, "error" => "Selected appliance is not eligible."}}
+
+              to_num(prod["stock"]) < 1 ->
+                {:error, %{"ok" => false, "error" => "Selected appliance is currently out of stock."}}
+
+              true ->
+                {:ok, prod, prod["memberPrice"]}
+            end
+          else
+            {:ok, nil, 0}
+          end
+
+        case app_check do
+          {:error, err} ->
+            {:error, err}
+
+          {:ok, appliance_product, cash_price} ->
+            quote_map = compute_quote_internal(cfg, principal, term_months, down_payment)
+            loan_id = db["nextIds"]["loan"]
+            loan_number = "LN-2026-" <> pad_zero(loan_id, 4)
+            initial_status = if to_num(cfg["requiredCoMakers"]) > 0 and co_maker_ids != [], do: "awaiting_comakers", else: "pending_staff"
+            default_purpose = if appliance_product, do: "Appliance Loan: #{appliance_product["name"]}", else: cfg["name"]
+
+            loan = %{
+              "id" => loan_id,
+              "loanNumber" => loan_number,
+              "memberId" => member["id"],
+              "memberName" => member["name"],
+              "configId" => cfg["id"],
+              "configCode" => cfg["code"],
+              "configName" => cfg["name"],
+              "isAppliance" => js_truthy?(cfg["isAppliance"]) or not is_nil(appliance_product),
+              "applianceProductId" => if(appliance_product, do: appliance_product["id"], else: nil),
+              "applianceName" => if(appliance_product, do: appliance_product["name"], else: nil),
+              "orderId" => if(js_truthy?(input["orderId"]), do: id_arg(input["orderId"]), else: nil),
+              "cashPrice" => cash_price,
+              "downPayment" => down_payment,
+              "principal" => quote_map["principal"],
+              "termMonths" => quote_map["termMonths"],
+              "interestRateAnnual" => quote_map["interestRateAnnual"],
+              "interestMethod" => quote_map["interestMethod"],
+              "processingFee" => quote_map["processingFee"],
+              "netProceeds" => quote_map["netProceeds"],
+              "monthlyPayment" => quote_map["monthlyPayment"],
+              "totalInterest" => quote_map["totalInterest"],
+              "totalPayable" => quote_map["totalPayable"],
+              "remainingBalance" => quote_map["totalPayable"],
+              "purpose" => str_or(input["purpose"], default_purpose),
+              "status" => initial_status,
+              "deliveryStatus" => if(appliance_product, do: "pending_approval", else: nil),
+              "staffReviewedBy" => nil,
+              "boardVotes" => [],
+              "rejectionReason" => nil,
+              "schedule" => [],
+              "createdAt" => now_iso(),
+              "disbursedAt" => nil
+            }
+
+            share_per_cm = if co_maker_ids != [], do: round2(quote_map["principal"] / length(co_maker_ids)), else: 0
+
+            {cm_reqs, next_cm_id} =
+              Enum.reduce(co_maker_ids, {db["coMakerRequests"], db["nextIds"]["coMaker"]}, fn cm_id, {reqs, nid} ->
+                cm = Enum.find(db["members"], fn m -> m["id"] == cm_id and m["status"] == "active" end)
+
+                if is_nil(cm) do
+                  {reqs, nid}
+                else
+                  req_entry = %{
+                    "id" => nid,
+                    "loanId" => loan_id,
+                    "loanNumber" => loan_number,
+                    "borrowerId" => member["id"],
+                    "borrowerName" => member["name"],
+                    "coMakerId" => cm["id"],
+                    "coMakerName" => cm["name"],
+                    "guaranteedAmount" => share_per_cm,
+                    "status" => "pending",
+                    "note" => nil,
+                    "respondedAt" => nil
+                  }
+
+                  {[req_entry | reqs], nid + 1}
+                end
+              end)
+
+            next_ids =
+              db["nextIds"]
+              |> Map.put("loan", loan_id + 1)
+              |> Map.put("coMaker", next_cm_id)
+
+            db2 =
+              db
+              |> Map.put("nextIds", next_ids)
+              |> Map.put("loans", [loan | db["loans"]])
+              |> Map.put("coMakerRequests", cm_reqs)
+              |> add_audit(member["name"], "LOAN_APPLY", loan_number, "Applied for ₱#{Format.fmt(quote_map["principal"])} (#{cfg["name"]})")
+
+            {:ok, db2, %{"ok" => true, "loanId" => loan_id, "loanNumber" => loan_number}}
+        end
+    end
+  end
+
+  defp cancel_loan_order(db, loan) do
+    if js_truthy?(loan["orderId"]) do
+      orders =
+        Enum.map(db["storeOrders"], fn o ->
+          if o["id"] == loan["orderId"], do: Map.put(o, "status", "cancelled"), else: o
+        end)
+
+      Map.put(db, "storeOrders", orders)
+    else
+      db
+    end
+  end
+
+  def respond_co_maker(member_id, request_id, decision, note \\ nil) do
+    Db.transaction(fn ->
+      mid = id_arg(member_id)
+      rid = id_arg(request_id)
+      db = load_db()
+      req = Enum.find(db["coMakerRequests"], fn r -> r["id"] == rid and r["coMakerId"] == mid end)
+      loan = if req, do: Enum.find(db["loans"], fn l -> l["id"] == req["loanId"] end), else: nil
+
+      cond do
+        is_nil(req) ->
+          %{"ok" => false, "error" => "Co-maker request not found."}
+
+        req["status"] != "pending" ->
+          %{"ok" => false, "error" => "Already responded."}
+
+        is_nil(loan) ->
+          %{"ok" => false, "error" => "Loan not found."}
+
+        true ->
+          new_status = if decision == "accept", do: "accepted", else: "declined"
+          clean_note = case String.trim(to_string(note || "")) do "" -> nil; s -> s end
+
+          updated_req =
+            req
+            |> Map.put("status", new_status)
+            |> Map.put("note", clean_note)
+            |> Map.put("respondedAt", now_iso())
+
+          reqs = Enum.map(db["coMakerRequests"], fn r -> if r["id"] == rid, do: updated_req, else: r end)
+          db1 = Map.put(db, "coMakerRequests", reqs)
+
+          {db2, updated_loan} =
+            if new_status == "declined" do
+              l2 = loan |> Map.put("status", "rejected") |> Map.put("rejectionReason", "Co-maker #{req["coMakerName"]} declined.")
+              {cancel_loan_order(db1, l2), l2}
+            else
+              all_for_loan = Enum.filter(reqs, fn r -> r["loanId"] == loan["id"] end)
+
+              l2 =
+                if Enum.all?(all_for_loan, fn r -> r["status"] == "accepted" end),
+                  do: Map.put(loan, "status", "pending_staff"),
+                  else: loan
+
+              {db1, l2}
+            end
+
+          loans = Enum.map(db2["loans"], fn l -> if l["id"] == loan["id"], do: updated_loan, else: l end)
+
+          db3 =
+            db2
+            |> Map.put("loans", loans)
+            |> add_audit(req["coMakerName"], "COMAKER_RESPONSE", loan["loanNumber"], "#{new_status} co-maker guarantee")
+
+          save_db(db3, [:co_maker_requests, :loans, :store_orders, :audit_logs])
+          %{"ok" => true}
+      end
+    end)
+  end
+
+  def review_loan_staff(actor_id, loan_id, decision, note \\ nil) do
+    Db.transaction(fn ->
+      aid = id_arg(actor_id)
+      lid = id_arg(loan_id)
+      db = load_db()
+      actor = member_by_id(db, aid)
+      loan = Enum.find(db["loans"], fn l -> l["id"] == lid end)
+
+      cond do
+        is_nil(actor) or (not actor["isEmployee"] and not actor["isDirector"]) ->
+          %{"ok" => false, "error" => "Staff authorization required."}
+
+        is_nil(loan) ->
+          %{"ok" => false, "error" => "Loan not found."}
+
+        loan["status"] != "pending_staff" ->
+          %{"ok" => false, "error" => "Loan is not awaiting staff review."}
+
+        true ->
+          cfg = Enum.find(db["loanConfigs"], fn c -> c["id"] == loan["configId"] end)
+          l1 = Map.put(loan, "staffReviewedBy", actor["name"])
+
+          db2 =
+            if decision != "approve" do
+              reason = str_or(note, "Declined by #{actor["name"]}")
+              l2 = l1 |> Map.put("status", "rejected") |> Map.put("rejectionReason", reason)
+              loans = Enum.map(db["loans"], fn l -> if l["id"] == lid, do: l2, else: l end)
+
+              db
+              |> Map.put("loans", loans)
+              |> cancel_loan_order(l2)
+              |> add_audit(actor["name"], "LOAN_STAFF_REJECT", l2["loanNumber"], reason)
+            else
+              threshold = if cfg, do: to_num(cfg["boardApprovalAbove"]), else: 50000
+
+              {l2, action, detail} =
+                if to_num(l1["principal"]) >= threshold do
+                  {Map.put(l1, "status", "pending_board"), "LOAN_END_TO_BOARD", "Endorsed to Board (>= ₱#{Format.fmt(threshold)})"}
+                else
+                  {Map.put(l1, "status", "approved"), "LOAN_STAFF_APPROVE", "Approved by staff, ready for disbursement"}
+                end
+
+              loans = Enum.map(db["loans"], fn l -> if l["id"] == lid, do: l2, else: l end)
+
+              db
+              |> Map.put("loans", loans)
+              |> add_audit(actor["name"], action, l2["loanNumber"], detail)
+            end
+
+          save_db(db2, [:loans, :store_orders, :audit_logs])
+          %{"ok" => true}
+      end
+    end)
+  end
+
+  def review_loan_board(actor_id, loan_id, vote, note \\ nil) do
+    Db.transaction(fn ->
+      aid = id_arg(actor_id)
+      lid = id_arg(loan_id)
+      db = load_db()
+      actor = member_by_id(db, aid)
+      loan = Enum.find(db["loans"], fn l -> l["id"] == lid end)
+
+      cond do
+        is_nil(actor) or not actor["isDirector"] ->
+          %{"ok" => false, "error" => "Board of Directors authorization required."}
+
+        is_nil(loan) ->
+          %{"ok" => false, "error" => "Loan not found."}
+
+        loan["status"] != "pending_board" ->
+          %{"ok" => false, "error" => "Loan is not awaiting Board decision."}
+
+        true ->
+          vote_val = if vote == "approve", do: "approve", else: "reject"
+          clean_note = String.trim(to_string(note || ""))
+          votes = loan["boardVotes"] || []
+
+          updated_votes =
+            if Enum.any?(votes, fn v -> v["memberId"] == aid end) do
+              Enum.map(votes, fn v ->
+                if v["memberId"] == aid,
+                  do: Map.merge(v, %{"vote" => vote_val, "note" => clean_note, "votedAt" => now_iso()}),
+                  else: v
+              end)
+            else
+              votes ++ [%{"memberId" => aid, "memberName" => actor["name"], "vote" => vote_val, "note" => clean_note, "votedAt" => now_iso()}]
+            end
+
+          approvals = Enum.count(updated_votes, fn v -> v["vote"] == "approve" end)
+          rejections = Enum.count(updated_votes, fn v -> v["vote"] == "reject" end)
+          directors_count = Enum.count(db["members"], fn m -> m["isDirector"] and m["status"] == "active" end)
+          quorum = max(2, trunc(Float.ceil(directors_count / 2)))
+          l1 = Map.put(loan, "boardVotes", updated_votes)
+
+          {db1, l2, action, detail} =
+            cond do
+              approvals >= quorum ->
+                {db, Map.put(l1, "status", "approved"), "LOAN_BOARD_APPROVE", "Board quorum reached (#{approvals}/#{directors_count})"}
+
+              rejections >= quorum ->
+                reason = "Rejected by Board vote (#{rejections} against)."
+                lr = l1 |> Map.put("status", "rejected") |> Map.put("rejectionReason", reason)
+                {cancel_loan_order(db, lr), lr, "LOAN_BOARD_REJECT", reason}
+
+              true ->
+                {db, l1, "LOAN_BOARD_VOTE", "Recorded #{vote_val} vote"}
+            end
+
+          loans = Enum.map(db1["loans"], fn l -> if l["id"] == lid, do: l2, else: l end)
+
+          db2 =
+            db1
+            |> Map.put("loans", loans)
+            |> add_audit(actor["name"], action, l2["loanNumber"], detail)
+
+          save_db(db2, [:loans, :store_orders, :audit_logs])
+          %{"ok" => true}
+      end
+    end)
+  end
+
+  def disburse_loan(actor_id, loan_id) do
+    Db.transaction(fn ->
+      aid = id_arg(actor_id)
+      lid = id_arg(loan_id)
+      db = load_db()
+      actor = member_by_id(db, aid)
+      loan = Enum.find(db["loans"], fn l -> l["id"] == lid end)
+      borrower = if loan, do: member_by_id(db, loan["memberId"]), else: nil
+
+      cond do
+        is_nil(actor) or (not actor["isEmployee"] and not actor["isDirector"]) ->
+          %{"ok" => false, "error" => "Staff authorization required to disburse."}
+
+        is_nil(loan) ->
+          %{"ok" => false, "error" => "Loan not found."}
+
+        loan["status"] != "approved" ->
+          %{"ok" => false, "error" => "Loan must be approved before disbursement."}
+
+        is_nil(borrower) ->
+          %{"ok" => false, "error" => "Borrower not found."}
+
+        true ->
+          quote_map = %{
+            "principal" => loan["principal"],
+            "termMonths" => loan["termMonths"],
+            "interestRateAnnual" => loan["interestRateAnnual"],
+            "interestMethod" => loan["interestMethod"],
+            "totalInterest" => loan["totalInterest"],
+            "monthlyPayment" => loan["monthlyPayment"]
+          }
+
+          schedule = build_schedule_internal(quote_map, today_str())
+          treasury0 = Map.put(db["treasury"], "feesEarned", round2(to_num(db["treasury"]["feesEarned"]) + to_num(loan["processingFee"])))
+          db0 = Map.put(db, "treasury", treasury0)
+
+          {db1, loan_up} =
+            if loan["isAppliance"] and js_truthy?(loan["applianceProductId"]) do
+              l_app =
+                loan
+                |> Map.put("schedule", schedule)
+                |> Map.put("status", "active")
+                |> Map.put("disbursedAt", now_iso())
+                |> Map.put("deliveryStatus", "approved_for_release")
+
+              {prods, rev_add1} =
+                if not js_truthy?(loan["orderId"]) do
+                  case Enum.find(db0["storeProducts"], fn p -> p["id"] == loan["applianceProductId"] end) do
+                    %{"stock" => st} when st > 0 ->
+                      ps = Enum.map(db0["storeProducts"], fn p -> if p["id"] == loan["applianceProductId"], do: Map.put(p, "stock", st - 1), else: p end)
+                      {ps, to_num(loan["cashPrice"])}
+
+                    _ ->
+                      {db0["storeProducts"], 0}
+                  end
+                else
+                  {db0["storeProducts"], 0}
+                end
+
+              {orders, rev_add2} =
+                if js_truthy?(loan["orderId"]) do
+                  case Enum.find(db0["storeOrders"], fn o -> o["id"] == loan["orderId"] end) do
+                    nil ->
+                      {db0["storeOrders"], 0}
+
+                    ord ->
+                      os = Enum.map(db0["storeOrders"], fn o -> if o["id"] == loan["orderId"], do: Map.put(o, "status", "ready_for_release"), else: o end)
+                      {os, to_num(ord["totalAmount"])}
+                  end
+                else
+                  {db0["storeOrders"], 0}
+                end
+
+              tr =
+                db0["treasury"]
+                |> Map.put("storeRevenue", round2(to_num(db0["treasury"]["storeRevenue"]) + rev_add1 + rev_add2))
+                |> Map.put("cashOnHand", round2(to_num(db0["treasury"]["cashOnHand"]) + to_num(loan["downPayment"])))
+
+              d =
+                db0
+                |> Map.put("storeProducts", prods)
+                |> Map.put("storeOrders", orders)
+                |> Map.put("treasury", tr)
+                |> add_savings_txn(borrower, "regular_savings", "appliance_release", 0, borrower["regularSavings"], loan["loanNumber"], "Appliance loan released: #{loan["applianceName"]}")
+
+              {d, l_app}
+            else
+              l_reg =
+                loan
+                |> Map.put("schedule", schedule)
+                |> Map.put("status", "active")
+                |> Map.put("disbursedAt", now_iso())
+
+              new_sav = round2(to_num(borrower["regularSavings"]) + to_num(loan["netProceeds"]))
+              updated_borrower = Map.put(borrower, "regularSavings", new_sav)
+              tr = Map.put(db0["treasury"], "cashOnHand", round2(to_num(db0["treasury"]["cashOnHand"]) - to_num(loan["netProceeds"])))
+
+              d =
+                db0
+                |> Map.put("treasury", tr)
+                |> update_member(borrower["id"], fn _ -> updated_borrower end)
+                |> add_savings_txn(updated_borrower, "regular_savings", "loan_disbursement", loan["netProceeds"], new_sav, loan["loanNumber"], "Net loan proceeds (fee ₱#{loan["processingFee"]})")
+
+              {d, l_reg}
+            end
+
+          loans = Enum.map(db1["loans"], fn l -> if l["id"] == lid, do: loan_up, else: l end)
+
+          db2 =
+            db1
+            |> Map.put("loans", loans)
+            |> add_audit(actor["name"], "LOAN_DISBURSE", loan["loanNumber"], "Disbursed ₱#{Format.fmt(loan["principal"])} to #{borrower["name"]}")
+
+          save_db(db2, [:loans, :members, :store_products, :store_orders, :savings_txns, :audit_logs])
+          %{"ok" => true}
+      end
+    end)
+  end
+
+  def repay_loan_installment(actor_id, loan_id, payment_source) do
+    Db.transaction(fn ->
+      aid = id_arg(actor_id)
+      lid = id_arg(loan_id)
+      db = load_db()
+      actor = member_by_id(db, aid)
+      loan = Enum.find(db["loans"], fn l -> l["id"] == lid end)
+      next_idx = if loan, do: Enum.find_index(loan["schedule"] || [], fn r -> not js_truthy?(r["paid"]) end), else: nil
+      borrower = if loan, do: member_by_id(db, loan["memberId"]), else: nil
+
+      cond do
+        is_nil(actor) or is_nil(loan) ->
+          %{"ok" => false, "error" => "Loan not found."}
+
+        loan["status"] != "active" ->
+          %{"ok" => false, "error" => "Loan is not active."}
+
+        actor["id"] != loan["memberId"] and not actor["isEmployee"] and not actor["isDirector"] ->
+          %{"ok" => false, "error" => "Not authorized to pay this loan."}
+
+        is_nil(next_idx) ->
+          %{"ok" => false, "error" => "All installments are already paid."}
+
+        is_nil(borrower) ->
+          %{"ok" => false, "error" => "Borrower not found."}
+
+        payment_source == "savings" and to_num(borrower["regularSavings"]) < to_num(Enum.at(loan["schedule"], next_idx)["total"]) ->
+          row = Enum.at(loan["schedule"], next_idx)
+          %{"ok" => false, "error" => "Insufficient Regular Savings (need ₱#{Format.fmt(row["total"])})."}
+
+        true ->
+          row = Enum.at(loan["schedule"], next_idx)
+          row_total = to_num(row["total"])
+
+          {db1, borrower1} =
+            if payment_source == "savings" do
+              new_sav = round2(to_num(borrower["regularSavings"]) - row_total)
+              b1 = Map.put(borrower, "regularSavings", new_sav)
+
+              d =
+                db
+                |> update_member(borrower["id"], fn _ -> b1 end)
+                |> add_savings_txn(b1, "regular_savings", "loan_repayment", -row_total, new_sav, loan["loanNumber"], "Installment ##{row["installment"]} from savings")
+
+              {d, b1}
+            else
+              tr = Map.put(db["treasury"], "cashOnHand", round2(to_num(db["treasury"]["cashOnHand"]) + row_total))
+
+              d =
+                db
+                |> Map.put("treasury", tr)
+                |> add_savings_txn(borrower, "regular_savings", "loan_repayment", 0, borrower["regularSavings"], loan["loanNumber"], "Installment ##{row["installment"]} cash payment (₱#{row_total})")
+
+              {d, borrower}
+            end
+
+          borrower2 = Map.put(borrower1, "rewardPoints", trunc(to_num(borrower1["rewardPoints"])) + 15)
+          updated_row = row |> Map.put("paid", true) |> Map.put("paidAt", now_iso())
+          updated_sched = List.replace_at(loan["schedule"], next_idx, updated_row)
+          all_paid? = Enum.all?(updated_sched, fn r -> js_truthy?(r["paid"]) end)
+          new_rem = if all_paid?, do: 0, else: max(0, round2(to_num(loan["remainingBalance"]) - row_total))
+
+          updated_loan =
+            loan
+            |> Map.put("schedule", updated_sched)
+            |> Map.put("remainingBalance", new_rem)
+            |> Map.put("status", if(all_paid?, do: "paid", else: loan["status"]))
+
+          loans = Enum.map(db1["loans"], fn l -> if l["id"] == lid, do: updated_loan, else: l end)
+          tr2 = Map.put(db1["treasury"], "interestEarned", round2(to_num(db1["treasury"]["interestEarned"]) + to_num(row["interest"])))
+
+          db2 =
+            db1
+            |> Map.put("treasury", tr2)
+            |> Map.put("loans", loans)
+            |> update_member(borrower["id"], fn _ -> borrower2 end)
+            |> add_audit(actor["name"], "LOAN_REPAYMENT", loan["loanNumber"], "Paid installment ##{row["installment"]} (₱#{Format.fmt(row_total)})")
+
+          save_db(db2, [:loans, :members, :savings_txns, :audit_logs])
+          %{"ok" => true}
+      end
+    end)
+  end
+
+  def mark_appliance_delivered(actor_id, loan_id) do
+    Db.transaction(fn ->
+      aid = id_arg(actor_id)
+      lid = id_arg(loan_id)
+      db = load_db()
+      actor = member_by_id(db, aid)
+      loan = Enum.find(db["loans"], fn l -> l["id"] == lid end)
+
+      cond do
+        is_nil(actor) or (not actor["isEmployee"] and not actor["isDirector"]) ->
+          %{"ok" => false, "error" => "Staff authorization required."}
+
+        is_nil(loan) or not js_truthy?(loan["isAppliance"]) ->
+          %{"ok" => false, "error" => "Appliance loan not found."}
+
+        true ->
+          loans = Enum.map(db["loans"], fn l -> if l["id"] == lid, do: Map.put(l, "deliveryStatus", "delivered"), else: l end)
+
+          orders =
+            if js_truthy?(loan["orderId"]) do
+              Enum.map(db["storeOrders"], fn o -> if o["id"] == loan["orderId"], do: Map.put(o, "status", "completed"), else: o end)
+            else
+              db["storeOrders"]
+            end
+
+          db2 =
+            db
+            |> Map.put("loans", loans)
+            |> Map.put("storeOrders", orders)
+            |> add_audit(actor["name"], "APPLIANCE_DELIVERED", loan["loanNumber"], "Released & delivered #{loan["applianceName"]}")
+
+          save_db(db2, [:loans, :store_orders, :audit_logs])
+          %{"ok" => true}
+      end
+    end)
+  end
+
+  # --- Online Store ---
+
+  def get_store_data(member_id) do
+    mid = id_arg(member_id)
+    db = load_db()
+    member = member_by_id(db, mid)
+    can_manage = not is_nil(member) and (js_truthy?(member["isEmployee"]) or js_truthy?(member["isDirector"]))
+
+    app_cfg =
+      Enum.find(db["loanConfigs"], fn c -> js_truthy?(c["isAppliance"]) and js_truthy?(c["active"]) end) ||
+        List.first(db["loanConfigs"])
+
+    peers =
+      db["members"]
+      |> Enum.filter(fn m -> m["status"] == "active" and m["id"] != mid end)
+      |> Enum.map(fn m -> %{"id" => m["id"], "name" => m["name"], "memberCode" => m["memberCode"]} end)
+
+    %{
+      "member" => sanitize_member(member),
+      "products" => db["storeProducts"],
+      "orders" => Enum.filter(db["storeOrders"], fn o -> o["memberId"] == mid end),
+      "allOrders" => if(can_manage, do: db["storeOrders"], else: []),
+      "applianceConfig" => app_cfg,
+      "peers" => peers
+    }
+  end
+
+  def place_store_order(member_id, input) when is_map(input) do
+    Db.transaction(fn ->
+      mid = id_arg(member_id)
+      db = load_db()
+      member = member_by_id(db, mid)
+      req_items = if is_list(input["items"]), do: input["items"], else: []
+
+      cond do
+        is_nil(member) or member["status"] != "active" ->
+          %{"ok" => false, "error" => "Active member account required."}
+
+        req_items == [] ->
+          %{"ok" => false, "error" => "Your cart is empty."}
+
+        true ->
+          resolved_res =
+            Enum.reduce_while(req_items, {:ok, [], 0}, fn row, {:ok, acc, tot} ->
+              row_map = if is_map(row), do: row, else: %{}
+              pid = id_arg(row_map["productId"])
+              prod = Enum.find(db["storeProducts"], fn p -> p["id"] == pid end)
+              qty = max(1, trunc(js_round(to_num_or(row_map, "qty", 1))))
+
+              cond do
+                is_nil(prod) ->
+                  {:halt, {:error, "Product not found."}}
+
+                to_num(prod["stock"]) < qty ->
+                  {:halt, {:error, "Insufficient stock for #{prod["name"]}."}}
+
+                true ->
+                  sub = round2(to_num(prod["memberPrice"]) * qty)
+
+                  item = %{
+                    "productId" => prod["id"],
+                    "name" => prod["name"],
+                    "qty" => qty,
+                    "unitPrice" => prod["memberPrice"],
+                    "subtotal" => sub,
+                    "applianceEligible" => prod["applianceEligible"]
+                  }
+
+                  {:cont, {:ok, acc ++ [item], round2(tot + sub)}}
+              end
+            end)
+
+          case resolved_res do
+            {:error, msg} ->
+              %{"ok" => false, "error" => msg}
+
+            {:ok, resolved_items, total_amount} ->
+              payment_method = str_or(input["paymentMethod"], "cash_pickup")
+
+              cond do
+                payment_method == "savings_deduct" and to_num(member["regularSavings"]) < total_amount ->
+                  %{"ok" => false, "error" => "Insufficient Regular Savings (need ₱#{Format.fmt(total_amount)})."}
+
+                payment_method == "appliance_loan" ->
+                  place_appliance_loan_order(db, member, resolved_items, total_amount, input)
+
+                true ->
+                  place_regular_store_order(db, member, resolved_items, total_amount, payment_method, input)
+              end
+          end
+      end
+    end)
+  end
+
+  defp place_appliance_loan_order(db, member, resolved_items, total_amount, input) do
+    first = List.first(resolved_items)
+    app_cfg = Enum.find(db["loanConfigs"], fn c -> js_truthy?(c["isAppliance"]) and js_truthy?(c["active"]) end)
+
+    cond do
+      length(resolved_items) != 1 or first["qty"] != 1 or not js_truthy?(first["applianceEligible"]) ->
+        %{"ok" => false, "error" => "Appliance Loan checkout applies to 1 eligible appliance item per order."}
+
+      is_nil(app_cfg) ->
+        %{"ok" => false, "error" => "Appliance Loan product is currently inactive."}
+
+      true ->
+        down_payment = max(0, round2(to_num_or(input, "downPayment", 0)))
+        financed = round2(total_amount - down_payment)
+        co_maker_ids = if is_list(input["coMakerIds"]), do: Enum.map(input["coMakerIds"], &id_arg/1), else: []
+        term_months = trunc(js_round(to_num_or(input, "loanTermMonths", 12)))
+
+        order_id = db["nextIds"]["order"]
+        order_number = "ORD-2026-" <> pad_zero(order_id, 3)
+        db0 = Map.put(db, "nextIds", Map.put(db["nextIds"], "order", order_id + 1))
+
+        case apply_for_loan_in_db(db0, member["id"], %{
+               "configId" => app_cfg["id"],
+               "principal" => financed,
+               "termMonths" => term_months,
+               "downPayment" => down_payment,
+               "coMakerIds" => co_maker_ids,
+               "applianceProductId" => first["productId"],
+               "orderId" => order_id,
+               "purpose" => "Store Appliance Checkout (#{order_number})"
+             }) do
+          {:error, err} ->
+            err
+
+          {:ok, db1, loan_res} ->
+            prods =
+              Enum.map(db1["storeProducts"], fn p ->
+                if p["id"] == first["productId"], do: Map.put(p, "stock", to_num(p["stock"]) - 1), else: p
+              end)
+
+            order = %{
+              "id" => order_id,
+              "orderNumber" => order_number,
+              "memberId" => member["id"],
+              "memberName" => member["name"],
+              "items" => resolved_items,
+              "totalAmount" => total_amount,
+              "paymentMethod" => "appliance_loan",
+              "fulfillmentType" => str_or(input["fulfillmentType"], "delivery"),
+              "deliveryAddress" => str_or(input["deliveryAddress"], member["address"]),
+              "status" => "awaiting_loan_approval",
+              "loanId" => loan_res["loanId"],
+              "createdAt" => now_iso()
+            }
+
+            db2 =
+              db1
+              |> Map.put("storeProducts", prods)
+              |> Map.put("storeOrders", [order | db1["storeOrders"]])
+
+            save_db(db2, [:loans, :co_maker_requests, :store_products, :store_orders, :audit_logs])
+            %{"ok" => true, "orderNumber" => order_number, "loanNumber" => loan_res["loanNumber"]}
+        end
+    end
+  end
+
+  defp place_regular_store_order(db, member, resolved_items, total_amount, payment_method, input) do
+    prods =
+      Enum.reduce(resolved_items, db["storeProducts"], fn item, ps ->
+        Enum.map(ps, fn p ->
+          if p["id"] == item["productId"], do: Map.put(p, "stock", to_num(p["stock"]) - item["qty"]), else: p
+        end)
+      end)
+
+    order_id = db["nextIds"]["order"]
+    order_number = "ORD-2026-" <> pad_zero(order_id, 3)
+
+    db0 =
+      db
+      |> Map.put("nextIds", Map.put(db["nextIds"], "order", order_id + 1))
+      |> Map.put("storeProducts", prods)
+
+    db1 =
+      if payment_method == "savings_deduct" do
+        new_sav = round2(to_num(member["regularSavings"]) - total_amount)
+        pts_add = trunc(Float.floor(total_amount / 100.0))
+
+        updated_m =
+          member
+          |> Map.put("regularSavings", new_sav)
+          |> Map.put("rewardPoints", trunc(to_num(member["rewardPoints"])) + pts_add)
+
+        tr = Map.put(db0["treasury"], "storeRevenue", round2(to_num(db0["treasury"]["storeRevenue"]) + total_amount))
+
+        db0
+        |> Map.put("treasury", tr)
+        |> update_member(member["id"], fn _ -> updated_m end)
+        |> add_savings_txn(updated_m, "regular_savings", "store_purchase", -total_amount, new_sav, order_number, "Coop Mart order (#{length(resolved_items)} item/s)")
+      else
+        db0
+      end
+
+    order = %{
+      "id" => order_id,
+      "orderNumber" => order_number,
+      "memberId" => member["id"],
+      "memberName" => member["name"],
+      "items" => resolved_items,
+      "totalAmount" => total_amount,
+      "paymentMethod" => payment_method,
+      "fulfillmentType" => str_or(input["fulfillmentType"], "pickup"),
+      "deliveryAddress" => str_or(input["deliveryAddress"], member["address"]),
+      "status" => "pending_fulfillment",
+      "loanId" => nil,
+      "createdAt" => now_iso()
+    }
+
+    db2 =
+      db1
+      |> Map.put("storeOrders", [order | db1["storeOrders"]])
+      |> add_audit(member["name"], "STORE_ORDER", order_number, "Placed ₱#{Format.fmt(total_amount)} order (#{payment_method})")
+
+    save_db(db2, [:members, :store_products, :store_orders, :savings_txns, :audit_logs])
+    %{"ok" => true, "orderNumber" => order_number}
+  end
+
+  def update_order_status(actor_id, order_id, status) do
+    Db.transaction(fn ->
+      aid = id_arg(actor_id)
+      oid = id_arg(order_id)
+      db = load_db()
+      actor = member_by_id(db, aid)
+      order = Enum.find(db["storeOrders"], fn o -> o["id"] == oid end)
+
+      cond do
+        is_nil(actor) or (not actor["isEmployee"] and not actor["isDirector"]) ->
+          %{"ok" => false, "error" => "Store clerk or staff authorization required."}
+
+        is_nil(order) ->
+          %{"ok" => false, "error" => "Order not found."}
+
+        true ->
+          orders = Enum.map(db["storeOrders"], fn o -> if o["id"] == oid, do: Map.put(o, "status", status), else: o end)
+          db1 = Map.put(db, "storeOrders", orders)
+
+          db2 =
+            if status == "completed" and order["paymentMethod"] == "cash_pickup" do
+              tr =
+                db1["treasury"]
+                |> Map.put("cashOnHand", round2(to_num(db1["treasury"]["cashOnHand"]) + to_num(order["totalAmount"])))
+                |> Map.put("storeRevenue", round2(to_num(db1["treasury"]["storeRevenue"]) + to_num(order["totalAmount"])))
+
+              pts = trunc(Float.floor(to_num(order["totalAmount"]) / 100.0))
+
+              db1
+              |> Map.put("treasury", tr)
+              |> update_member(order["memberId"], fn b -> Map.put(b, "rewardPoints", trunc(to_num(b["rewardPoints"])) + pts) end)
+            else
+              db1
+            end
+
+          db3 = add_audit(db2, actor["name"], "STORE_ORDER_UPDATE", order["orderNumber"], "Updated status to #{status}")
+          save_db(db3, [:store_orders, :members, :audit_logs])
+          %{"ok" => true}
+      end
+    end)
+  end
+
+  def save_store_product(actor_id, input) when is_map(input) do
+    Db.transaction(fn ->
+      aid = id_arg(actor_id)
+      db = load_db()
+      actor = member_by_id(db, aid)
+
+      if is_nil(actor) or (not actor["isEmployee"] and not actor["isDirector"]) do
+        %{"ok" => false, "error" => "Staff authorization required."}
+      else
+        id = trunc(to_num(input["id"]))
+
+        prod_data = %{
+          "sku" => input["sku"] |> str_or("SKU-NEW") |> String.upcase(),
+          "name" => input["name"] |> to_string() |> String.trim(),
+          "category" => str_or(input["category"], "Groceries"),
+          "retailPrice" => round2(to_num_or(input, "retailPrice", 0)),
+          "memberPrice" => round2(to_num_or(input, "memberPrice", 0)),
+          "stock" => max(0, trunc(js_round(to_num_or(input, "stock", 0)))),
+          "applianceEligible" => js_truthy?(input["applianceEligible"]),
+          "warrantyMonths" => max(0, trunc(js_round(to_num_or(input, "warrantyMonths", 0)))),
+          "description" => input["description"] |> to_string() |> String.trim()
+        }
+
+        cond do
+          prod_data["name"] == "" or prod_data["memberPrice"] <= 0 ->
+            %{"ok" => false, "error" => "Product name and valid member price are required."}
+
+          id > 0 ->
+            case Enum.find_index(db["storeProducts"], fn p -> p["id"] == id end) do
+              nil ->
+                %{"ok" => false, "error" => "Product not found."}
+
+              idx ->
+                prods = List.replace_at(db["storeProducts"], idx, Map.put(prod_data, "id", id))
+
+                db2 =
+                  db
+                  |> Map.put("storeProducts", prods)
+                  |> add_audit(actor["name"], "STORE_PRODUCT_SAVE", prod_data["sku"], "Saved product #{prod_data["name"]} (stock: #{prod_data["stock"]})")
+
+                save_db(db2, [:store_products, :audit_logs])
+                %{"ok" => true}
+            end
+
+          true ->
+            new_id = db["nextIds"]["product"]
+            created = Map.put(prod_data, "id", new_id)
+
+            db2 =
+              db
+              |> Map.put("nextIds", Map.put(db["nextIds"], "product", new_id + 1))
+              |> Map.put("storeProducts", db["storeProducts"] ++ [created])
+              |> add_audit(actor["name"], "STORE_PRODUCT_SAVE", prod_data["sku"], "Saved product #{prod_data["name"]} (stock: #{prod_data["stock"]})")
+
+            save_db(db2, [:store_products, :audit_logs])
+            %{"ok" => true}
+        end
+      end
+    end)
+  end
+
+  # --- Approvals & Employees & Board of Directors ---
+
+  def get_approvals_data(actor_id) do
+    aid = id_arg(actor_id)
+    db = load_db()
+
+    case member_by_id(db, aid) do
+      nil ->
+        nil
+
+      actor ->
+        %{
+          "actor" => sanitize_member(actor),
+          "pendingMembers" => db["members"] |> Enum.filter(fn m -> m["status"] == "pending" end) |> Enum.map(&sanitize_member/1),
+          "staffLoanQueue" => Enum.filter(db["loans"], fn l -> l["status"] in ["pending_staff", "approved"] end),
+          "boardLoanQueue" => Enum.filter(db["loans"], fn l -> l["status"] == "pending_board" end),
+          "awaitingCoMakerLoans" => Enum.filter(db["loans"], fn l -> l["status"] == "awaiting_comakers" end),
+          "pettyCashQueue" => Enum.filter(db["pettyCash"]["vouchers"], fn v -> v["status"] in ["requested", "approved"] end),
+          "coMakerRequests" => db["coMakerRequests"]
+        }
+    end
+  end
+
+  def approve_member_signup(actor_id, target_member_id, decision) do
+    Db.transaction(fn ->
+      aid = id_arg(actor_id)
+      tid = id_arg(target_member_id)
+      db = load_db()
+      actor = member_by_id(db, aid)
+      target = member_by_id(db, tid)
+
+      cond do
+        is_nil(actor) or (not actor["isEmployee"] and not actor["isDirector"]) ->
+          %{"ok" => false, "error" => "Staff or Board authorization required."}
+
+        is_nil(target) or target["status"] != "pending" ->
+          %{"ok" => false, "error" => "Pending member not found."}
+
+        decision == "approve" ->
+          pledge = to_num(target["pledgedShareCapital"])
+
+          updated_t =
+            target
+            |> Map.put("status", "active")
+            |> Map.put("approvedBy", actor["name"])
+            |> Map.put("approvedAt", now_iso())
+            |> Map.put("shareCapital", if(pledge > 0, do: round2(pledge), else: to_num(target["shareCapital"])))
+
+          db1 = update_member(db, tid, fn _ -> updated_t end)
+
+          db2 =
+            if pledge > 0 do
+              tr = Map.put(db1["treasury"], "cashOnHand", round2(to_num(db1["treasury"]["cashOnHand"]) + pledge))
+
+              db1
+              |> Map.put("treasury", tr)
+              |> add_savings_txn(updated_t, "share_capital", "deposit", pledge, updated_t["shareCapital"], "CBU-OPEN", "Initial Share Capital on approval")
+            else
+              db1
+            end
+
+          db3 = add_audit(db2, actor["name"], "MEMBER_APPROVE", target["memberCode"], "Approved membership for #{target["name"]}")
+          save_db(db3, [:members, :savings_txns, :audit_logs])
+          %{"ok" => true}
+
+        true ->
+          updated_t =
+            target
+            |> Map.put("status", "rejected")
+            |> Map.put("approvedBy", actor["name"])
+            |> Map.put("approvedAt", now_iso())
+
+          db2 =
+            db
+            |> update_member(tid, fn _ -> updated_t end)
+            |> add_audit(actor["name"], "MEMBER_REJECT", target["memberCode"], "Rejected membership for #{target["name"]}")
+
+          save_db(db2, [:members, :audit_logs])
+          %{"ok" => true}
+      end
+    end)
+  end
+
+  def get_employees_portal_data(actor_id) do
+    aid = id_arg(actor_id)
+    db = load_db()
+
+    case member_by_id(db, aid) do
+      nil ->
+        nil
+
+      actor ->
+        %{
+          "actor" => sanitize_member(actor),
+          "employees" => db["members"] |> Enum.filter(fn m -> js_truthy?(m["isEmployee"]) end) |> Enum.map(&sanitize_member/1),
+          "allMembers" => db["members"] |> Enum.filter(fn m -> m["status"] == "active" end) |> Enum.map(&sanitize_member/1),
+          "loanConfigs" => db["loanConfigs"],
+          "storeProducts" => db["storeProducts"],
+          "auditLogs" => Enum.take(db["auditLogs"], 25)
+        }
+    end
+  end
+
+  def update_member_roles(actor_id, target_member_id, roles) when is_map(roles) do
+    Db.transaction(fn ->
+      aid = id_arg(actor_id)
+      tid = id_arg(target_member_id)
+      db = load_db()
+      actor = member_by_id(db, aid)
+      target = member_by_id(db, tid)
+
+      cond do
+        is_nil(actor) or (not actor["isDirector"] and actor["staffRole"] != "manager") ->
+          %{"ok" => false, "error" => "Board Director or Coop Manager authorization required."}
+
+        is_nil(target) or target["status"] != "active" ->
+          %{"ok" => false, "error" => "Active member not found."}
+
+        true ->
+          t1 =
+            if Map.has_key?(roles, "isEmployee") do
+              is_emp = js_truthy?(roles["isEmployee"])
+
+              target
+              |> Map.put("isEmployee", is_emp)
+              |> Map.put("staffRole", if(is_emp, do: str_or(roles["staffRole"], "teller"), else: "none"))
+              |> Map.put("monthlySalary", if(is_emp, do: max(0, round2(to_num_or(roles, "monthlySalary", 25000))), else: 0))
+            else
+              target
+            end
+
+          t2 =
+            if Map.has_key?(roles, "isDirector") do
+              is_dir = js_truthy?(roles["isDirector"])
+
+              t1
+              |> Map.put("isDirector", is_dir)
+              |> Map.put("boardRole", if(is_dir, do: str_or(roles["boardRole"], "director"), else: "none"))
+            else
+              t1
+            end
+
+          db2 =
+            db
+            |> update_member(tid, fn _ -> t2 end)
+            |> add_audit(actor["name"], "ROLE_UPDATE", target["memberCode"], "Updated staff/board role for #{target["name"]}")
+
+          save_db(db2, [:members, :audit_logs])
+          %{"ok" => true}
+      end
+    end)
+  end
+
+  def get_board_data(actor_id) do
+    aid = id_arg(actor_id)
+    db = load_db()
+    actor = member_by_id(db, aid)
+
+    %{
+      "actor" => sanitize_member(actor),
+      "directors" => db["members"] |> Enum.filter(fn m -> js_truthy?(m["isDirector"]) end) |> Enum.map(&sanitize_member/1),
+      "resolutions" => db["boardResolutions"],
+      "boardLoans" => Enum.filter(db["loans"], fn l -> l["status"] == "pending_board" or length(l["boardVotes"] || []) > 0 end),
+      "loanConfigs" => db["loanConfigs"],
+      "balanceSheet" => compute_coop_balance_sheet(db)
+    }
+  end
+
+  def create_board_resolution(actor_id, input) when is_map(input) do
+    Db.transaction(fn ->
+      aid = id_arg(actor_id)
+      db = load_db()
+      actor = member_by_id(db, aid)
+      title = input["title"] |> to_string() |> String.trim()
+      summary = input["summary"] |> to_string() |> String.trim()
+
+      cond do
+        is_nil(actor) or not actor["isDirector"] ->
+          %{"ok" => false, "error" => "Only Board Directors can file resolutions."}
+
+        title == "" or summary == "" ->
+          %{"ok" => false, "error" => "Title and summary are required."}
+
+        true ->
+          id = db["nextIds"]["resolution"]
+          code = "RES-2026-" <> pad_zero(id, 2)
+
+          res = %{
+            "id" => id,
+            "code" => code,
+            "title" => title,
+            "category" => str_or(input["category"], "Policy"),
+            "summary" => summary,
+            "proposedBy" => actor["name"],
+            "status" => "open",
+            "votes" => [
+              %{
+                "memberId" => actor["id"],
+                "memberName" => actor["name"],
+                "vote" => "approve",
+                "remark" => "Proponent",
+                "votedAt" => now_iso()
+              }
+            ],
+            "createdAt" => now_iso()
+          }
+
+          db2 =
+            db
+            |> Map.put("nextIds", Map.put(db["nextIds"], "resolution", id + 1))
+            |> Map.put("boardResolutions", [res | db["boardResolutions"]])
+            |> add_audit(actor["name"], "BOARD_RESOLUTION_NEW", code, title)
+
+          save_db(db2, [:board_resolutions, :audit_logs])
+          %{"ok" => true}
+      end
+    end)
+  end
+
+  def vote_board_resolution(actor_id, resolution_id, vote, remark \\ nil) do
+    Db.transaction(fn ->
+      aid = id_arg(actor_id)
+      rid = id_arg(resolution_id)
+      db = load_db()
+      actor = member_by_id(db, aid)
+      res = Enum.find(db["boardResolutions"], fn r -> r["id"] == rid end)
+
+      cond do
+        is_nil(actor) or not actor["isDirector"] ->
+          %{"ok" => false, "error" => "Only Board Directors can vote."}
+
+        is_nil(res) ->
+          %{"ok" => false, "error" => "Resolution not found."}
+
+        res["status"] != "open" ->
+          %{"ok" => false, "error" => "Resolution voting is closed."}
+
+        true ->
+          v = if vote in ["approve", "reject"], do: vote, else: "abstain"
+          clean_remark = String.trim(to_string(remark || ""))
+          votes = res["votes"] || []
+
+          updated_votes =
+            if Enum.any?(votes, fn x -> x["memberId"] == aid end) do
+              Enum.map(votes, fn x ->
+                if x["memberId"] == aid,
+                  do: Map.merge(x, %{"vote" => v, "remark" => clean_remark, "votedAt" => now_iso()}),
+                  else: x
+              end)
+            else
+              votes ++ [%{"memberId" => aid, "memberName" => actor["name"], "vote" => v, "remark" => clean_remark, "votedAt" => now_iso()}]
+            end
+
+          directors_count = Enum.count(db["members"], fn m -> m["isDirector"] and m["status"] == "active" end)
+          quorum = max(2, trunc(Float.ceil(directors_count / 2)))
+          approvals = Enum.count(updated_votes, fn x -> x["vote"] == "approve" end)
+          rejections = Enum.count(updated_votes, fn x -> x["vote"] == "reject" end)
+
+          new_status =
+            cond do
+              approvals >= quorum -> "passed"
+              rejections >= quorum -> "rejected"
+              true -> res["status"]
+            end
+
+          updated_res = res |> Map.put("votes", updated_votes) |> Map.put("status", new_status)
+          all_res = Enum.map(db["boardResolutions"], fn r -> if r["id"] == rid, do: updated_res, else: r end)
+
+          db2 =
+            db
+            |> Map.put("boardResolutions", all_res)
+            |> add_audit(actor["name"], "BOARD_VOTE", res["code"], "Voted #{v} (status: #{new_status})")
+
+          save_db(db2, [:board_resolutions, :audit_logs])
+          %{"ok" => true}
+      end
+    end)
+  end
+
+  # --- Petty Cash ---
+
+  def get_petty_cash_data(actor_id) do
+    aid = id_arg(actor_id)
+    db = load_db()
+    actor = member_by_id(db, aid)
+    %{"actor" => sanitize_member(actor), "pettyCash" => db["pettyCash"]}
+  end
+
+  def create_petty_cash_voucher(actor_id, input) when is_map(input) do
+    Db.transaction(fn ->
+      aid = id_arg(actor_id)
+      db = load_db()
+      actor = member_by_id(db, aid)
+      amount = round2(input["amount"])
+      limit = to_num(db["pettyCash"]["fundLimit"])
+
+      cond do
+        is_nil(actor) or (not actor["isEmployee"] and not actor["isDirector"]) ->
+          %{"ok" => false, "error" => "Staff or Board authorization required."}
+
+        amount <= 0 or amount > limit ->
+          %{"ok" => false, "error" => "Amount must be between ₱1 and ₱#{Format.fmt(limit)}."}
+
+        true ->
+          id = db["nextIds"]["voucher"]
+          voucher_no = "PCV-2026-" <> pad_zero(id + 10, 3)
+          payee = input["payee"] |> to_string() |> String.trim()
+          now = now_iso()
+
+          voucher = %{
+            "id" => id,
+            "voucherNo" => voucher_no,
+            "requestedById" => actor["id"],
+            "requestedByName" => actor["name"],
+            "payee" => payee,
+            "category" => str_or(input["category"], "Operations"),
+            "purpose" => input["purpose"] |> to_string() |> String.trim(),
+            "amount" => amount,
+            "actualSpent" => nil,
+            "receiptRef" => str_or(input["receiptRef"], "PENDING"),
+            "status" => "requested",
+            "approvedBy" => nil,
+            "createdAt" => now,
+            "updatedAt" => now
+          }
+
+          pc = Map.put(db["pettyCash"], "vouchers", [voucher | db["pettyCash"]["vouchers"]])
+
+          db2 =
+            db
+            |> Map.put("nextIds", Map.put(db["nextIds"], "voucher", id + 1))
+            |> Map.put("pettyCash", pc)
+            |> add_audit(actor["name"], "PETTY_CASH_REQUEST", voucher_no, "Requested ₱#{Format.fmt(amount)} for #{payee}")
+
+          save_db(db2, [:petty_cash, :audit_logs])
+          %{"ok" => true}
+      end
+    end)
+  end
+
+  def action_petty_cash_voucher(actor_id, voucher_id, action, extra \\ %{}) do
+    Db.transaction(fn ->
+      aid = id_arg(actor_id)
+      vid = id_arg(voucher_id)
+      db = load_db()
+      actor = member_by_id(db, aid)
+      pc = db["pettyCash"]
+      v = Enum.find(pc["vouchers"], fn x -> x["id"] == vid end)
+      extra_map = if is_map(extra), do: extra, else: %{}
+
+      cond do
+        is_nil(actor) or (not actor["isEmployee"] and not actor["isDirector"]) ->
+          %{"ok" => false, "error" => "Staff or Board authorization required."}
+
+        is_nil(v) ->
+          %{"ok" => false, "error" => "Voucher not found."}
+
+        action == "approve" and v["status"] == "requested" ->
+          v2 = v |> Map.put("status", "approved") |> Map.put("approvedBy", actor["name"]) |> Map.put("updatedAt", now_iso())
+          save_voucher_update(db, pc, v2, actor, action)
+
+        action == "reject" and v["status"] in ["requested", "approved"] ->
+          v2 = v |> Map.put("status", "rejected") |> Map.put("approvedBy", actor["name"]) |> Map.put("updatedAt", now_iso())
+          save_voucher_update(db, pc, v2, actor, action)
+
+        action == "disburse" and v["status"] == "approved" ->
+          if to_num(pc["balance"]) < to_num(v["amount"]) do
+            %{"ok" => false, "error" => "Insufficient petty cash fund balance. Replenish first."}
+          else
+            pc2 = Map.put(pc, "balance", round2(to_num(pc["balance"]) - to_num(v["amount"])))
+            v2 = v |> Map.put("status", "disbursed") |> Map.put("updatedAt", now_iso())
+            save_voucher_update(db, pc2, v2, actor, action)
+          end
+
+        action == "liquidate" and v["status"] == "disbursed" ->
+          actual = round2(if(extra_map["actualSpent"] != nil, do: extra_map["actualSpent"], else: v["amount"]))
+
+          if actual < 0 or actual > to_num(v["amount"]) do
+            %{"ok" => false, "error" => "Actual spent must be between ₱0 and voucher amount."}
+          else
+            change = round2(to_num(v["amount"]) - actual)
+            pc2 = Map.put(pc, "balance", round2(to_num(pc["balance"]) + change))
+            ref = if js_truthy?(extra_map["receiptRef"]), do: String.trim(to_string(extra_map["receiptRef"])), else: v["receiptRef"]
+
+            v2 =
+              v
+              |> Map.put("actualSpent", actual)
+              |> Map.put("receiptRef", ref)
+              |> Map.put("status", "liquidated")
+              |> Map.put("updatedAt", now_iso())
+
+            save_voucher_update(db, pc2, v2, actor, action)
+          end
+
+        true ->
+          %{"ok" => false, "error" => "Invalid transition (#{action}) from #{v["status"]}."}
+      end
+    end)
+  end
+
+  defp save_voucher_update(db, pc, v2, actor, action) do
+    vouchers = Enum.map(pc["vouchers"], fn x -> if x["id"] == v2["id"], do: v2, else: x end)
+    pc2 = Map.put(pc, "vouchers", vouchers)
+
+    db2 =
+      db
+      |> Map.put("pettyCash", pc2)
+      |> add_audit(actor["name"], "PETTY_CASH_" <> String.upcase(to_string(action)), v2["voucherNo"], "Voucher #{v2["status"]}")
+
+    save_db(db2, [:petty_cash, :audit_logs])
+    %{"ok" => true}
+  end
+
+  def replenish_petty_cash(actor_id, amount, note \\ nil) do
+    Db.transaction(fn ->
+      aid = id_arg(actor_id)
+      db = load_db()
+      actor = member_by_id(db, aid)
+      amt = round2(amount)
+      pc = db["pettyCash"]
+
+      cond do
+        is_nil(actor) or (not actor["isEmployee"] and not actor["isDirector"]) ->
+          %{"ok" => false, "error" => "Authorization required."}
+
+        amt <= 0 ->
+          %{"ok" => false, "error" => "Invalid replenishment amount."}
+
+        to_num(pc["balance"]) + amt > to_num(pc["fundLimit"]) ->
+          %{"ok" => false, "error" => "Cannot exceed fund limit of ₱#{Format.fmt(pc["fundLimit"])}."}
+
+        true ->
+          id = db["nextIds"]["replenishment"]
+
+          rep = %{
+            "id" => id,
+            "amount" => amt,
+            "byName" => actor["name"],
+            "note" => str_or(note, "Petty cash replenishment"),
+            "createdAt" => now_iso()
+          }
+
+          pc2 =
+            pc
+            |> Map.put("balance", round2(to_num(pc["balance"]) + amt))
+            |> Map.put("replenishments", [rep | pc["replenishments"]])
+
+          tr = Map.put(db["treasury"], "cashOnHand", round2(to_num(db["treasury"]["cashOnHand"]) - amt))
+
+          db2 =
+            db
+            |> Map.put("nextIds", Map.put(db["nextIds"], "replenishment", id + 1))
+            |> Map.put("pettyCash", pc2)
+            |> Map.put("treasury", tr)
+            |> add_audit(actor["name"], "PETTY_CASH_REPLENISH", "PETTY-FUND", "Replenished ₱#{Format.fmt(amt)}")
+
+          save_db(db2, [:petty_cash, :audit_logs])
+          %{"ok" => true}
+      end
+    end)
+  end
+
+  # --- Raffle Draws ---
+
+  def get_raffles_data(member_id) do
+    mid = id_arg(member_id)
+    db = load_db()
+    actor = member_by_id(db, mid)
+
+    active_members =
+      db["members"]
+      |> Enum.filter(fn m -> m["status"] == "active" end)
+      |> Enum.map(fn m -> %{"id" => m["id"], "name" => m["name"], "memberCode" => m["memberCode"]} end)
+
+    %{
+      "actor" => sanitize_member(actor),
+      "raffles" => db["raffles"],
+      "activeMembers" => active_members
+    }
+  end
+
+  def create_raffle_campaign(actor_id, input) when is_map(input) do
+    Db.transaction(fn ->
+      aid = id_arg(actor_id)
+      db = load_db()
+      actor = member_by_id(db, aid)
+      title = input["title"] |> to_string() |> String.trim()
+
+      prize_list =
+        input["prizesText"]
+        |> to_string()
+        |> String.split("\n")
+        |> Enum.map(&String.trim/1)
+        |> Enum.reject(&(&1 == ""))
+
+      cond do
+        is_nil(actor) or (not actor["isEmployee"] and not actor["isDirector"]) ->
+          %{"ok" => false, "error" => "Staff or Board authorization required."}
+
+        title == "" or prize_list == [] ->
+          %{"ok" => false, "error" => "Campaign title and at least one prize line are required."}
+
+        true ->
+          tiers = ["Grand Prize", "2nd Prize", "3rd Prize"]
+
+          prizes =
+            prize_list
+            |> Enum.with_index()
+            |> Enum.map(fn {name, idx} ->
+              %{
+                "tier" => Enum.at(tiers, idx) || "Consolation ##{idx - 2}",
+                "prizeName" => name,
+                "winnerTicketNo" => nil,
+                "winnerMemberId" => nil,
+                "winnerName" => nil,
+                "drawnAt" => nil
+              }
+            end)
+
+          id = db["nextIds"]["raffle"]
+
+          campaign = %{
+            "id" => id,
+            "title" => title,
+            "description" => str_or(input["description"], "Cooperative member appreciation raffle draw."),
+            "drawDate" => str_or(input["drawDate"], today_str()),
+            "status" => "open",
+            "prizes" => prizes,
+            "tickets" => []
+          }
+
+          db2 =
+            db
+            |> Map.put("nextIds", Map.put(db["nextIds"], "raffle", id + 1))
+            |> Map.put("raffles", [campaign | db["raffles"]])
+            |> add_audit(actor["name"], "RAFFLE_CREATE", "RAF-#{id}", "Created raffle: #{title}")
+
+          save_db(db2, [:raffles, :audit_logs])
+          %{"ok" => true}
+      end
+    end)
+  end
+
+  def issue_raffle_tickets(actor_id, campaign_id, target_member_id, count, reason \\ nil) do
+    Db.transaction(fn ->
+      aid = id_arg(actor_id)
+      cid = id_arg(campaign_id)
+      tid = id_arg(target_member_id)
+      db = load_db()
+      actor = member_by_id(db, aid)
+      campaign = Enum.find(db["raffles"], fn r -> r["id"] == cid end)
+      target = Enum.find(db["members"], fn m -> m["id"] == tid and m["status"] == "active" end)
+
+      cond do
+        is_nil(actor) or (not actor["isEmployee"] and not actor["isDirector"]) ->
+          %{"ok" => false, "error" => "Staff or Board authorization required."}
+
+        is_nil(campaign) or campaign["status"] != "open" ->
+          %{"ok" => false, "error" => "Open raffle campaign not found."}
+
+        is_nil(target) ->
+          %{"ok" => false, "error" => "Active target member not found."}
+
+        true ->
+          qty = max(1, min(25, trunc(js_round(if(to_num(count) > 0, do: count, else: 1)))))
+          rsn = str_or(reason, "Manual Issuance")
+
+          {new_tickets, next_tid} =
+            Enum.reduce(1..qty, {[], db["nextIds"]["ticket"]}, fn _, {acc, nt} ->
+              tkt = %{
+                "id" => nt,
+                "ticketNo" => "R#{campaign["id"]}-" <> pad_zero(nt, 4),
+                "memberId" => target["id"],
+                "memberName" => target["name"],
+                "reason" => rsn,
+                "issuedAt" => now_iso()
+              }
+
+              {acc ++ [tkt], nt + 1}
+            end)
+
+          raffles =
+            Enum.map(db["raffles"], fn r ->
+              if r["id"] == cid, do: Map.put(r, "tickets", r["tickets"] ++ new_tickets), else: r
+            end)
+
+          db2 =
+            db
+            |> Map.put("nextIds", Map.put(db["nextIds"], "ticket", next_tid))
+            |> Map.put("raffles", raffles)
+            |> add_audit(actor["name"], "RAFFLE_ISSUE", "RAF-#{campaign["id"]}", "Issued #{qty} ticket(s) to #{target["name"]}")
+
+          save_db(db2, [:raffles, :audit_logs])
+          %{"ok" => true, "issued" => qty}
+      end
+    end)
+  end
+
+  def bulk_issue_savings_tickets(actor_id, campaign_id, amount_per_ticket) do
+    Db.transaction(fn ->
+      aid = id_arg(actor_id)
+      cid = id_arg(campaign_id)
+      db = load_db()
+      actor = member_by_id(db, aid)
+      campaign = Enum.find(db["raffles"], fn r -> r["id"] == cid end)
+
+      cond do
+        is_nil(actor) or (not actor["isEmployee"] and not actor["isDirector"]) ->
+          %{"ok" => false, "error" => "Staff or Board authorization required."}
+
+        is_nil(campaign) or campaign["status"] != "open" ->
+          %{"ok" => false, "error" => "Open raffle campaign not found."}
+
+        true ->
+          raw_div = to_num(amount_per_ticket)
+          divisor = max(1000, if(raw_div > 0, do: raw_div, else: 10000))
+
+          {added, next_tid, total_issued} =
+            Enum.reduce(db["members"], {[], db["nextIds"]["ticket"], 0}, fn m, {acc, nt, tot} ->
+              if m["status"] != "active" do
+                {acc, nt, tot}
+              else
+                elig = min(10, trunc(Float.floor((to_num(m["shareCapital"]) + to_num(m["regularSavings"])) / divisor)))
+
+                if elig <= 0 do
+                  {acc, nt, tot}
+                else
+                  {m_tkts, nt2} =
+                    Enum.reduce(1..elig, {[], nt}, fn _, {tacc, cur_id} ->
+                      tkt = %{
+                        "id" => cur_id,
+                        "ticketNo" => "R#{campaign["id"]}-" <> pad_zero(cur_id, 4),
+                        "memberId" => m["id"],
+                        "memberName" => m["name"],
+                        "reason" => "Savings Tier (₱#{Format.fmt(divisor)}/ticket)",
+                        "issuedAt" => now_iso()
+                      }
+
+                      {tacc ++ [tkt], cur_id + 1}
+                    end)
+
+                  {acc ++ m_tkts, nt2, tot + elig}
+                end
+              end
+            end)
+
+          raffles =
+            Enum.map(db["raffles"], fn r ->
+              if r["id"] == cid, do: Map.put(r, "tickets", r["tickets"] ++ added), else: r
+            end)
+
+          db2 =
+            db
+            |> Map.put("nextIds", Map.put(db["nextIds"], "ticket", next_tid))
+            |> Map.put("raffles", raffles)
+            |> add_audit(actor["name"], "RAFFLE_BULK_ISSUE", "RAF-#{campaign["id"]}", "Bulk-issued #{total_issued} tickets")
+
+          save_db(db2, [:raffles, :audit_logs])
+          %{"ok" => true, "totalIssued" => total_issued}
+      end
+    end)
+  end
+
+  def draw_raffle_prize(actor_id, campaign_id, prize_index) do
+    Db.transaction(fn ->
+      aid = id_arg(actor_id)
+      cid = id_arg(campaign_id)
+      idx = id_arg(prize_index)
+      db = load_db()
+      actor = member_by_id(db, aid)
+      campaign = Enum.find(db["raffles"], fn r -> r["id"] == cid end)
+      prize = if campaign && is_integer(idx) && idx >= 0, do: Enum.at(campaign["prizes"], idx), else: nil
+
+      cond do
+        is_nil(actor) or (not actor["isEmployee"] and not actor["isDirector"]) ->
+          %{"ok" => false, "error" => "Staff or Board authorization required."}
+
+        is_nil(campaign) ->
+          %{"ok" => false, "error" => "Campaign not found."}
+
+        is_nil(prize) ->
+          %{"ok" => false, "error" => "Prize not found."}
+
+        js_truthy?(prize["winnerTicketNo"]) ->
+          %{"ok" => false, "error" => "This prize has already been drawn."}
+
+        true ->
+          already_won =
+            campaign["prizes"]
+            |> Enum.map(& &1["winnerMemberId"])
+            |> Enum.filter(&js_truthy?/1)
+
+          unwon_pool = Enum.filter(campaign["tickets"], fn t -> t["memberId"] not in already_won end)
+          pool = if unwon_pool != [], do: unwon_pool, else: campaign["tickets"]
+
+          if pool == [] do
+            %{"ok" => false, "error" => "No raffle tickets in the drum yet."}
+          else
+            rand_int = :binary.decode_unsigned(:crypto.strong_rand_bytes(4))
+            winner_ticket = Enum.at(pool, rem(rand_int, length(pool)))
+
+            updated_prize =
+              prize
+              |> Map.put("winnerTicketNo", winner_ticket["ticketNo"])
+              |> Map.put("winnerMemberId", winner_ticket["memberId"])
+              |> Map.put("winnerName", winner_ticket["memberName"])
+              |> Map.put("drawnAt", now_iso())
+
+            updated_prizes = List.replace_at(campaign["prizes"], idx, updated_prize)
+            all_drawn? = Enum.all?(updated_prizes, fn p -> js_truthy?(p["winnerTicketNo"]) end)
+
+            updated_campaign =
+              campaign
+              |> Map.put("prizes", updated_prizes)
+              |> Map.put("status", if(all_drawn?, do: "completed", else: campaign["status"]))
+
+            raffles = Enum.map(db["raffles"], fn r -> if r["id"] == cid, do: updated_campaign, else: r end)
+
+            db2 =
+              db
+              |> Map.put("raffles", raffles)
+              |> add_audit(actor["name"], "RAFFLE_DRAW", winner_ticket["ticketNo"], "Drew #{winner_ticket["memberName"]} for #{updated_prize["tier"]}: #{updated_prize["prizeName"]}")
+
+            save_db(db2, [:raffles, :audit_logs])
+            %{"ok" => true, "winner" => updated_prize}
+          end
+      end
+    end)
+  end
+
+  # --- Public API Summaries ---
+
+  def get_public_summary do
+    db = load_db()
+
+    %{
+      "cooperative" => "BayaniCoop Multi-Purpose Cooperative",
+      "activeMembers" => Enum.count(db["members"], fn m -> m["status"] == "active" end),
+      "loanProducts" => Enum.count(db["loanConfigs"], fn c -> js_truthy?(c["active"]) end),
+      "storeProducts" => length(db["storeProducts"]),
+      "openRaffles" => Enum.count(db["raffles"], fn r -> r["status"] == "open" end),
+      "balanceSheet" => compute_coop_balance_sheet(db)
+    }
+  end
+
+  def get_public_loan_configs do
+    load_db()["loanConfigs"]
+  end
+
+  def get_public_store_products do
+    load_db()["storeProducts"]
+  end
+
+  def get_public_raffles do
+    load_db()["raffles"]
+    |> Enum.map(fn r ->
+      %{
+        "id" => r["id"],
+        "title" => r["title"],
+        "drawDate" => r["drawDate"],
+        "status" => r["status"],
+        "ticketCount" => length(r["tickets"] || []),
+        "prizes" => r["prizes"]
+      }
+    end)
+  end
+end

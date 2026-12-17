@@ -1,0 +1,489 @@
+defmodule Kanban.Ui.Api.AdminEndpoints do
+  alias Kanban.App.BoardEngine
+  alias Lyn.{Auth, Db, Live, Queue}
+  alias Lyn.Db.Query
+  alias Lyn.Http.UploadedFile
+  alias Lyn.Runtime.RpcError
+  alias Lyn.Validation.Validator
+
+  @admin group: "Dashboard",
+         type: "chart",
+         title: "Tasks by Column",
+         description: "Visual distribution of cards across board columns",
+         order: 3,
+         fields: %{"project" => %{"type" => "select", "label" => "Project", "options" => ["SFL", "API", "MOB"]}}
+  def admin_column_chart(project \\ "SFL") do
+    code = project |> to_string() |> String.trim() |> String.upcase()
+
+    proj =
+      (Db.table("projects") |> Query.where("code", code) |> Query.first()) ||
+        (Db.table("projects") |> Query.order_by("id", "ASC") |> Query.first())
+
+    if is_nil(proj) do
+      []
+    else
+      Db.table("columns")
+      |> Query.where("project_id", to_int(proj["id"]))
+      |> Query.order_by("position", "ASC")
+      |> Query.get()
+      |> Enum.map(fn c ->
+        %{
+          "label" => to_string(c["name"]),
+          "value" => Db.table("tasks") |> Query.where("column_id", to_int(c["id"])) |> Query.count(),
+          "color" => to_string(c["color"] || "")
+        }
+      end)
+    end
+  end
+
+  @admin group: "Users & Team",
+         type: "table",
+         title: "Workspace Members",
+         description: "Browse and filter all registered SprintFlow accounts",
+         order: 1,
+         columns: ["id", "name", "email", "role", "title"],
+         fields: %{
+           "role" => %{"type" => "select", "label" => "Role", "options" => ["admin", "lead", "member"]},
+           "search" => %{"type" => "text", "label" => "Search", "placeholder" => "Name or email..."}
+         }
+  @route "/api/admin/users"
+  def list_admin_users(role \\ "", search \\ "") do
+    role_filter = role |> to_string() |> String.trim() |> String.downcase()
+    q = search |> to_string() |> String.trim() |> String.downcase()
+
+    Db.table("users")
+    |> Query.order_by("id", "ASC")
+    |> Query.get()
+    |> Enum.filter(fn r ->
+      (role_filter == "" or String.downcase(to_string(r["role"] || "")) == role_filter) and
+        (q == "" or String.contains?(String.downcase("#{r["name"]} #{r["email"]}"), q))
+    end)
+    |> Enum.map(fn r ->
+      %{
+        "id" => to_int(r["id"]),
+        "name" => to_string(r["name"]),
+        "email" => to_string(r["email"]),
+        "role" => to_string(r["role"]),
+        "title" => to_string(r["title"] || "")
+      }
+    end)
+  end
+
+  @admin group: "Users & Team",
+         type: "form",
+         title: "Create Member",
+         description: "Provision a new SprintFlow workspace member (password defaults to demo1234)",
+         order: 2,
+         submit_label: "Create Member",
+         fields: %{
+           "name" => %{"placeholder" => "Ada Lovelace"},
+           "email" => %{"type" => "email", "placeholder" => "ada@sprintflow.io"},
+           "role" => %{"type" => "select", "options" => ["member", "lead", "admin"]},
+           "title" => %{"placeholder" => "Staff Engineer"}
+         }
+  @auth "admin_workspace"
+  @permission "users.manage",
+              label: "Manage Workspace Users",
+              group: "Users",
+              description: "Create, import, and change roles for workspace accounts",
+              enforce: false
+  def create_admin_member(name, email, role \\ "member", title \\ "Engineer") do
+    clean =
+      Validator.validate!(
+        %{
+          "name" => String.trim(to_string(name || "")),
+          "email" => email |> to_string() |> String.trim() |> String.downcase(),
+          "role" => role |> to_string() |> String.trim() |> String.downcase()
+        },
+        %{"name" => "required|min:2", "email" => "required|email", "role" => "required|in:admin,lead,member"}
+      )
+
+    if Db.table("users") |> Query.where("email", clean["email"]) |> Query.first() != nil do
+      raise RpcError.new("An account with email #{clean["email"]} already exists.", 409)
+    end
+
+    colors = ["#6366f1", "#0ea5e9", "#10b981", "#f59e0b", "#ec4899"]
+    clean_title = case String.trim(to_string(title || "")) do "" -> "Engineer"; t -> t end
+
+    id =
+      Db.table("users")
+      |> Query.insert_get_id(%{
+        "name" => clean["name"],
+        "email" => clean["email"],
+        "password_hash" => Auth.hash("demo1234", iterations: 100_000),
+        "role" => clean["role"],
+        "title" => clean_title,
+        "avatar_color" => Enum.random(colors),
+        "capacity_pts" => 16
+      })
+      |> String.to_integer()
+
+    actor = case Auth.user() do %{"name" => n} -> to_string(n); _ -> "Admin" end
+    BoardEngine.log_activity(1, nil, actor, "member_created", "Created #{clean["name"]} (#{clean["role"]})")
+
+    %{"id" => id, "name" => clean["name"], "email" => clean["email"], "role" => clean["role"], "title" => clean_title}
+  end
+
+  @admin group: "Users & Team",
+         type: "form",
+         title: "Update Member Role",
+         description: "Change an existing user role via PATCH /api/admin/users/{userId}/role",
+         order: 3,
+         submit_label: "Update Role",
+         fields: %{
+           "userId" => %{"label" => "User ID", "min" => 1},
+           "role" => %{"type" => "select", "options" => ["admin", "lead", "member"]}
+         }
+  @auth "admin_workspace"
+  @route "/api/admin/users/{userId}/role", method: "PATCH"
+  def update_admin_user_role(userId :: integer, role \\ "member") do
+    uid = to_int(userId)
+    clean_role = role |> to_string() |> String.trim() |> String.downcase()
+    unless clean_role in ["admin", "lead", "member"], do: raise(RpcError.new("Role must be admin, lead, or member.", 422))
+
+    user = Db.table("users") |> Query.where("id", uid) |> Query.first()
+    if is_nil(user), do: raise(RpcError.new("User ##{uid} not found.", 404))
+
+    Db.table("users") |> Query.where("id", uid) |> Query.update(%{"role" => clean_role})
+    actor = case Auth.user() do %{"name" => n} -> to_string(n); _ -> "Admin" end
+    BoardEngine.log_activity(1, nil, actor, "role_updated", "Updated #{user["name"]} role to #{clean_role}")
+    %{"id" => uid, "name" => user["name"], "email" => user["email"], "role" => clean_role}
+  end
+
+  @admin group: "Users & Team",
+         type: "import",
+         title: "Import Members CSV",
+         description: "Bulk import workspace members from a CSV file (upload or paste CSV with live preview)",
+         icon: "upload",
+         order: 4,
+         columns: ["name", "email", "role", "title"],
+         submit_label: "Import Members CSV",
+         fields: %{
+           "dryRun" => %{"type" => "checkbox", "label" => "Dry run (validate only, do not write)", "default" => false}
+         }
+  @auth "admin_workspace"
+  @route "/api/admin/users/import", method: "POST"
+  def import_admin_users(file :: UploadedFile, dryRun \\ false) do
+    dry? = truthy?(dryRun)
+    UploadedFile.validate!(file, max_bytes: 2_097_152, allowed_extensions: ["csv", "txt"], field: "file")
+    rows = parse_admin_csv(UploadedFile.contents(file))
+    if rows == [], do: raise(RpcError.new("CSV file contained no data rows.", 422))
+
+    colors = ["#6366f1", "#0ea5e9", "#10b981", "#f59e0b", "#ec4899"]
+    pw_hash = Auth.hash("demo1234", iterations: 100_000)
+
+    res =
+      rows
+      |> Enum.with_index()
+      |> Enum.reduce(%{imported: 0, skipped: 0, errors: [], created: []}, fn {r, idx}, acc ->
+        line = idx + 2
+        name = String.trim(to_string(r["name"] || ""))
+        email = r["email"] |> to_string() |> String.trim() |> String.downcase()
+        role = case String.downcase(String.trim(to_string(r["role"] || "member"))) do "" -> "member"; rv -> rv end
+        title = case String.trim(to_string(r["title"] || "Engineer")) do "" -> "Engineer"; tv -> tv end
+
+        cond do
+          name == "" or not valid_email?(email) ->
+            %{acc | skipped: acc.skipped + 1, errors: acc.errors ++ [%{"row" => line, "email" => email, "reason" => "Name and valid email are required"}]}
+
+          role not in ["admin", "lead", "member"] ->
+            %{acc | skipped: acc.skipped + 1, errors: acc.errors ++ [%{"row" => line, "email" => email, "reason" => "Invalid role '#{role}'"}]}
+
+          Db.table("users") |> Query.where("email", email) |> Query.first() != nil ->
+            %{acc | skipped: acc.skipped + 1, errors: acc.errors ++ [%{"row" => line, "email" => email, "reason" => "Duplicate email (already exists)"}]}
+
+          true ->
+            entry =
+              if not dry? do
+                id =
+                  Db.table("users")
+                  |> Query.insert_get_id(%{
+                    "name" => name,
+                    "email" => email,
+                    "password_hash" => pw_hash,
+                    "role" => role,
+                    "title" => title,
+                    "avatar_color" => Enum.at(colors, rem(acc.imported, length(colors))),
+                    "capacity_pts" => 16
+                  })
+                  |> String.to_integer()
+
+                %{"id" => id, "name" => name, "email" => email, "role" => role, "title" => title}
+              else
+                %{"name" => name, "email" => email, "role" => role, "title" => title}
+              end
+
+            %{acc | imported: acc.imported + 1, created: acc.created ++ [entry]}
+        end
+      end)
+
+    if not dry? and res.imported > 0 do
+      actor = case Auth.user() do %{"name" => n} -> to_string(n); _ -> "Admin" end
+      BoardEngine.log_activity(1, nil, actor, "csv_import", "Imported #{res.imported} member(s) from #{file.name}")
+    end
+
+    %{
+      "dryRun" => dry?,
+      "totalRows" => length(rows),
+      "imported" => res.imported,
+      "skipped" => res.skipped,
+      "created" => res.created,
+      "errors" => res.errors
+    }
+  end
+
+  @admin group: "Tasks & Audit",
+         type: "table",
+         title: "Tasks Directory",
+         description: "Searchable cross-column task inventory",
+         order: 1,
+         columns: ["code", "title", "priority", "story_points", "due_date"],
+         fields: %{
+           "project" => %{"type" => "select", "label" => "Project", "options" => ["SFL", "API", "MOB"]},
+           "priority" => %{"type" => "select", "label" => "Priority", "options" => ["urgent", "high", "medium", "low"]}
+         }
+  @route "/api/admin/tasks"
+  def list_admin_tasks(project \\ "SFL", priority \\ "") do
+    code = project |> to_string() |> String.trim() |> String.upcase()
+    proj = if code != "", do: Db.table("projects") |> Query.where("code", code) |> Query.first(), else: nil
+    q = Db.table("tasks") |> Query.order_by("id", "ASC")
+    q = if proj, do: Query.where(q, "project_id", to_int(proj["id"])), else: q
+    prio = priority |> to_string() |> String.trim() |> String.downcase()
+
+    q
+    |> Query.get()
+    |> Enum.filter(fn t -> prio == "" or String.downcase(to_string(t["priority"] || "")) == prio end)
+    |> Enum.map(fn t ->
+      %{
+        "id" => to_int(t["id"]),
+        "code" => to_string(t["code"]),
+        "title" => to_string(t["title"]),
+        "priority" => to_string(t["priority"]),
+        "story_points" => to_int(t["story_points"]),
+        "due_date" => t["due_date"]
+      }
+    end)
+  end
+
+  @admin group: "Tasks & Audit",
+         type: "import",
+         title: "Import Tasks CSV",
+         description: "Bulk import tasks into a project Ready column from CSV",
+         icon: "upload",
+         order: 2,
+         columns: ["title", "priority", "story_points", "due_date"],
+         submit_label: "Import Tasks CSV",
+         fields: %{
+           "project" => %{"type" => "select", "label" => "Target Project", "options" => ["SFL", "API", "MOB"]},
+           "dryRun" => %{"type" => "checkbox", "label" => "Dry run (validate only)", "default" => false}
+         }
+  @auth "admin_workspace"
+  @route "/api/admin/tasks/import", method: "POST"
+  def import_admin_tasks(file :: UploadedFile, project \\ "SFL", dryRun \\ false) do
+    dry? = truthy?(dryRun)
+    UploadedFile.validate!(file, max_bytes: 2_097_152, allowed_extensions: ["csv", "txt"], field: "file")
+    code = case project |> to_string() |> String.trim() |> String.upcase() do "" -> "SFL"; c -> c end
+    proj = Db.table("projects") |> Query.where("code", code) |> Query.first()
+    if is_nil(proj), do: raise(RpcError.new("Project '#{code}' not found.", 404))
+
+    cols = Db.table("columns") |> Query.where("project_id", to_int(proj["id"])) |> Query.order_by("position", "ASC") |> Query.get()
+    target_col = Enum.at(cols, 1) || List.first(cols)
+    if is_nil(target_col), do: raise(RpcError.new("Project '#{code}' has no columns.", 400))
+
+    rows = parse_admin_csv(UploadedFile.contents(file))
+    if rows == [], do: raise(RpcError.new("CSV file contained no data rows.", 422))
+
+    now = System.system_time(:second)
+    start_pos = Db.table("tasks") |> Query.where("column_id", to_int(target_col["id"])) |> Query.count()
+    reporter_id = case Auth.user() do %{"id" => id} -> to_int(id); _ -> nil end
+
+    res =
+      rows
+      |> Enum.with_index()
+      |> Enum.reduce(%{seq: to_int(proj["next_seq"]), pos: start_pos, imported: 0, skipped: 0, errors: [], created: []}, fn {r, idx}, acc ->
+        line = idx + 2
+        title = String.trim(to_string(r["title"] || ""))
+        prio = case String.downcase(String.trim(to_string(r["priority"] || "medium"))) do "" -> "medium"; p -> p end
+        pts = max(1, min(21, to_int(r["story_points"] || 3)))
+        due = case String.trim(to_string(r["due_date"] || "")) do "" -> nil; d -> d end
+
+        cond do
+          title == "" ->
+            %{acc | skipped: acc.skipped + 1, errors: acc.errors ++ [%{"row" => line, "reason" => "Title is required"}]}
+
+          prio not in ["urgent", "high", "medium", "low"] ->
+            %{acc | skipped: acc.skipped + 1, errors: acc.errors ++ [%{"row" => line, "reason" => "Invalid priority '#{prio}'"}]}
+
+          true ->
+            task_code = "#{code}-#{acc.seq}"
+
+            if not dry? do
+              Db.table("tasks")
+              |> Query.insert_get_id(%{
+                "project_id" => to_int(proj["id"]),
+                "column_id" => to_int(target_col["id"]),
+                "sprint_id" => nil,
+                "code" => task_code,
+                "title" => title,
+                "description" => "",
+                "priority" => prio,
+                "type" => "feature",
+                "story_points" => pts,
+                "assignee_id" => nil,
+                "reporter_id" => reporter_id,
+                "due_date" => due,
+                "labels" => "csv-import",
+                "position" => acc.pos,
+                "checklist_json" => "[]",
+                "created_at" => now,
+                "updated_at" => now
+              })
+            end
+
+            entry = %{"code" => task_code, "title" => title, "priority" => prio, "story_points" => pts, "due_date" => due}
+            %{acc | seq: acc.seq + 1, pos: acc.pos + 1, imported: acc.imported + 1, created: acc.created ++ [entry]}
+        end
+      end)
+
+    if not dry? and res.imported > 0 do
+      Db.table("projects") |> Query.where("id", to_int(proj["id"])) |> Query.update(%{"next_seq" => res.seq})
+      actor = case Auth.user() do %{"name" => n} -> to_string(n); _ -> "Admin" end
+      BoardEngine.log_activity(to_int(proj["id"]), nil, actor, "csv_import", "Imported #{res.imported} task(s) into #{code}")
+    end
+
+    %{
+      "project" => code,
+      "dryRun" => dry?,
+      "totalRows" => length(rows),
+      "imported" => res.imported,
+      "skipped" => res.skipped,
+      "created" => res.created,
+      "errors" => res.errors
+    }
+  end
+
+  @admin group: "Tasks & Audit",
+         type: "log",
+         title: "Workspace Audit Log",
+         description: "Chronological stream of board, queue, and admin activity",
+         order: 3,
+         fields: %{"limit" => %{"label" => "Max Entries", "min" => 5, "max" => 200}}
+  @route "/api/admin/audit"
+  def admin_activity_log(limit \\ 30) do
+    lim = max(1, min(200, to_int(limit)))
+
+    Db.table("activities")
+    |> Query.order_by("id", "DESC")
+    |> Query.limit(lim)
+    |> Query.get()
+    |> Enum.map(fn r ->
+      ts = to_int(r["created_at"])
+
+      %{
+        "id" => to_int(r["id"]),
+        "actor" => to_string(r["actor_name"] || "System"),
+        "action" => to_string(r["action"] || ""),
+        "summary" => to_string(r["summary"] || ""),
+        "created_at" => if(ts > 0, do: ts |> DateTime.from_unix!() |> Calendar.strftime("%Y-%m-%d %H:%M:%S"), else: "")
+      }
+    end)
+  end
+
+  @admin group: "Operations",
+         type: "detail",
+         title: "Workspace Diagnostics",
+         description: "Runtime environment, database driver, and queue summary",
+         order: 1
+  def admin_workspace_info do
+    Queue.ensure_tables()
+
+    %{
+      "application" => "SprintFlow Kanban",
+      "elixir_version" => System.version(),
+      "db_driver" => Db.driver(),
+      "projects" => Db.table("projects") |> Query.count(),
+      "sprints" => Db.table("sprints") |> Query.count(),
+      "tasks" => Db.table("tasks") |> Query.count(),
+      "users" => Db.table("users") |> Query.count(),
+      "activities" => Db.table("activities") |> Query.count(),
+      "queue_stats" => Queue.stats()
+    }
+  end
+
+  @admin group: "Operations",
+         type: "action",
+         title: "Run Overdue Task Audit",
+         description: "Scan all projects for overdue tasks and write an audit log entry",
+         order: 2,
+         submit_label: "Run Audit Now"
+  @route "/api/admin/ops/overdue-audit", method: "POST"
+  def admin_run_overdue_audit do
+    today = Date.utc_today() |> Date.to_iso8601()
+    overdue = Db.table("tasks") |> Query.where("due_date", "<", today) |> Query.count()
+    actor = case Auth.user() do %{"name" => n} -> to_string(n); _ -> "Admin Console" end
+    BoardEngine.log_activity(1, nil, actor, "overdue_audit", "Manual admin audit found #{overdue} overdue task(s)")
+    %{"ok" => true, "date" => today, "overdueTasks" => overdue}
+  end
+
+  @admin group: "Operations",
+         type: "action",
+         title: "Prune Live Event Cursors",
+         description: "Delete expired realtime live() cursor records older than the retention window",
+         order: 3,
+         confirm: "Prune expired realtime live() cursor events now?",
+         danger: true,
+         submit_label: "Prune Live Events",
+         fields: %{"olderThanSeconds" => %{"label" => "Older Than (seconds)", "min" => 0}}
+  @auth "admin_workspace"
+  def admin_prune_live_events(olderThanSeconds \\ 3600) do
+    secs = max(0, to_int(olderThanSeconds))
+    pruned = Live.prune(secs)
+    %{"ok" => true, "pruned" => pruned, "olderThanSeconds" => secs}
+  end
+
+  defp parse_admin_csv(content) do
+    clean = String.replace_prefix(to_string(content || ""), <<0xEF, 0xBB, 0xBF>>, "")
+    lines = String.split(clean, ~r/\r?\n/, trim: true)
+
+    case lines do
+      [] ->
+        []
+
+      [hdr_line | data_lines] ->
+        headers = hdr_line |> parse_csv_row() |> Enum.map(&(&1 |> String.trim() |> String.downcase()))
+
+        Enum.flat_map(data_lines, fn line ->
+          cols = parse_csv_row(line)
+
+          assoc =
+            headers
+            |> Enum.with_index()
+            |> Enum.reduce(%{}, fn {h, i}, acc ->
+              if h == "", do: acc, else: Map.put(acc, h, String.trim(Enum.at(cols, i, "")))
+            end)
+
+          if Enum.any?(Map.values(assoc), &(&1 != "")), do: [assoc], else: []
+        end)
+    end
+  end
+
+  defp parse_csv_row(line), do: do_parse_csv(line, false, "", [])
+
+  defp do_parse_csv("", _q, cur, acc), do: Enum.reverse([cur | acc])
+  defp do_parse_csv(<<"\"\"", rest::binary>>, true, cur, acc), do: do_parse_csv(rest, true, cur <> "\"", acc)
+  defp do_parse_csv(<<"\"", rest::binary>>, q, cur, acc), do: do_parse_csv(rest, not q, cur, acc)
+  defp do_parse_csv(<<",", rest::binary>>, false, cur, acc), do: do_parse_csv(rest, false, "", [cur | acc])
+  defp do_parse_csv(<<ch::utf8, rest::binary>>, q, cur, acc), do: do_parse_csv(rest, q, cur <> <<ch::utf8>>, acc)
+
+  defp valid_email?(s), do: Regex.match?(~r/^[^@\s]+@[^@\s]+\.[^@\s]+\z/, s)
+  defp truthy?(v), do: v in [true, "true", "1", 1, "on", "yes"]
+
+  defp to_int(v) when is_integer(v), do: v
+  defp to_int(v) when is_binary(v) do
+    case Integer.parse(String.trim(v)) do
+      {n, _} -> n
+      :error -> 0
+    end
+  end
+  defp to_int(_), do: 0
+end

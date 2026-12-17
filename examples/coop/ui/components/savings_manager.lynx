@@ -1,0 +1,387 @@
+defmodule Coop.Ui.Components.SavingsManager do
+  alias Coop.Ui.Actions.Auth
+  alias Coop.Ui.Data.Store
+
+  defp savings_result(m, res) do
+    if res["ok"], do: Map.put(res, "data", Store.get_savings_page_data(m["id"])), else: res
+  end
+
+  def savings_deposit(target_member_id :: integer, account_type :: string, amount :: float, note :: string) do
+    case Auth.require_active_member() do
+      nil -> %{"ok" => false, "error" => "Sign in required."}
+      m -> savings_result(m, Store.deposit_savings(m["id"], target_member_id, account_type, amount, note))
+    end
+  end
+
+  def savings_withdraw(account_type :: string, amount :: float, note :: string) do
+    case Auth.require_active_member() do
+      nil -> %{"ok" => false, "error" => "Sign in required."}
+      m -> savings_result(m, Store.withdraw_savings(m["id"], account_type, amount, note))
+    end
+  end
+
+  def savings_transfer(from_account :: string, to_account :: string, amount :: float) do
+    case Auth.require_active_member() do
+      nil -> %{"ok" => false, "error" => "Sign in required."}
+      m -> savings_result(m, Store.transfer_savings(m["id"], from_account, to_account, amount))
+    end
+  end
+
+  def savings_post_dividends(savings_pct :: float, cbu_pct :: float) do
+    case Auth.require_active_member() do
+      nil -> %{"ok" => false, "error" => "Sign in required."}
+      m -> savings_result(m, Store.distribute_dividends(m["id"], savings_pct, cbu_pct))
+    end
+  end
+
+  def SavingsManager(initial) do
+    data = state(initial)
+    tab = state("deposit")
+    target_member_id = state(initial["member"]["id"])
+    dep_account = state("regular_savings")
+    dep_amount = state("2000")
+    dep_note = state("")
+    wdr_account = state("regular_savings")
+    wdr_amount = state("1000")
+    wdr_note = state("")
+    tr_from = state("regular_savings")
+    tr_to = state("share_capital")
+    tr_amount = state("1500")
+    div_savings_rate = state("1.5")
+    div_cbu_rate = state("4")
+    busy = state(false)
+    feedback = state("")
+    feedback_tone = state("info")
+
+    can_admin = initial["member"]["isEmployee"] or initial["member"]["isDirector"]
+
+    <div style={%{"display" => "flex", "flex-direction" => "column", "gap" => "20px"}}>
+      <div class="grid grid-3">
+        <div class="stat-card">
+          <span class="stat-label">Share Capital (CBU)</span>
+          <span class="stat-value">
+            ₱{case number_format(data["member"]["shareCapital"], 3) do
+              fv ->
+                cond do
+                  String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                  String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                  String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                  true -> fv
+                end
+            end}
+          </span>
+          <span class="stat-note">Determines maximum loan borrowing capacity</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Regular Savings</span>
+          <span class="stat-value">
+            ₱{case number_format(data["member"]["regularSavings"], 3) do
+              fv ->
+                cond do
+                  String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                  String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                  String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                  true -> fv
+                end
+            end}
+          </span>
+          <span class="stat-note">Withdrawable &amp; usable for Store / Loan payments</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Time Deposit</span>
+          <span class="stat-value">
+            ₱{case number_format(data["member"]["timeDeposit"], 3) do
+              fv ->
+                cond do
+                  String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                  String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                  String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                  true -> fv
+                end
+            end}
+          </span>
+          <span class="stat-note">Higher-yield locked cooperative savings</span>
+        </div>
+      </div>
+
+      {if feedback != "" do
+        <div class={["alert", "alert-" <> feedback_tone]}>{feedback}</div>
+      else
+        nil
+      end}
+
+      <div class="card">
+        <div class="tabs" style={%{"margin-bottom" => "16px"}}>
+          <button type="button" class={["tab-btn", if(tab == "deposit", do: "active")]} onClick={fn -> tab = "deposit" end}>Deposit Funds</button>
+          <button type="button" class={["tab-btn", if(tab == "withdraw", do: "active")]} onClick={fn -> tab = "withdraw" end}>Withdraw Funds</button>
+          <button type="button" class={["tab-btn", if(tab == "transfer", do: "active")]} onClick={fn -> tab = "transfer" end}>Transfer Accounts</button>
+          {if can_admin do
+            <button type="button" class={["tab-btn", if(tab == "dividends", do: "active")]} onClick={fn -> tab = "dividends" end}>Post Interest &amp; Dividends</button>
+          else
+            nil
+          end}
+        </div>
+
+        {cond do
+          tab == "deposit" ->
+            <form
+              class="form-grid"
+              onSubmit={fn evt ->
+                evt.preventDefault()
+                busy = true
+                res = savings_deposit(target_member_id, dep_account, parseFloat(dep_amount) || 0, dep_note)
+                busy = false
+
+                if res["ok"] do
+                  dep_note = ""
+                  feedback_tone = "success"
+                  feedback = "Deposit recorded successfully."
+                  data = res["data"]
+                else
+                  feedback = res["error"] || "Deposit failed."
+                  feedback_tone = "danger"
+                end
+              end}
+            >
+              {if can_admin do
+                <div class="field">
+                  <label for="dep-member">Member Account (Teller)</label>
+                  <select id="dep-member" value={to_string(target_member_id)} onChange={fn evt -> target_member_id = parseInt(evt.target.value, 10) || 1 end}>
+                    {Enum.map(data["allMembers"], fn mem ->
+                      <option key={mem["id"]} value={to_string(mem["id"])}>{mem["name"]} ({mem["memberCode"]})</option>
+                    end)}
+                  </select>
+                </div>
+              else
+                nil
+              end}
+              <div class="field">
+                <label for="dep-acct">Target Account</label>
+                <select id="dep-acct" value={dep_account} onChange={fn evt -> dep_account = evt.target.value end}>
+                  <option value="regular_savings">Regular Savings</option>
+                  <option value="share_capital">Share Capital (CBU)</option>
+                  <option value="time_deposit">Time Deposit</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="dep-amt">Amount (₱)</label>
+                <input id="dep-amt" type="number" min="100" step="100" value={dep_amount} onInput={fn evt -> dep_amount = evt.target.value end} required />
+              </div>
+              <div class="field">
+                <label for="dep-note">Reference / Note</label>
+                <input id="dep-note" value={dep_note} onInput={fn evt -> dep_note = evt.target.value end} placeholder="Payroll deduction / Cash deposit" />
+              </div>
+              <div class="field full">
+                <button class="btn btn-primary" type="submit" disabled={busy}>Record Deposit</button>
+              </div>
+            </form>
+
+          tab == "withdraw" ->
+            <form
+              class="form-grid"
+              onSubmit={fn evt ->
+                evt.preventDefault()
+                busy = true
+                res = savings_withdraw(wdr_account, parseFloat(wdr_amount) || 0, wdr_note)
+                busy = false
+
+                if res["ok"] do
+                  wdr_note = ""
+                  feedback_tone = "success"
+                  feedback = "Withdrawal processed."
+                  data = res["data"]
+                else
+                  feedback = res["error"] || "Withdrawal failed."
+                  feedback_tone = "danger"
+                end
+              end}
+            >
+              <div class="field">
+                <label for="wdr-acct">Source Account</label>
+                <select id="wdr-acct" value={wdr_account} onChange={fn evt -> wdr_account = evt.target.value end}>
+                  <option value="regular_savings">
+                    Regular Savings (₱{case number_format(data["member"]["regularSavings"], 3) do
+                      fv ->
+                        cond do
+                          String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                          String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                          String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                          true -> fv
+                        end
+                    end})
+                  </option>
+                  <option value="time_deposit">
+                    Time Deposit (₱{case number_format(data["member"]["timeDeposit"], 3) do
+                      fv ->
+                        cond do
+                          String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                          String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                          String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                          true -> fv
+                        end
+                    end})
+                  </option>
+                  <option value="share_capital">Share Capital (min ₱1,000 retained)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="wdr-amt">Amount (₱)</label>
+                <input id="wdr-amt" type="number" min="100" step="100" value={wdr_amount} onInput={fn evt -> wdr_amount = evt.target.value end} required />
+              </div>
+              <div class="field full">
+                <label for="wdr-note">Purpose / Note</label>
+                <input id="wdr-note" value={wdr_note} onInput={fn evt -> wdr_note = evt.target.value end} placeholder="Personal withdrawal" />
+              </div>
+              <div class="field full">
+                <button class="btn btn-primary" type="submit" disabled={busy}>Process Withdrawal</button>
+              </div>
+            </form>
+
+          tab == "transfer" ->
+            <form
+              class="form-grid"
+              onSubmit={fn evt ->
+                evt.preventDefault()
+                busy = true
+                res = savings_transfer(tr_from, tr_to, parseFloat(tr_amount) || 0)
+                busy = false
+
+                if res["ok"] do
+                  feedback_tone = "success"
+                  feedback = "Internal account transfer completed."
+                  data = res["data"]
+                else
+                  feedback = res["error"] || "Transfer failed."
+                  feedback_tone = "danger"
+                end
+              end}
+            >
+              <div class="field">
+                <label for="tr-from">From Account</label>
+                <select id="tr-from" value={tr_from} onChange={fn evt -> tr_from = evt.target.value end}>
+                  <option value="regular_savings">Regular Savings</option>
+                  <option value="time_deposit">Time Deposit</option>
+                  <option value="share_capital">Share Capital (CBU)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="tr-to">To Account</label>
+                <select id="tr-to" value={tr_to} onChange={fn evt -> tr_to = evt.target.value end}>
+                  <option value="share_capital">Share Capital (CBU)</option>
+                  <option value="regular_savings">Regular Savings</option>
+                  <option value="time_deposit">Time Deposit</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="tr-amt">Transfer Amount (₱)</label>
+                <input id="tr-amt" type="number" min="100" step="100" value={tr_amount} onInput={fn evt -> tr_amount = evt.target.value end} required />
+              </div>
+              <div class="field full">
+                <button class="btn btn-primary" type="submit" disabled={busy}>Transfer Funds</button>
+              </div>
+            </form>
+
+          true ->
+            <form
+              class="form-grid"
+              onSubmit={fn evt ->
+                evt.preventDefault()
+                busy = true
+                res = savings_post_dividends(parseFloat(div_savings_rate) || 0, parseFloat(div_cbu_rate) || 0)
+                busy = false
+
+                if res["ok"] do
+                  posted_fmt =
+                    case number_format(res["totalPosted"] || 0, 3) do
+                      fv ->
+                        cond do
+                          String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                          String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                          String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                          true -> fv
+                        end
+                    end
+
+                  feedback_tone = "success"
+                  feedback = "Posted ₱" <> posted_fmt <> " in member interest & dividends."
+                  data = res["data"]
+                else
+                  feedback = res["error"] || "Dividend posting failed."
+                  feedback_tone = "danger"
+                end
+              end}
+            >
+              <div class="field">
+                <label for="div-sav">Regular Savings Interest Rate (%)</label>
+                <input id="div-sav" type="number" step="0.1" min="0" value={div_savings_rate} onInput={fn evt -> div_savings_rate = evt.target.value end} required />
+              </div>
+              <div class="field">
+                <label for="div-cbu">Share Capital Dividend Rate (%)</label>
+                <input id="div-cbu" type="number" step="0.1" min="0" value={div_cbu_rate} onInput={fn evt -> div_cbu_rate = evt.target.value end} required />
+              </div>
+              <div class="field full">
+                <button class="btn btn-primary" type="submit" disabled={busy}>Credit Interest &amp; Dividends to All Active Members</button>
+              </div>
+            </form>
+        end}
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Recent Savings &amp; CBU Ledger</h2>
+          <a class="btn btn-sm" href="/balances">Full Balance View</a>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Ref</th>
+                <th>Account</th>
+                <th>Type</th>
+                <th>Note</th>
+                <th class="num">Amount</th>
+                <th class="num">Balance</th>
+              </tr>
+            </thead>
+            <tbody>
+              {Enum.map(data["transactions"], fn txn ->
+                <tr key={txn["id"]}>
+                  <td class="mono">{String.slice(to_string(txn["createdAt"] || ""), 0, 10)}</td>
+                  <td class="mono">{txn["reference"]}</td>
+                  <td><span class="badge">{txn["accountType"]}</span></td>
+                  <td>{txn["txnType"]}</td>
+                  <td>{txn["note"]}</td>
+                  <td class="num">
+                    ₱{case number_format(txn["amount"], 3) do
+                      fv ->
+                        cond do
+                          String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                          String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                          String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                          true -> fv
+                        end
+                    end}
+                  </td>
+                  <td class="num">
+                    <strong>
+                      ₱{case number_format(txn["balanceAfter"], 3) do
+                        fv ->
+                          cond do
+                            String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                            String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                            String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                            true -> fv
+                          end
+                      end}
+                    </strong>
+                  </td>
+                </tr>
+              end)}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  end
+end

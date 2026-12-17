@@ -1,0 +1,67 @@
+defmodule Forum.Ui.Pages.Tags do
+  alias Lyn.Page
+  alias Forum.App.{Auth, Db, Forum}
+
+  def Tags(sort :: string \\ "popular") do
+    tags = Forum.all_tags(Auth.current_user())
+
+    tags =
+      case sort do
+        "name" -> Enum.sort_by(tags, & &1["name"])
+        "trending" -> Enum.sort_by(tags, &(-&1["recent"]))
+        _ -> tags
+      end
+
+    max_cnt = tags |> Enum.map(& &1["count"]) |> Enum.reduce(1, &max/2)
+    Page.title("Tags · Agora")
+
+    <div class="content-wide">
+      <div class="page-head">
+        <h1>Tags</h1>
+        <nav class="tabs small">
+          {Enum.map([{"popular", "Popular"}, {"trending", "Trending"}, {"name", "A–Z"}], fn {sk, slabel} ->
+            <a class={["tab", if(sort == sk, do: "on")]} href={"/tags?sort=" <> sk}>{slabel}</a>
+          end)}
+        </nav>
+      </div>
+      <div class="tag-grid">
+        {Enum.map(tags, fn t ->
+          w = round(30 + 70 * t["count"] / max_cnt)
+
+          <a class="tag-card" href={"/tag/" <> URI.encode_www_form(t["name"])} style={%{"--w" => "#{w}%"}}>
+            <span class="tag">#{t["name"]}</span>
+            <span class="muted small">{t["description"]}</span>
+            <span class="tag-card-meter"></span>
+            <span class="small">{t["count"]} threads · {t["recent"]} this fortnight</span>
+          </a>
+        end)}
+      </div>
+    </div>
+  end
+
+  @route "/tag/{name}"
+  def TagPage(name :: string, sort :: string \\ "hot", filter :: string \\ "", page :: integer \\ 1) do
+    viewer = Auth.current_user()
+    description = Db.val("SELECT description FROM tags WHERE name = ?", [name])
+    if is_nil(description), do: Page.not_found()
+    page = max(1, page)
+    feed = Forum.thread_feed(viewer, %{tag: name, sort: sort, filter: filter, page: page, pinFirst: false})
+    Page.title("#" <> name <> " · Agora")
+
+    <div class="with-sidebar">
+      <div class="content">
+        <div class="page-head">
+          <h1><span class="tag tag-lg">#{name}</span></h1>
+          <span class="muted">
+            {if description != "", do: description <> " · ", else: ""}{feed["total"]} threads ·{" "}
+            <a href={"/search?q=tag:" <> URI.encode_www_form(name)}>search within</a>
+          </span>
+        </div>
+        <FeedTabs base={"/tag/" <> URI.encode_www_form(name)} sort={sort} filter={filter} signed_in={viewer != nil} />
+        <ThreadList threads={feed["threads"]} />
+        <Pagination page={page} pages={feed["pages"]} base={"/tag/" <> URI.encode_www_form(name) <> "?sort=" <> sort} />
+      </div>
+      <ForumSidebar viewer={viewer} />
+    </div>
+  end
+end

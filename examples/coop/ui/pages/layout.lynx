@@ -1,0 +1,9 @@
+defmodule Coop.Ui.Pages.Layout do
+  alias Lyn.Page
+
+  def Layout(children \\ nil) do
+    Page.head("<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">")
+    Page.head("<link rel=\"stylesheet\" href=\"/style.css\">")
+    <>{children}</>
+  end
+end

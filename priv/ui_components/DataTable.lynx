@@ -1,0 +1,62 @@
+def DataTable(rows, columns, per_page \\ 15, title \\ "", search_placeholder \\ "Search...") do
+  query = state("")
+  sort_col = state("")
+  sort_dir = state("asc")
+  page = state(1)
+  selected = state([])
+
+  needle = query |> String.trim() |> String.downcase()
+  filtered = Enum.filter(rows, fn row ->
+    needle == "" or Enum.any?(columns, fn c ->
+      val = to_string(row[c["key"]] || "") |> String.downcase()
+      String.contains?(val, needle)
+    end)
+  end)
+
+  sorted = if sort_col != "", do: Enum.sort_by(filtered, fn r -> to_string(r[sort_col] || "") end, sort_dir), else: filtered
+  total = Enum.count(sorted)
+  last_page = max(1, div(total + per_page - 1, per_page))
+  slice = Enum.slice(sorted, (page - 1) * per_page, per_page)
+
+  <section class="lyn-datatable">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+      {if title != "", do: <h3>{title} ({total})</h3>, else: <span>{total} rows</span>}
+      <input value={query} placeholder={search_placeholder} onInput={fn e -> query = e.target.value; page = 1 end} />
+    </div>
+    <table style="width:100%;border-collapse:collapse">
+      <thead>
+        <tr>
+          {Enum.map(columns, fn col ->
+            <th key={col["key"]} style="cursor:pointer;text-align:left;padding:8px;border-bottom:2px solid #cbd5e1"
+                onClick={fn ->
+                  if sort_col == col["key"] do
+                    sort_dir = if sort_dir == "asc", do: "desc", else: "asc"
+                  else
+                    sort_col = col["key"]
+                    sort_dir = "asc"
+                  end
+                end}>
+              {col["label"]} {if sort_col == col["key"], do: (if sort_dir == "asc", do: "▲", else: "▼"), else: ""}
+            </th>
+          end)}
+        </tr>
+      </thead>
+      <tbody>
+        {Enum.map(slice, fn row ->
+          <tr key={row["id"] || row[hd(columns)["key"]]}>
+            {Enum.map(columns, fn col ->
+              <td key={col["key"]} style="padding:8px;border-bottom:1px solid #e2e8f0">{row[col["key"]]}</td>
+            end)}
+          </tr>
+        end)}
+      </tbody>
+    </table>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px">
+      <span>Page {page} of {last_page}</span>
+      <div>
+        <button disabled={page <= 1} onClick={fn -> page = max(1, page - 1) end}>Prev</button>
+        <button disabled={page >= last_page} onClick={fn -> page = min(last_page, page + 1) end}>Next</button>
+      </div>
+    </div>
+  </section>
+end

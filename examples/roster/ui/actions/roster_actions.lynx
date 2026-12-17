@@ -1,0 +1,1160 @@
+defmodule Roster.Ui.Actions.RosterActions do
+  alias Lyn.{Auth, Db, Queue}
+  alias Lyn.Auth.Session
+  alias Lyn.Db.{Model, ModelQuery, Query}
+  alias Lyn.Validation.Validator
+  alias Roster.App.{Department, Employee, Scheduler}
+
+  def current_persona do
+    case Auth.user() do
+      %{} = u -> u
+      _ -> nil
+    end
+  end
+
+  def demo_accounts do
+    Employee.query()
+    |> ModelQuery.where("active", 1)
+    |> ModelQuery.order_by("id", "ASC")
+    |> ModelQuery.get()
+    |> Enum.map(&Model.to_map/1)
+  end
+
+  def switch_persona(employee_id) do
+    eid = to_int(employee_id)
+    emp = Db.table("employees") |> Query.where("id", eid) |> Query.first()
+    if is_nil(emp), do: raise(RuntimeError, "Employee account not found.")
+
+    id = to_int(emp["id"])
+    Session.put("roster_uid", id)
+    Session.put("_lyn_auth_id", id)
+    Session.forget("roster_signed_out")
+    Auth.clear_cache()
+    Map.delete(emp, "password_hash")
+  end
+
+  def sign_in_employee(email, password) do
+    clean =
+      Validator.validate!(
+        %{"email" => String.trim(to_string(email || "")), "password" => to_string(password || "")},
+        %{"email" => "required|email", "password" => "required|min:4"}
+      )
+
+    emp = Db.table("employees") |> Query.where("email", String.downcase(clean["email"])) |> Query.first()
+
+    if is_nil(emp) or not Auth.verify(clean["password"], to_string(emp["password_hash"] || "")) do
+      raise RuntimeError, "Invalid email or password (demo password is demo1234)."
+    end
+
+    switch_persona(to_int(emp["id"]))
+  end
+
+  def sign_out_employee do
+    Session.forget("roster_uid")
+    Session.forget("_lyn_auth_id")
+    Session.put("roster_signed_out", true)
+    Auth.clear_cache()
+    true
+  end
+
+  def pending_approvals_count do
+    (Db.table("swap_requests") |> Query.where("status", "pending") |> Query.count()) +
+      (Db.table("time_off") |> Query.where("status", "pending") |> Query.count())
+  end
+
+  def require_manager do
+    u = current_persona()
+    if is_nil(u), do: raise(RuntimeError, "Please sign in first.")
+
+    if not Auth.can?("manage_roster") do
+      raise RuntimeError, "Manager or Lead role required for this action."
+    end
+
+    u
+  end
+
+  def list_week_roster(week \\ "") do
+    monday = Scheduler.monday_of(to_string(week || ""))
+    sunday = monday |> Date.from_iso8601!() |> Date.add(6) |> Date.to_iso8601()
+    days = Scheduler.week_days(monday)
+
+    departments =
+      Department.query()
+      |> ModelQuery.order_by("id", "ASC")
+      |> ModelQuery.get()
+      |> Enum.map(&Model.to_map/1)
+
+    dept_by_id = Map.new(departments, &{to_int(&1["id"]), &1})
+
+    employees =
+      Employee.query()
+      |> ModelQuery.where("active", 1)
+      |> ModelQuery.order_by("department_id", "ASC")
+      |> ModelQuery.order_by("name", "ASC")
+      |> ModelQuery.get()
+      |> Enum.map(&Model.to_map/1)
+
+    shifts =
+      Db.table("shifts")
+      |> Query.where("work_date", ">=", monday)
+      |> Query.where("work_date", "<=", sunday)
+      |> Query.order_by("work_date", "ASC")
+      |> Query.order_by("start_time", "ASC")
+      |> Query.get()
+
+    approved_off =
+      Db.table("time_off")
+      |> Query.where("status", "approved")
+      |> Query.where("start_date", "<=", sunday)
+      |> Query.where("end_date", ">=", monday)
+      |> Query.get()
+
+    off_by_emp_date =
+      Enum.reduce(approved_off, %{}, fn off, acc ->
+        eid = to_int(off["employee_id"])
+        type_up = off["type"] |> to_string() |> String.upcase()
+
+        Enum.reduce(days, acc, fn d, a ->
+          if d["date"] >= off["start_date"] and d["date"] <= off["end_date"] do
+            Map.update(a, eid, %{d["date"] => type_up}, &Map.put(&1, d["date"], type_up))
+          else
+            a
+          end
+        end)
+      end)
+
+    init_open = Map.new(days, &{&1["date"], []})
+
+    shift_acc = %{
+      emp_shifts: %{},
+      open_by_date: init_open,
+      daily_assigned: %{},
+      daily_open: %{},
+      total_assigned: 0,
+      total_open: 0,
+      total_draft: 0,
+      total_published: 0
+    }
+
+    s_agg =
+      Enum.reduce(shifts, shift_acc, fn s, acc ->
+        dept_id = to_int(s["department_id"])
+        dept = Map.get(dept_by_id, dept_id, %{"code" => "GEN", "name" => "General", "color" => "#64748b"})
+        hours = Scheduler.paid_hours(to_string(s["start_time"]), to_string(s["end_time"]), to_int(s["break_mins"]))
+        wd = to_string(s["work_date"])
+
+        item = %{
+          "id" => to_int(s["id"]),
+          "employee_id" => if(s["employee_id"] != nil, do: to_int(s["employee_id"]), else: 0),
+          "department_id" => dept_id,
+          "dept_code" => to_string(dept["code"]),
+          "dept_name" => to_string(dept["name"]),
+          "dept_color" => to_string(dept["color"]),
+          "work_date" => wd,
+          "start_time" => to_string(s["start_time"]),
+          "end_time" => to_string(s["end_time"]),
+          "break_mins" => to_int(s["break_mins"]),
+          "hours" => clean_num(hours),
+          "shift_type" => to_string(s["shift_type"]),
+          "status" => to_string(s["status"]),
+          "notes" => to_string(s["notes"] || "")
+        }
+
+        acc =
+          case s["status"] do
+            "draft" -> %{acc | total_draft: acc.total_draft + 1}
+            "published" -> %{acc | total_published: acc.total_published + 1}
+            _ -> acc
+          end
+
+        if is_nil(s["employee_id"]) do
+          %{
+            acc
+            | total_open: acc.total_open + 1,
+              open_by_date: Map.update(acc.open_by_date, wd, [item], &(&1 ++ [item])),
+              daily_open: Map.update(acc.daily_open, wd, 1, &(&1 + 1))
+          }
+        else
+          eid = to_int(s["employee_id"])
+
+          emp_by_date =
+            acc.emp_shifts
+            |> Map.get(eid, %{})
+            |> Map.update(wd, [item], &(&1 ++ [item]))
+
+          %{
+            acc
+            | total_assigned: acc.total_assigned + 1,
+              emp_shifts: Map.put(acc.emp_shifts, eid, emp_by_date),
+              daily_assigned: Map.update(acc.daily_assigned, wd, 1, &(&1 + 1))
+          }
+        end
+      end)
+
+    {emp_rows, total_hours, total_overtime, total_cost} =
+      Enum.reduce(employees, {[], 0.0, 0.0, 0.0}, fn e, {rows, th, tot, tc} ->
+        eid = to_int(e["id"])
+        dept = Map.get(dept_by_id, to_int(e["department_id"]), %{"code" => "GEN", "name" => "General", "color" => "#64748b"})
+        emp_dates = Map.get(s_agg.emp_shifts, eid, %{})
+
+        {by_date, raw_hrs} =
+          Enum.reduce(days, {%{}, 0.0}, fn d, {bd, h_acc} ->
+            list = Map.get(emp_dates, d["date"], [])
+            day_h = Enum.reduce(list, 0.0, &(&2 + to_float(&1["hours"])))
+            {Map.put(bd, d["date"], list), h_acc + day_h}
+          end)
+
+        hrs = Float.round(raw_hrs, 1)
+        cap = to_float(e["max_hours_week"])
+        reg = min(hrs, cap)
+        ot = max(0.0, Float.round(hrs - cap, 1))
+        rate = to_float(e["hourly_rate"])
+        cost = Float.round(reg * rate + ot * rate * Scheduler.overtime_multiplier(), 2)
+        util_pct = if cap > 0, do: round(hrs / cap * 100), else: 0
+
+        row = %{
+          "id" => eid,
+          "name" => to_string(e["name"]),
+          "email" => to_string(e["email"]),
+          "role" => to_string(e["role"]),
+          "title" => to_string(e["title"]),
+          "department_id" => to_int(e["department_id"]),
+          "dept_code" => to_string(dept["code"]),
+          "dept_name" => to_string(dept["name"]),
+          "dept_color" => to_string(dept["color"]),
+          "hourly_rate" => rate,
+          "max_hours_week" => to_int(e["max_hours_week"]),
+          "skills" => to_string(e["skills"] || ""),
+          "week_hours" => clean_num(hrs),
+          "overtime_hours" => clean_num(ot),
+          "week_cost" => cost,
+          "util_pct" => util_pct,
+          "shifts" => by_date,
+          "off" => Map.get(off_by_emp_date, eid, %{})
+        }
+
+        {rows ++ [row], th + hrs, tot + ot, tc + cost}
+      end)
+
+    target_per_day = Enum.reduce(departments, 0, &(&2 + to_int(&1["min_daily_staff"])))
+
+    coverage =
+      Enum.map(days, fn d ->
+        a = Map.get(s_agg.daily_assigned, d["date"], 0)
+        o = Map.get(s_agg.daily_open, d["date"], 0)
+
+        %{
+          "date" => d["date"],
+          "assigned" => a,
+          "open" => o,
+          "target" => target_per_day,
+          "shortfall" => max(0, target_per_day - a)
+        }
+      end)
+
+    %{
+      "week" => monday,
+      "year" => String.slice(monday, 0, 4) |> String.to_integer(),
+      "prevWeek" => Scheduler.shift_week(monday, -1),
+      "nextWeek" => Scheduler.shift_week(monday, 1),
+      "weekLabel" => Scheduler.week_range_label(monday),
+      "days" => days,
+      "departments" => departments,
+      "employees" => emp_rows,
+      "openShifts" => s_agg.open_by_date,
+      "coverage" => coverage,
+      "summary" => %{
+        "assigned" => s_agg.total_assigned,
+        "open" => s_agg.total_open,
+        "draft" => s_agg.total_draft,
+        "published" => s_agg.total_published,
+        "hours" => clean_num(Float.round(total_hours, 1)),
+        "overtime" => clean_num(Float.round(total_overtime, 1)),
+        "cost" => Float.round(total_cost, 2)
+      }
+    }
+  end
+
+  def preview_shift_conflicts(employee_id, work_date, start_time, end_time, break_mins \\ 30, ignore_shift_id \\ 0) do
+    eid = to_int(employee_id)
+    wd = to_string(work_date || "")
+    st = to_string(start_time || "")
+    en = to_string(end_time || "")
+    brk = to_int(break_mins)
+    ign = to_int(ignore_shift_id)
+    hrs = clean_num(Scheduler.paid_hours(st, en, brk))
+
+    if eid <= 0 or not Regex.match?(~r/^\d{4}-\d{2}-\d{2}\z/, wd) do
+      %{"hard" => [], "warnings" => [], "hours" => hrs}
+    else
+      Scheduler.check_conflicts(eid, wd, st, en, brk, if(ign > 0, do: ign, else: nil))
+      |> Map.put("hours", hrs)
+    end
+  end
+
+  def save_shift(id, employee_id, department_id, work_date, start_time, end_time, break_mins, shift_type, status, notes) do
+    actor = require_manager()
+    sid = to_int(id)
+    eid = to_int(employee_id)
+    did = to_int(department_id)
+    brk = to_int(break_mins)
+
+    clean =
+      Validator.validate!(
+        %{
+          "department_id" => did,
+          "work_date" => String.trim(to_string(work_date || "")),
+          "start_time" => String.trim(to_string(start_time || "")),
+          "end_time" => String.trim(to_string(end_time || "")),
+          "break_mins" => brk,
+          "shift_type" => to_string(shift_type || ""),
+          "status" => to_string(status || "")
+        },
+        %{
+          "department_id" => "required|integer|min:1",
+          "work_date" => "required|regex:/^\\d{4}-\\d{2}-\\d{2}$/",
+          "start_time" => "required|regex:/^\\d{2}:\\d{2}$/",
+          "end_time" => "required|regex:/^\\d{2}:\\d{2}$/",
+          "break_mins" => "integer|min:0|max:180",
+          "shift_type" => "required|in:morning,afternoon,night,on_call",
+          "status" => "required|in:draft,published,open,completed"
+        }
+      )
+
+    assigned_emp_id = if eid > 0, do: eid, else: nil
+
+    effective_status =
+      cond do
+        is_nil(assigned_emp_id) -> "open"
+        clean["status"] == "open" -> "draft"
+        true -> clean["status"]
+      end
+
+    warnings =
+      if assigned_emp_id != nil do
+        check =
+          Scheduler.check_conflicts(
+            assigned_emp_id,
+            clean["work_date"],
+            clean["start_time"],
+            clean["end_time"],
+            to_int(clean["break_mins"]),
+            if(sid > 0, do: sid, else: nil)
+          )
+
+        if check["hard"] != [] do
+          raise RuntimeError, Enum.join(check["hard"], " ")
+        end
+
+        check["warnings"]
+      else
+        []
+      end
+
+    payload = %{
+      "employee_id" => assigned_emp_id,
+      "department_id" => to_int(clean["department_id"]),
+      "work_date" => clean["work_date"],
+      "start_time" => clean["start_time"],
+      "end_time" => clean["end_time"],
+      "break_mins" => to_int(clean["break_mins"]),
+      "shift_type" => clean["shift_type"],
+      "status" => effective_status,
+      "notes" => String.trim(to_string(notes || ""))
+    }
+
+    saved_id =
+      Db.transaction(fn ->
+        if sid > 0 do
+          Db.table("shifts") |> Query.where("id", sid) |> Query.update(payload)
+          sid
+        else
+          Db.table("shifts") |> Query.insert_get_id(payload) |> String.to_integer()
+        end
+      end)
+
+    emp_name =
+      if assigned_emp_id != nil do
+        to_string((Db.table("employees") |> Query.where("id", assigned_emp_id) |> Query.value("name")) || "Staff")
+      else
+        "Open Shift"
+      end
+
+    Scheduler.audit(
+      to_string(actor["name"]),
+      if(sid > 0, do: "update_shift", else: "create_shift"),
+      "#{if sid > 0, do: "Updated", else: "Created"} #{clean["work_date"]} #{clean["start_time"]}–#{clean["end_time"]} (#{emp_name})"
+    )
+
+    %{"id" => saved_id, "warnings" => warnings}
+  end
+
+  def delete_shift(id) do
+    actor = require_manager()
+    sid = to_int(id)
+    shift = Db.table("shifts") |> Query.where("id", sid) |> Query.first()
+    if is_nil(shift), do: raise(RuntimeError, "Shift not found.")
+
+    Db.transaction(fn ->
+      Db.table("swap_requests") |> Query.where("shift_id", sid) |> Query.delete()
+      Db.table("shifts") |> Query.where("id", sid) |> Query.delete()
+    end)
+
+    Scheduler.audit(
+      to_string(actor["name"]),
+      "delete_shift",
+      "Deleted shift ##{sid} on #{shift["work_date"]} (#{shift["start_time"]}–#{shift["end_time"]})"
+    )
+
+    true
+  end
+
+  def claim_open_shift(shift_id) do
+    user = current_persona()
+    if is_nil(user), do: raise(RuntimeError, "Sign in to claim open shifts.")
+
+    sid = to_int(shift_id)
+    shift = Db.table("shifts") |> Query.where("id", sid) |> Query.first()
+
+    if is_nil(shift) or shift["employee_id"] != nil do
+      raise RuntimeError, "This open shift is no longer available."
+    end
+
+    check =
+      Scheduler.check_conflicts(
+        to_int(user["id"]),
+        to_string(shift["work_date"]),
+        to_string(shift["start_time"]),
+        to_string(shift["end_time"]),
+        to_int(shift["break_mins"])
+      )
+
+    if check["hard"] != [] do
+      raise RuntimeError, Enum.join(check["hard"], " ")
+    end
+
+    Db.table("shifts")
+    |> Query.where("id", sid)
+    |> Query.update(%{
+      "employee_id" => to_int(user["id"]),
+      "status" => "published",
+      "notes" => String.trim("#{shift["notes"]} [Claimed by #{user["name"]}]")
+    })
+
+    Scheduler.audit(
+      to_string(user["name"]),
+      "claim_shift",
+      "Claimed open shift on #{shift["work_date"]} (#{shift["start_time"]}–#{shift["end_time"]})"
+    )
+
+    %{"claimed" => true, "warnings" => check["warnings"]}
+  end
+
+  def publish_week(week) do
+    actor = require_manager()
+    monday = Scheduler.monday_of(to_string(week || ""))
+    sunday = monday |> Date.from_iso8601!() |> Date.add(6) |> Date.to_iso8601()
+
+    count =
+      Db.table("shifts")
+      |> Query.where("work_date", ">=", monday)
+      |> Query.where("work_date", "<=", sunday)
+      |> Query.where("status", "draft")
+      |> Query.where_not_null("employee_id")
+      |> Query.update(%{"status" => "published"})
+
+    Scheduler.audit(to_string(actor["name"]), "publish_week", "Published #{count} draft shift(s) for week of #{monday}")
+    count
+  end
+
+  def copy_previous_week(target_week) do
+    actor = require_manager()
+    monday = Scheduler.monday_of(to_string(target_week || ""))
+    prev_mon = Scheduler.shift_week(monday, -1)
+    prev_sun = prev_mon |> Date.from_iso8601!() |> Date.add(6) |> Date.to_iso8601()
+
+    prev_shifts =
+      Db.table("shifts")
+      |> Query.where("work_date", ">=", prev_mon)
+      |> Query.where("work_date", "<=", prev_sun)
+      |> Query.get()
+
+    {copied, skipped} =
+      Db.transaction(fn ->
+        Enum.reduce(prev_shifts, {0, 0}, fn s, {c_acc, s_acc} ->
+          new_date = s["work_date"] |> to_string() |> Date.from_iso8601!() |> Date.add(7) |> Date.to_iso8601()
+          emp_id = if s["employee_id"] != nil, do: to_int(s["employee_id"]), else: nil
+
+          blocked? =
+            if emp_id != nil do
+              check =
+                Scheduler.check_conflicts(
+                  emp_id,
+                  new_date,
+                  to_string(s["start_time"]),
+                  to_string(s["end_time"]),
+                  to_int(s["break_mins"])
+                )
+
+              check["hard"] != []
+            else
+              false
+            end
+
+          if blocked? do
+            {c_acc, s_acc + 1}
+          else
+            Db.table("shifts")
+            |> Query.insert(%{
+              "employee_id" => emp_id,
+              "department_id" => to_int(s["department_id"]),
+              "work_date" => new_date,
+              "start_time" => to_string(s["start_time"]),
+              "end_time" => to_string(s["end_time"]),
+              "break_mins" => to_int(s["break_mins"]),
+              "shift_type" => to_string(s["shift_type"]),
+              "status" => if(is_nil(emp_id), do: "open", else: "draft"),
+              "notes" => to_string(s["notes"] || "")
+            })
+
+            {c_acc + 1, s_acc}
+          end
+        end)
+      end)
+
+    Scheduler.audit(
+      to_string(actor["name"]),
+      "copy_week",
+      "Copied #{copied} shift(s) from #{prev_mon} to #{monday} (#{skipped} skipped due to conflicts)"
+    )
+
+    %{"copied" => copied, "skipped" => skipped}
+  end
+
+  def list_requests do
+    emps_list =
+      Db.table("employees")
+      |> Query.order_by("name", "ASC")
+      |> Query.get()
+      |> Enum.map(&Map.delete(&1, "password_hash"))
+
+    emps = Map.new(emps_list, &{to_int(&1["id"]), &1})
+
+    depts =
+      Db.table("departments")
+      |> Query.get()
+      |> Map.new(&{to_int(&1["id"]), &1})
+
+    swaps =
+      Db.table("swap_requests")
+      |> Query.order_by("created_at", "DESC")
+      |> Query.limit(40)
+      |> Query.get()
+      |> Enum.map(fn r ->
+        shift = Db.table("shifts") |> Query.where("id", to_int(r["shift_id"])) |> Query.first()
+        req = Map.get(emps, to_int(r["requester_id"]), %{"name" => "Unknown"})
+
+        tgt =
+          if r["target_employee_id"] != nil do
+            Map.get(emps, to_int(r["target_employee_id"]), %{"name" => "Unknown"})
+          else
+            nil
+          end
+
+        dept =
+          if shift != nil do
+            Map.get(depts, to_int(shift["department_id"]), %{"code" => "GEN", "color" => "#64748b"})
+          else
+            %{"code" => "GEN", "color" => "#64748b"}
+          end
+
+        %{
+          "id" => to_int(r["id"]),
+          "shift_id" => to_int(r["shift_id"]),
+          "shift_date" => if(shift != nil, do: to_string(shift["work_date"]), else: "—"),
+          "shift_time" => if(shift != nil, do: "#{shift["start_time"]}–#{shift["end_time"]}", else: "—"),
+          "dept_code" => to_string(dept["code"]),
+          "dept_color" => to_string(dept["color"]),
+          "requester_name" => to_string(req["name"]),
+          "target_name" => if(tgt != nil, do: to_string(tgt["name"]), else: "Open to Anyone"),
+          "reason" => to_string(r["reason"] || ""),
+          "status" => to_string(r["status"]),
+          "reviewed_by" => r["reviewed_by"]
+        }
+      end)
+
+    time_off =
+      Db.table("time_off")
+      |> Query.order_by("created_at", "DESC")
+      |> Query.limit(40)
+      |> Query.get()
+      |> Enum.map(fn o ->
+        emp = Map.get(emps, to_int(o["employee_id"]), %{"name" => "Unknown", "title" => ""})
+
+        %{
+          "id" => to_int(o["id"]),
+          "employee_id" => to_int(o["employee_id"]),
+          "employee_name" => to_string(emp["name"]),
+          "start_date" => to_string(o["start_date"]),
+          "end_date" => to_string(o["end_date"]),
+          "type" => to_string(o["type"]),
+          "reason" => to_string(o["reason"] || ""),
+          "status" => to_string(o["status"]),
+          "reviewed_by" => o["reviewed_by"]
+        }
+      end)
+
+    user = current_persona()
+
+    my_shifts =
+      if user != nil do
+        today = Date.utc_today() |> Date.to_iso8601()
+
+        Db.table("shifts")
+        |> Query.where("employee_id", to_int(user["id"]))
+        |> Query.where("work_date", ">=", today)
+        |> Query.order_by("work_date", "ASC")
+        |> Query.limit(20)
+        |> Query.get()
+        |> Enum.map(fn s ->
+          %{"id" => to_int(s["id"]), "label" => "#{s["work_date"]} (#{s["start_time"]}–#{s["end_time"]})"}
+        end)
+      else
+        []
+      end
+
+    pending_swaps = Enum.count(swaps, &(&1["status"] == "pending"))
+    pending_off = Enum.count(time_off, &(&1["status"] == "pending"))
+
+    %{
+      "swaps" => swaps,
+      "timeOff" => time_off,
+      "myShifts" => my_shifts,
+      "employees" => emps_list,
+      "pendingCount" => pending_swaps + pending_off
+    }
+  end
+
+  def create_swap_request(shift_id, target_employee_id, reason) do
+    user = current_persona()
+    if is_nil(user), do: raise(RuntimeError, "Sign in to request a swap.")
+
+    sid = to_int(shift_id)
+    tid = to_int(target_employee_id)
+
+    clean =
+      Validator.validate!(
+        %{"shift_id" => sid, "reason" => String.trim(to_string(reason || ""))},
+        %{"shift_id" => "required|integer|min:1", "reason" => "required|min:3|max:240"}
+      )
+
+    shift = Db.table("shifts") |> Query.where("id", to_int(clean["shift_id"])) |> Query.first()
+    if is_nil(shift), do: raise(RuntimeError, "Selected shift does not exist.")
+
+    id =
+      Db.table("swap_requests")
+      |> Query.insert_get_id(%{
+        "shift_id" => to_int(clean["shift_id"]),
+        "requester_id" => to_int(user["id"]),
+        "target_employee_id" => if(tid > 0, do: tid, else: nil),
+        "reason" => clean["reason"],
+        "status" => "pending",
+        "reviewed_by" => nil,
+        "created_at" => System.system_time(:second)
+      })
+      |> String.to_integer()
+
+    Scheduler.audit(
+      to_string(user["name"]),
+      "request_swap",
+      "Requested swap for shift on #{shift["work_date"]} (#{shift["start_time"]}–#{shift["end_time"]})"
+    )
+
+    id
+  end
+
+  def create_time_off(start_date, end_date, type, reason) do
+    user = current_persona()
+    if is_nil(user), do: raise(RuntimeError, "Sign in to submit time-off.")
+
+    clean =
+      Validator.validate!(
+        %{
+          "start_date" => String.trim(to_string(start_date || "")),
+          "end_date" => String.trim(to_string(end_date || "")),
+          "type" => to_string(type || ""),
+          "reason" => String.trim(to_string(reason || ""))
+        },
+        %{
+          "start_date" => "required|regex:/^\\d{4}-\\d{2}-\\d{2}$/",
+          "end_date" => "required|regex:/^\\d{4}-\\d{2}-\\d{2}$/",
+          "type" => "required|in:pto,sick,unpaid",
+          "reason" => "required|min:3|max:240"
+        }
+      )
+
+    if clean["end_date"] < clean["start_date"] do
+      raise RuntimeError, "End date must be on or after start date."
+    end
+
+    id =
+      Db.table("time_off")
+      |> Query.insert_get_id(%{
+        "employee_id" => to_int(user["id"]),
+        "start_date" => clean["start_date"],
+        "end_date" => clean["end_date"],
+        "type" => clean["type"],
+        "reason" => clean["reason"],
+        "status" => "pending",
+        "reviewed_by" => nil,
+        "created_at" => System.system_time(:second)
+      })
+      |> String.to_integer()
+
+    Scheduler.audit(
+      to_string(user["name"]),
+      "request_time_off",
+      "Requested #{String.upcase(clean["type"])} (#{clean["start_date"]} to #{clean["end_date"]})"
+    )
+
+    id
+  end
+
+  def review_swap(id, decision) do
+    actor = require_manager()
+    rid = to_int(id)
+    dec = to_string(decision || "")
+
+    if dec not in ["approved", "rejected"] do
+      raise RuntimeError, "Invalid decision."
+    end
+
+    req = Db.table("swap_requests") |> Query.where("id", rid) |> Query.first()
+
+    if is_nil(req) or req["status"] != "pending" do
+      raise RuntimeError, "Swap request is no longer pending."
+    end
+
+    shift = Db.table("shifts") |> Query.where("id", to_int(req["shift_id"])) |> Query.first()
+
+    if dec == "approved" and shift != nil do
+      target_id = if req["target_employee_id"] != nil, do: to_int(req["target_employee_id"]), else: nil
+
+      if target_id != nil do
+        check =
+          Scheduler.check_conflicts(
+            target_id,
+            to_string(shift["work_date"]),
+            to_string(shift["start_time"]),
+            to_string(shift["end_time"]),
+            to_int(shift["break_mins"]),
+            to_int(shift["id"])
+          )
+
+        if check["hard"] != [] do
+          raise RuntimeError, "Cannot approve swap: " <> Enum.join(check["hard"], " ")
+        end
+      end
+
+      Db.transaction(fn ->
+        Db.table("shifts")
+        |> Query.where("id", to_int(shift["id"]))
+        |> Query.update(%{
+          "employee_id" => target_id,
+          "status" => if(is_nil(target_id), do: "open", else: "published"),
+          "notes" => String.trim("#{shift["notes"]} [Swapped]")
+        })
+
+        Db.table("swap_requests")
+        |> Query.where("id", rid)
+        |> Query.update(%{"status" => "approved", "reviewed_by" => to_string(actor["name"])})
+      end)
+    else
+      Db.table("swap_requests")
+      |> Query.where("id", rid)
+      |> Query.update(%{"status" => "rejected", "reviewed_by" => to_string(actor["name"])})
+    end
+
+    Scheduler.audit(to_string(actor["name"]), "review_swap", "#{String.capitalize(dec)} swap request ##{rid}")
+    true
+  end
+
+  def review_time_off(id, decision) do
+    actor = require_manager()
+    oid = to_int(id)
+    dec = to_string(decision || "")
+
+    if dec not in ["approved", "rejected"] do
+      raise RuntimeError, "Invalid decision."
+    end
+
+    off = Db.table("time_off") |> Query.where("id", oid) |> Query.first()
+
+    if is_nil(off) or off["status"] != "pending" do
+      raise RuntimeError, "Time-off request is no longer pending."
+    end
+
+    Db.table("time_off")
+    |> Query.where("id", oid)
+    |> Query.update(%{"status" => dec, "reviewed_by" => to_string(actor["name"])})
+
+    Scheduler.audit(
+      to_string(actor["name"]),
+      "review_time_off",
+      "#{String.capitalize(dec)} time-off ##{oid} (#{off["start_date"]} to #{off["end_date"]})"
+    )
+
+    true
+  end
+
+  def list_staff_directory do
+    monday = Scheduler.monday_of()
+    sunday = monday |> Date.from_iso8601!() |> Date.add(6) |> Date.to_iso8601()
+
+    departments =
+      Department.query()
+      |> ModelQuery.order_by("id", "ASC")
+      |> ModelQuery.get()
+      |> Enum.map(&Model.to_map/1)
+
+    dept_by_id = Map.new(departments, &{to_int(&1["id"]), &1})
+
+    shifts =
+      Db.table("shifts")
+      |> Query.where("work_date", ">=", monday)
+      |> Query.where("work_date", "<=", sunday)
+      |> Query.where_not_null("employee_id")
+      |> Query.get()
+
+    hours_by_emp =
+      Enum.reduce(shifts, %{}, fn s, acc ->
+        eid = to_int(s["employee_id"])
+        h = Scheduler.paid_hours(to_string(s["start_time"]), to_string(s["end_time"]), to_int(s["break_mins"]))
+        Map.update(acc, eid, h, &(&1 + h))
+      end)
+
+    employees =
+      Employee.query()
+      |> ModelQuery.order_by("active", "DESC")
+      |> ModelQuery.order_by("department_id", "ASC")
+      |> ModelQuery.order_by("name", "ASC")
+      |> ModelQuery.get()
+      |> Enum.map(fn m ->
+        e = Model.to_map(m)
+        dept = Map.get(dept_by_id, to_int(e["department_id"]), %{"code" => "GEN", "name" => "General", "color" => "#64748b"})
+        hrs = Float.round(Map.get(hours_by_emp, to_int(e["id"]), 0.0) * 1.0, 1)
+        cap = max(1, to_int(e["max_hours_week"]))
+
+        skill_list =
+          to_string(e["skills"] || "")
+          |> String.split(",")
+          |> Enum.map(&String.trim/1)
+          |> Enum.reject(&(&1 == ""))
+
+        e
+        |> Map.put("dept_code", to_string(dept["code"]))
+        |> Map.put("dept_name", to_string(dept["name"]))
+        |> Map.put("dept_color", to_string(dept["color"]))
+        |> Map.put("week_hours", clean_num(hrs))
+        |> Map.put("util_pct", round(hrs / cap * 100))
+        |> Map.put("skill_list", skill_list)
+      end)
+
+    %{
+      "weekLabel" => Scheduler.week_range_label(monday),
+      "departments" => departments,
+      "employees" => employees
+    }
+  end
+
+  def save_employee(id, name, email, department_id, role, title, hourly_rate, max_hours_week, skills) do
+    actor = require_manager()
+    eid = to_int(id)
+    did = to_int(department_id)
+    rate = to_float(hourly_rate)
+    max_h = to_int(max_hours_week)
+
+    clean =
+      Validator.validate!(
+        %{
+          "name" => String.trim(to_string(name || "")),
+          "email" => email |> to_string() |> String.trim() |> String.downcase(),
+          "department_id" => did,
+          "role" => to_string(role || ""),
+          "title" => String.trim(to_string(title || "")),
+          "hourly_rate" => rate,
+          "max_hours_week" => max_h
+        },
+        %{
+          "name" => "required|min:2|max:80",
+          "email" => "required|email",
+          "department_id" => "required|integer|min:1",
+          "role" => "required|in:manager,lead,staff",
+          "title" => "required|min:2|max:80",
+          "hourly_rate" => "required|numeric|min:10|max:500",
+          "max_hours_week" => "required|integer|min:8|max:72"
+        }
+      )
+
+    existing = Db.table("employees") |> Query.where("email", clean["email"]) |> Query.first()
+
+    if existing != nil and to_int(existing["id"]) != eid do
+      raise RuntimeError, "Email #{clean["email"]} is already assigned to another employee."
+    end
+
+    data = %{
+      "name" => clean["name"],
+      "email" => clean["email"],
+      "department_id" => to_int(clean["department_id"]),
+      "role" => clean["role"],
+      "title" => clean["title"],
+      "hourly_rate" => to_float(clean["hourly_rate"]),
+      "max_hours_week" => to_int(clean["max_hours_week"]),
+      "skills" => String.trim(to_string(skills || ""))
+    }
+
+    if eid > 0 do
+      Db.table("employees") |> Query.where("id", eid) |> Query.update(data)
+      Scheduler.audit(to_string(actor["name"]), "update_employee", "Updated profile for #{clean["name"]}")
+      eid
+    else
+      new_id =
+        Db.table("employees")
+        |> Query.insert_get_id(
+          data
+          |> Map.put("password_hash", Auth.hash("demo1234", iterations: 100_000))
+          |> Map.put("active", 1)
+        )
+        |> String.to_integer()
+
+      Scheduler.audit(to_string(actor["name"]), "create_employee", "Added #{clean["name"]} (#{clean["title"]})")
+      new_id
+    end
+  end
+
+  def toggle_employee_active(id) do
+    actor = require_manager()
+    eid = to_int(id)
+    emp = Db.table("employees") |> Query.where("id", eid) |> Query.first()
+    if is_nil(emp), do: raise(RuntimeError, "Employee not found.")
+
+    next = if to_int(emp["active"]) == 1, do: 0, else: 1
+    Db.table("employees") |> Query.where("id", eid) |> Query.update(%{"active" => next})
+
+    Scheduler.audit(
+      to_string(actor["name"]),
+      "toggle_employee",
+      "#{if next == 1, do: "Reactivated ", else: "Deactivated "}#{emp["name"]}"
+    )
+
+    next == 1
+  end
+
+  def get_analytics(week \\ "") do
+    roster = list_week_roster(week)
+
+    init_dept_stats =
+      Map.new(roster["departments"], fn d ->
+        {to_int(d["id"]),
+         %{
+           "id" => to_int(d["id"]),
+           "code" => d["code"],
+           "name" => d["name"],
+           "color" => d["color"],
+           "budget" => to_float(d["weekly_budget"]),
+           "cost" => 0.0,
+           "hours" => 0.0,
+           "overtime" => 0.0,
+           "staffCount" => 0
+         }}
+      end)
+
+    {dept_stats, overtime_list} =
+      Enum.reduce(roster["employees"], {init_dept_stats, []}, fn e, {ds_map, ot_list} ->
+        did = to_int(e["department_id"])
+
+        ds_map2 =
+          if Map.has_key?(ds_map, did) do
+            Map.update!(ds_map, did, fn ds ->
+              %{
+                ds
+                | "cost" => ds["cost"] + to_float(e["week_cost"]),
+                  "hours" => ds["hours"] + to_float(e["week_hours"]),
+                  "overtime" => ds["overtime"] + to_float(e["overtime_hours"]),
+                  "staffCount" => ds["staffCount"] + 1
+              }
+            end)
+          else
+            ds_map
+          end
+
+        ot_list2 =
+          if to_float(e["overtime_hours"]) > 0 do
+            ot_list ++
+              [
+                %{
+                  "name" => e["name"],
+                  "dept_code" => e["dept_code"],
+                  "hours" => e["week_hours"],
+                  "cap" => e["max_hours_week"],
+                  "overtime" => e["overtime_hours"],
+                  "cost" => e["week_cost"]
+                }
+              ]
+          else
+            ot_list
+          end
+
+        {ds_map2, ot_list2}
+      end)
+
+    departments_out =
+      Enum.map(roster["departments"], fn d ->
+        ds = Map.fetch!(dept_stats, to_int(d["id"]))
+        cost = Float.round(ds["cost"], 2)
+        hours = clean_num(Float.round(ds["hours"], 1))
+        overtime = clean_num(Float.round(ds["overtime"], 1))
+        pct = if ds["budget"] > 0, do: round(cost / ds["budget"] * 100), else: 0
+
+        ds
+        |> Map.put("cost", cost)
+        |> Map.put("hours", hours)
+        |> Map.put("overtime", overtime)
+        |> Map.put("pct", pct)
+      end)
+
+    audit =
+      Db.table("audit_logs")
+      |> Query.order_by("created_at", "DESC")
+      |> Query.order_by("id", "DESC")
+      |> Query.limit(15)
+      |> Query.get()
+      |> Enum.map(fn a ->
+        %{
+          "id" => to_int(a["id"]),
+          "actor" => to_string(a["actor_name"]),
+          "action" => to_string(a["action"]),
+          "summary" => to_string(a["summary"]),
+          "time" => fmt_short_dt(to_int(a["created_at"]))
+        }
+      end)
+
+    %{
+      "week" => roster["week"],
+      "prevWeek" => roster["prevWeek"],
+      "nextWeek" => roster["nextWeek"],
+      "weekLabel" => roster["weekLabel"],
+      "summary" => roster["summary"],
+      "departments" => departments_out,
+      "overtimeList" => overtime_list,
+      "audit" => audit,
+      "jobs" => my_recent_jobs(8)
+    }
+  end
+
+  def dispatch_auto_schedule(week) do
+    actor = require_manager()
+    monday = Scheduler.monday_of(to_string(week || ""))
+
+    job_id =
+      Queue.dispatch(
+        "auto_schedule_week",
+        %{"week" => monday, "actor" => to_string(actor["name"])},
+        queue: "default",
+        owner: actor["id"]
+      )
+
+    %{"jobId" => job_id, "week" => monday}
+  end
+
+  def dispatch_payroll_export(week) do
+    actor = require_manager()
+    monday = Scheduler.monday_of(to_string(week || ""))
+
+    job_id =
+      Queue.dispatch(
+        "export_payroll_csv",
+        %{"week" => monday, "actor" => to_string(actor["name"])},
+        queue: "default",
+        owner: actor["id"]
+      )
+
+    %{"jobId" => job_id, "week" => monday}
+  end
+
+  def process_queued_jobs(max \\ 5) do
+    lim = max(1, to_int(max))
+
+    processed =
+      Enum.reduce_while(1..lim, 0, fn _, acc ->
+        if Queue.work_next("default") == :processed, do: {:cont, acc + 1}, else: {:halt, acc}
+      end)
+
+    %{"processed" => processed, "recent" => my_recent_jobs(5)}
+  end
+
+  def my_recent_jobs(limit) do
+    lim = max(1, to_int(limit))
+    recent = Queue.recent_progress(lim * 5)
+    me = case current_persona() do %{"id" => id} -> id; _ -> nil end
+
+    if is_nil(me) do
+      []
+    else
+      recent
+      |> Enum.filter(fn j -> Queue.is_owner?(to_int(j["jobId"]), me) end)
+      |> Enum.take(lim)
+    end
+  end
+
+  def owns_job(job_id) do
+    me = case current_persona() do %{"id" => id} -> id; _ -> nil end
+    me != nil and Queue.is_owner?(to_int(job_id), me)
+  end
+
+  def get_job_progress(job_id) do
+    jid = to_int(job_id)
+
+    if owns_job(jid) do
+      Queue.progress(jid) || %{}
+    else
+      %{}
+    end
+  end
+
+  defp fmt_short_dt(unix) when is_integer(unix) and unix > 0 do
+    unix |> DateTime.from_unix!() |> Calendar.strftime("%b %-d, %H:%M")
+  end
+
+  defp fmt_short_dt(_), do: ""
+
+  defp clean_num(f) when is_float(f) do
+    if f == Float.floor(f), do: trunc(f), else: f
+  end
+
+  defp clean_num(v), do: v
+
+  defp to_int(v) when is_integer(v), do: v
+  defp to_int(v) when is_float(v), do: trunc(v)
+
+  defp to_int(v) when is_binary(v) do
+    case Integer.parse(String.trim(v)) do
+      {n, _} -> n
+      :error -> 0
+    end
+  end
+
+  defp to_int(_), do: 0
+
+  defp to_float(v) when is_float(v), do: v
+  defp to_float(v) when is_integer(v), do: v * 1.0
+
+  defp to_float(v) when is_binary(v) do
+    case Float.parse(String.trim(v)) do
+      {f, _} -> f
+      :error -> 0.0
+    end
+  end
+
+  defp to_float(_), do: 0.0
+end

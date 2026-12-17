@@ -1,0 +1,166 @@
+defmodule Coop.Ui.Components.DataTable do
+  def DataTable(rows, columns, per_page \\ 15, title \\ "", search_placeholder \\ "Search...") do
+    search = state("")
+    first_col = List.first(columns)
+    sort_by = state(if first_col, do: first_col["key"], else: "id")
+    sort_dir = state("ASC")
+    page = state(1)
+    page_size = state(max(1, per_page))
+    selected = state([])
+
+    needle = search |> String.trim() |> String.downcase()
+
+    filtered =
+      if needle == "" do
+        rows
+      else
+        Enum.filter(rows, fn row ->
+          Enum.any?(columns, fn col ->
+            val = row[col["key"]] |> to_string() |> String.downcase()
+            String.contains?(val, needle)
+          end)
+        end)
+      end
+
+    sorted =
+      if sort_by == "" or length(filtered) <= 1 do
+        filtered
+      else
+        asc = String.upcase(sort_dir) != "DESC"
+
+        base =
+          Enum.sort_by(filtered, fn row ->
+            val = row[sort_by]
+            if is_number(val), do: val, else: val |> to_string() |> String.downcase()
+          end)
+
+        if asc, do: base, else: Enum.reverse(base)
+      end
+
+    total = length(sorted)
+    last_page = max(1, ceil(total / page_size))
+    cur_page = max(1, min(last_page, page))
+    offset = (cur_page - 1) * page_size
+    visible = Enum.slice(sorted, offset, page_size)
+    from_idx = if total == 0, do: 0, else: offset + 1
+    to_idx = min(total, offset + page_size)
+    selected_count = length(selected)
+
+    <section style={%{"font" => "14px/1.5 ui-sans-serif,system-ui,sans-serif", "border" => "1px solid #e2e8f0", "border-radius" => "10px", "overflow" => "hidden", "background" => "#fff", "color" => "#0f172a"}}>
+      <div style={%{"display" => "flex", "align-items" => "center", "justify-content" => "space-between", "gap" => "12px", "flex-wrap" => "wrap", "padding" => "12px 16px", "border-bottom" => "1px solid #e2e8f0", "background" => "#f8fafc"}}>
+        <div style={%{"display" => "flex", "align-items" => "center", "gap" => "10px"}}>
+          {if title != "", do: <strong style={%{"font-size" => "15px"}}>{title}</strong>, else: nil}
+          {if selected_count > 0 do
+            <span style={%{"font-size" => "12px", "padding" => "2px 8px", "border-radius" => "999px", "background" => "#d1fae5", "color" => "#065f46", "font-weight" => "600"}}>
+              {selected_count} selected
+            </span>
+          else
+            nil
+          end}
+        </div>
+        <div style={%{"display" => "flex", "align-items" => "center", "gap" => "8px", "flex-wrap" => "wrap"}}>
+          <input
+            type="search"
+            value={search}
+            placeholder={search_placeholder}
+            onInput={fn evt -> search = evt.target.value; page = 1 end}
+            style={%{"padding" => "6px 10px", "border" => "1px solid #cbd5e1", "border-radius" => "6px", "font" => "13px inherit", "min-width" => "200px"}}
+          />
+          <select
+            value={to_string(page_size)}
+            onChange={fn evt -> page_size = max(1, parseInt(evt.target.value, 10) || 15); page = 1 end}
+            style={%{"padding" => "6px 8px", "border" => "1px solid #cbd5e1", "border-radius" => "6px", "font" => "13px inherit", "background" => "#fff"}}
+          >
+            <option value="10">10 / page</option>
+            <option value="15">15 / page</option>
+            <option value="25">25 / page</option>
+            <option value="50">50 / page</option>
+          </select>
+        </div>
+      </div>
+      <div style={%{"overflow-x" => "auto"}}>
+        <table style={%{"width" => "100%", "border-collapse" => "collapse", "font-size" => "13px"}}>
+          <thead>
+            <tr style={%{"background" => "#f8fafc", "border-bottom" => "1px solid #e2e8f0"}}>
+              <th style={%{"width" => "36px", "padding" => "10px 12px", "text-align" => "left"}}></th>
+              {Enum.map(columns, fn col ->
+                <th
+                  key={col["key"]}
+                  onClick={fn ->
+                    if sort_by == col["key"] do
+                      sort_dir = if sort_dir == "ASC", do: "DESC", else: "ASC"
+                    else
+                      sort_by = col["key"]
+                      sort_dir = "ASC"
+                    end
+
+                    page = 1
+                  end}
+                  style={%{"padding" => "10px 14px", "text-align" => "left", "cursor" => "pointer", "user-select" => "none", "color" => "#475569", "font-weight" => "600"}}
+                >
+                  {col["label"]}{if sort_by == col["key"], do: if(sort_dir == "ASC", do: " ▲", else: " ▼"), else: ""}
+                </th>
+              end)}
+            </tr>
+          </thead>
+          <tbody>
+            {if length(visible) == 0 do
+              <tr>
+                <td colspan={length(columns) + 1} style={%{"padding" => "24px", "text-align" => "center", "color" => "#64748b"}}>
+                  No matching records.
+                </td>
+              </tr>
+            else
+              Enum.map(visible, fn row ->
+                rid = row["id"] || json_encode(row)
+
+                <tr key={rid} style={%{"border-bottom" => "1px solid #f1f5f9"}}>
+                  <td style={%{"padding" => "10px 12px"}}>
+                    <input
+                      type="checkbox"
+                      checked={Enum.member?(selected, rid)}
+                      onChange={fn ->
+                        if Enum.member?(selected, rid) do
+                          selected = Enum.filter(selected, fn x -> x != rid end)
+                        else
+                          selected = selected ++ [rid]
+                        end
+                      end}
+                    />
+                  </td>
+                  {Enum.map(columns, fn col ->
+                    <td key={col["key"]} style={%{"padding" => "10px 14px"}}>{to_string(row[col["key"]] || "")}</td>
+                  end)}
+                </tr>
+              end)
+            end}
+          </tbody>
+        </table>
+      </div>
+      <div style={%{"display" => "flex", "align-items" => "center", "justify-content" => "space-between", "gap" => "12px", "padding" => "10px 16px", "border-top" => "1px solid #e2e8f0", "background" => "#f8fafc", "font-size" => "13px"}}>
+        <span style={%{"color" => "#64748b"}}>
+          Showing <strong>{from_idx}</strong>–<strong>{to_idx}</strong> of <strong>{total}</strong>
+        </span>
+        <div style={%{"display" => "flex", "align-items" => "center", "gap" => "8px"}}>
+          <button
+            type="button"
+            disabled={cur_page <= 1}
+            onClick={fn -> page = max(1, cur_page - 1) end}
+            style={%{"padding" => "5px 10px", "border" => "1px solid #cbd5e1", "border-radius" => "6px", "background" => "#fff", "cursor" => "pointer"}}
+          >
+            Prev
+          </button>
+          <span>Page <strong>{cur_page}</strong> / {last_page}</span>
+          <button
+            type="button"
+            disabled={cur_page >= last_page}
+            onClick={fn -> page = min(last_page, cur_page + 1) end}
+            style={%{"padding" => "5px 10px", "border" => "1px solid #cbd5e1", "border-radius" => "6px", "background" => "#fff", "cursor" => "pointer"}}
+          >
+            Next
+          </button>
+        </div>
+      </div>
+    </section>
+  end
+end

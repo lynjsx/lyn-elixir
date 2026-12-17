@@ -1,0 +1,246 @@
+defmodule Coop.Ui.Components.AuthForms do
+  alias Coop.Ui.Actions.Auth, warn: false
+
+  def LoginCard do
+    email = state("")
+    password = state("")
+    error = state("")
+    busy = state(false)
+
+    <div class="auth-card">
+      <div class="brand" style={%{"padding" => "0", "margin-bottom" => "16px"}}>
+        <div class="brand-mark">BC</div>
+        <div>
+          <div class="brand-title">BayaniCoop Portal</div>
+          <div class="brand-sub">Sign in to Savings, Loans, Store &amp; Governance</div>
+        </div>
+      </div>
+
+      {if error != "" do
+        <div class="alert alert-danger" style={%{"margin-bottom" => "14px"}}>{error}</div>
+      else
+        nil
+      end}
+
+      <form
+        class="form-grid"
+        onSubmit={fn evt ->
+          evt.preventDefault()
+          busy = true
+          error = ""
+
+          try do
+            dest = Auth.sign_in(email, password)
+            navigate(dest, reload: true)
+          rescue
+            ex ->
+              error = Exception.message(ex)
+              busy = false
+          end
+        end}
+      >
+        <div class="field full">
+          <label for="login-email">Email Address</label>
+          <input
+            id="login-email"
+            type="email"
+            name="email"
+            value={email}
+            onInput={fn evt -> email = evt.target.value end}
+            required
+            placeholder="elena@coop.local"
+          />
+        </div>
+        <div class="field full">
+          <label for="login-pw">Password</label>
+          <input
+            id="login-pw"
+            type="password"
+            name="password"
+            value={password}
+            onInput={fn evt -> password = evt.target.value end}
+            required
+            placeholder="coop1234"
+          />
+        </div>
+        <div class="field full">
+          <button class="btn btn-primary" type="submit" disabled={busy}>
+            {if busy, do: "Signing in…", else: "Sign In"}
+          </button>
+        </div>
+      </form>
+
+      <div style={%{"margin-top" => "18px", "border-top" => "1px solid var(--border)", "padding-top" => "14px"}}>
+        <div class="card-sub" style={%{"font-weight" => "600"}}>
+          Quick Demo Accounts (password: <span class="mono">coop1234</span>)
+        </div>
+        <div class="demo-grid">
+          <button type="button" class="demo-btn" onClick={fn -> email = "elena@coop.local"; password = "coop1234" end}>
+            <span class="demo-name">Elena Santos</span>
+            <span class="demo-role">Board Chairperson</span>
+          </button>
+          <button type="button" class="demo-btn" onClick={fn -> email = "marco@coop.local"; password = "coop1234" end}>
+            <span class="demo-name">Marco Reyes</span>
+            <span class="demo-role">Employee · Loan Officer</span>
+          </button>
+          <button type="button" class="demo-btn" onClick={fn -> email = "carla@coop.local"; password = "coop1234" end}>
+            <span class="demo-name">Carla Mendoza</span>
+            <span class="demo-role">Regular Member</span>
+          </button>
+          <button type="button" class="demo-btn" onClick={fn -> email = "sofia@coop.local"; password = "coop1234" end}>
+            <span class="demo-name">Sofia Cruz</span>
+            <span class="demo-role">Store Clerk &amp; Petty Cash</span>
+          </button>
+          <button type="button" class="demo-btn" onClick={fn -> email = "david@coop.local"; password = "coop1234" end}>
+            <span class="demo-name">David Lim</span>
+            <span class="demo-role">Board Treasurer &amp; Accountant</span>
+          </button>
+          <button type="button" class="demo-btn" onClick={fn -> email = "ramon@coop.local"; password = "coop1234" end}>
+            <span class="demo-name">Ramon Torres</span>
+            <span class="demo-role">Board Director</span>
+          </button>
+        </div>
+      </div>
+
+      <p style={%{"margin-top" => "16px", "font-size" => "0.88rem", "text-align" => "center"}}>
+        Not a member yet? <a href="/signup">Apply for Coop Membership</a>
+      </p>
+    </div>
+  end
+
+  def SignupCard do
+    form =
+      state(%{
+        "name" => "",
+        "email" => "",
+        "phone" => "",
+        "department" => "",
+        "address" => "",
+        "pledgedShareCapital" => "5000",
+        "password" => ""
+      })
+
+    error = state("")
+    busy = state(false)
+
+    <div class="auth-card">
+      <div class="brand" style={%{"padding" => "0", "margin-bottom" => "16px"}}>
+        <div class="brand-mark">BC</div>
+        <div>
+          <div class="brand-title">New Member Signup</div>
+          <div class="brand-sub">Submit membership application for Staff / Board approval</div>
+        </div>
+      </div>
+
+      {if error != "" do
+        <div class="alert alert-danger" style={%{"margin-bottom" => "14px"}}>{error}</div>
+      else
+        nil
+      end}
+
+      <form
+        class="form-grid"
+        onSubmit={fn evt ->
+          evt.preventDefault()
+          busy = true
+          error = ""
+
+          try do
+            dest = Auth.sign_up(form)
+            navigate(dest, reload: true)
+          rescue
+            ex ->
+              error = Exception.message(ex)
+              busy = false
+          end
+        end}
+      >
+        <div class="field">
+          <label for="su-name">Full Name</label>
+          <input
+            id="su-name"
+            name="name"
+            required
+            placeholder="Juan Dela Cruz"
+            value={form["name"]}
+            onInput={fn evt -> form = Map.put(form, "name", evt.target.value) end}
+          />
+        </div>
+        <div class="field">
+          <label for="su-email">Email</label>
+          <input
+            id="su-email"
+            type="email"
+            name="email"
+            required
+            placeholder="juan@coop.local"
+            value={form["email"]}
+            onInput={fn evt -> form = Map.put(form, "email", evt.target.value) end}
+          />
+        </div>
+        <div class="field">
+          <label for="su-phone">Mobile Number</label>
+          <input
+            id="su-phone"
+            name="phone"
+            placeholder="0917-123-4567"
+            value={form["phone"]}
+            onInput={fn evt -> form = Map.put(form, "phone", evt.target.value) end}
+          />
+        </div>
+        <div class="field">
+          <label for="su-dept">Department / Group</label>
+          <input
+            id="su-dept"
+            name="department"
+            placeholder="Logistics / Engineering"
+            value={form["department"]}
+            onInput={fn evt -> form = Map.put(form, "department", evt.target.value) end}
+          />
+        </div>
+        <div class="field full">
+          <label for="su-addr">Residential Address</label>
+          <input
+            id="su-addr"
+            name="address"
+            placeholder="Street, Barangay, City"
+            value={form["address"]}
+            onInput={fn evt -> form = Map.put(form, "address", evt.target.value) end}
+          />
+        </div>
+        <div class="field">
+          <label for="su-pledge">Initial Share Capital Pledge (₱)</label>
+          <input
+            id="su-pledge"
+            type="number"
+            name="pledgedShareCapital"
+            min="500"
+            step="500"
+            required
+            value={form["pledgedShareCapital"]}
+            onInput={fn evt -> form = Map.put(form, "pledgedShareCapital", evt.target.value) end}
+          />
+        </div>
+        <div class="field">
+          <label for="su-pw">Password (min 4 chars)</label>
+          <input
+            id="su-pw"
+            type="password"
+            name="password"
+            required
+            minlength="4"
+            value={form["password"]}
+            onInput={fn evt -> form = Map.put(form, "password", evt.target.value) end}
+          />
+        </div>
+        <div class="field full">
+          <button class="btn btn-primary" type="submit" disabled={busy}>Submit Membership Application</button>
+        </div>
+      </form>
+
+      <p style={%{"margin-top" => "16px", "font-size" => "0.88rem", "text-align" => "center"}}>
+        Already registered? <a href="/login">Sign In</a>
+      </p>
+    </div>
+  end
+end

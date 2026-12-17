@@ -1,0 +1,20 @@
+defmodule Coop.Ui.Pages.Raffles do
+  alias Coop.Ui.Actions.Auth
+  alias Coop.Ui.Data.Store
+
+  def Raffles do
+    m = Auth.page_member()
+    data = Store.get_raffles_data(m["id"])
+    badges = Auth.member_badges(m["id"])
+
+    <Shell
+      title="Cooperative Raffle Draws"
+      subtitle="Member appreciation campaigns, ticket issuance & live prize draws"
+      active_path="/raffles"
+      member={data["actor"]}
+      badges={badges}
+    >
+      <RafflesPortal initial={data} />
+    </Shell>
+  end
+end

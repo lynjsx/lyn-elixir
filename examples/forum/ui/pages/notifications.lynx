@@ -1,0 +1,14 @@
+defmodule Forum.Ui.Pages.Notifications do
+  alias Lyn.Page
+  alias Forum.App.{Auth, Db, Format, Notify}
+
+  def Notifications do
+    user = Auth.page_user()
+    Page.title("Notifications · Agora")
+
+    <div class="content-narrow">
+      <div class="page-head"><h1>Notifications</h1></div>
+      <NotificationCenter initial={Notify.notification_list(Format.to_int(user["id"]), "all", 60)} now={Db.now()} />
+    </div>
+  end
+end

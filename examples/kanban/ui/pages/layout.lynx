@@ -1,0 +1,158 @@
+defmodule Kanban.Ui.Pages.Layout do
+  alias Kanban.Ui.Actions.KanbanActions, as: Actions
+  alias Lyn.Page
+  alias Lyn.Ui.ZIndex
+
+  def Layout(children \\ nil) do
+    user = Actions.current_user()
+    accounts = Actions.demo_users()
+    projects = live(Actions.list_projects())
+
+    theme = context("theme", "light")
+    toast = context("toast", "")
+    switcher_open = state(false)
+
+    Page.title("SprintFlow — Zero-JS Lyn Kanban & Project Management")
+    Page.head("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+    Page.head("<link rel=\"stylesheet\" href=\"/style.css\">")
+
+    Page.head(
+      if theme == "dark" do
+        "<meta name=\"theme-color\" content=\"#0b1120\"><style>:root{--bg:#0b1120;--surface:#111827;--surface-2:#1e293b;--surface-3:#243247;--border:#26344d;--text:#f1f5f9;--muted:#94a3b8;--accent:#818cf8;--accent-soft:rgba(129,140,248,.16);--shadow:0 12px 32px rgba(0,0,0,.48)}</style>"
+      else
+        "<meta name=\"theme-color\" content=\"#f4f6fb\">"
+      end
+    )
+
+    cur_path = Page.path()
+    is_login = cur_path == "/login"
+    toast_z = ZIndex.layer("toast")
+
+    toggle_theme = fn ->
+      theme = if theme == "dark", do: "light", else: "dark"
+    end
+
+    do_sign_out = fn ->
+      Actions.sign_out_user()
+      navigate("/login", reload: true)
+    end
+
+    <div class={["app-shell", if(is_login, do: "auth-shell")]}>
+      {if not is_login do
+        <aside class="sidebar">
+          <div class="brand">
+            <span class="brand-mark">SF</span>
+            <div>
+              <div class="brand-name">SprintFlow</div>
+              <div class="brand-sub">Zero-JS Lyn Kanban</div>
+            </div>
+          </div>
+
+          <div class="nav-section">Workspace</div>
+          <nav class="nav-list">
+            <a href="/" class={["nav-item", if(cur_path == "/", do: "active")]}>
+              <span class="nav-ic">◫</span>
+              <span>Kanban Board</span>
+            </a>
+            <a href="/sprints" class={["nav-item", if(cur_path == "/sprints", do: "active")]}>
+              <span class="nav-ic">⟳</span>
+              <span>Sprints &amp; Backlog</span>
+            </a>
+            <a href="/team" class={["nav-item", if(cur_path == "/team", do: "active")]}>
+              <span class="nav-ic">◎</span>
+              <span>Team &amp; Digest</span>
+            </a>
+            <a href="/insights" class={["nav-item", if(cur_path == "/insights", do: "active")]}>
+              <span class="nav-ic">◩</span>
+              <span>Insights &amp; Cron</span>
+            </a>
+          </nav>
+
+          <div class="nav-section">Projects</div>
+          <div class="proj-list">
+            {Enum.map(projects, fn p ->
+              <a key={p["id"]} href={"/?project=" <> URI.encode_www_form(p["code"])} class="proj-item">
+                <span class="dot" style={%{"background" => p["color"]}}></span>
+                <span class="proj-name">{p["name"]}</span>
+                <span class="proj-badge">{p["open_count"]}</span>
+              </a>
+            end)}
+          </div>
+
+          <div class="sidebar-spacer"></div>
+
+          <div class="sidebar-tools">
+            <button type="button" class="btn btn-ghost btn-block" onClick={toggle_theme}>
+              {if theme == "dark", do: "☀ Light Theme", else: "☾ Dark Theme"}
+            </button>
+            <a href="/_lyn/studio" class="btn btn-ghost btn-block" data-reload>
+              ⚙ Lyn Studio
+            </a>
+          </div>
+
+          <div class="persona-box">
+            {if user != nil do
+              <div>
+                <div class="persona-row">
+                  <div class="avatar" style={%{"background" => user["avatar_color"]}}>
+                    {user["name"] |> String.slice(0, 2) |> String.upcase()}
+                  </div>
+                  <div class="persona-meta">
+                    <div class="persona-name">{user["name"]}</div>
+                    <div class="persona-role">{String.upcase(user["role"])} · {user["title"]}</div>
+                  </div>
+                </div>
+                <div class="persona-actions">
+                  <button type="button" class="btn btn-sm btn-ghost" onClick={fn -> switcher_open = not switcher_open end}>
+                    {if switcher_open, do: "Hide", else: "Switch Role"}
+                  </button>
+                  <button type="button" class="btn btn-sm btn-ghost" onClick={do_sign_out}>
+                    Sign Out
+                  </button>
+                </div>
+                {if switcher_open do
+                  <div class="persona-list">
+                    {Enum.map(accounts, fn acc ->
+                      <button
+                        key={acc["id"]}
+                        type="button"
+                        class={["persona-opt", if(acc["id"] == user["id"], do: "current")]}
+                        onClick={fn ->
+                          Actions.switch_user(acc["id"])
+                          switcher_open = false
+                          navigate(Page.path(), reload: true)
+                        end}
+                      >
+                        <span>{acc["name"]}</span>
+                        <span class="pill pill-subtle">{acc["role"]}</span>
+                      </button>
+                    end)}
+                  </div>
+                else
+                  nil
+                end}
+              </div>
+            else
+              <a href="/login" class="btn btn-primary btn-block">Sign In</a>
+            end}
+          </div>
+        </aside>
+      else
+        nil
+      end}
+
+      <main class={["main-area", if(is_login, do: "auth-main")]}>
+        {children}
+      </main>
+
+      {if toast != "" do
+        <div class="toast" style={%{"z-index" => toast_z}}>
+          <span>{toast}</span>
+          <button type="button" class="toast-close" onClick={fn -> toast = "" end}>×</button>
+        </div>
+      else
+        nil
+      end}
+    </div>
+  end
+end

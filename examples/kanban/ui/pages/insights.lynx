@@ -1,0 +1,160 @@
+defmodule Kanban.Ui.Pages.Insights do
+  alias Kanban.Ui.Actions.KanbanActions, as: Actions
+  alias Lyn.{Page, Permissions}
+
+  @permission "insights.view",
+              label: "View Sprint Insights",
+              group: "Insights",
+              description: "Access sprint velocity charts, queue exports, and audit stream",
+              enforce: false
+  def Insights(project \\ "SFL") do
+    user = Actions.current_user()
+    if user == nil, do: Page.redirect("/login")
+
+    data = live(Actions.load_insights(project))
+    toast = context("toast", "")
+    proj = data["project"] || %{}
+    proj_id = Map.get(proj, "id", 1)
+    proj_code = to_string(Map.get(proj, "code", "SFL"))
+
+    Page.title("Insights & Cron · " <> proj_code <> " — SprintFlow")
+
+    {exp_job, exp_status, exp_err, exp_load, run_export, _exp_prog} =
+      call(
+        fn ->
+          d = Actions.dispatch_project_export(proj_id)
+          Actions.process_kanban_jobs(3)
+          d
+        end,
+        lazy: true
+      )
+
+    do_run_cron = fn ->
+      try do
+        r = Actions.trigger_scheduled_tasks()
+        data = Actions.load_insights(proj_code)
+        toast = "Ran scheduled tasks: " <> Enum.join(r["ran"], ", ")
+      rescue
+        err -> toast = Exception.message(err)
+      end
+    end
+
+    total = max(1, Map.get(data, "totalTasks", 0))
+
+    <div class="page">
+      <header class="page-head">
+        <div>
+          <div class="row-gap">
+            <span class="proj-key-badge" style={%{"background" => Map.get(proj, "color", "#6366f1")}}>{proj_code}</span>
+            <h1>Insights, Queue Exports &amp; Cron</h1>
+          </div>
+          <p class="muted">Live task distribution, durable CSV exports, scheduled cron tasks &amp; audit stream</p>
+        </div>
+        <div class="head-actions">
+          {Enum.map(data["projects"] || [], fn p ->
+            <a key={p["id"]} href={"/insights?project=" <> URI.encode_www_form(p["code"])} class={["chip", if(p["code"] == proj_code, do: "active")]}>
+              {p["code"]}
+            </a>
+          end)}
+          <div permission="insights.export_csv">
+            <button type="button" class="btn btn-primary" onClick={run_export} disabled={exp_load}>
+              {if exp_load, do: "Exporting CSV...", else: "⤓ Export Project CSV (Queue)"}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {if exp_status == "success" and exp_job != nil and exp_job["jobId"] != nil do
+        <div class="alert alert-ok row-between">
+          <span>CSV export job <strong>#{exp_job["jobId"]}</strong> completed!</span>
+          <div class="row-gap">
+            <a href={"/api/exports/" <> to_string(exp_job["jobId"]) <> "/download"} class="btn btn-sm btn-primary" data-reload>Download CSV</a>
+            <a href={"/jobs/" <> to_string(exp_job["jobId"])} class="btn btn-sm btn-ghost">Job Monitor →</a>
+          </div>
+        </div>
+      else
+        nil
+      end}
+      {if exp_err != nil, do: <div class="alert alert-danger">{exp_err}</div>, else: nil}
+
+      <div class="two-col">
+        <section class="panel">
+          <h2>Priority Breakdown</h2>
+          <div class="bar-list">
+            {Enum.map(["urgent", "high", "medium", "low"], fn prio ->
+              <div key={prio} class="bar-row">
+                <div class="row-between small">
+                  <strong>{String.capitalize(prio)}</strong>
+                  <span>{Map.get(data["priorities"] || %{}, prio, 0)}</span>
+                </div>
+                <div class="progress-track">
+                  <div
+                    class={["progress-fill", "prio-bg-" <> prio]}
+                    style={%{"width" => to_string(round(Map.get(data["priorities"] || %{}, prio, 0) / total * 100)) <> "%"}}
+                  ></div>
+                </div>
+              </div>
+            end)}
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="row-between">
+            <h2>Scheduled Cron Tasks</h2>
+            {if Permissions.allowed?("insights.run_cron") do
+              <button type="button" class="btn btn-sm btn-ghost" onClick={do_run_cron}>▶ Run Now</button>
+            else
+              nil
+            end}
+          </div>
+          <p class="small muted">Registered via <code>Lyn.Schedule</code> (`lynx schedule:list` / `lynx schedule:run`)</p>
+          <div class="cron-list">
+            {Enum.map(data["scheduledTasks"] || [], fn c ->
+              <div key={c["name"]} class="cron-row">
+                <div class="row-between">
+                  <strong>{c["name"]}</strong>
+                  <code class="cron-expr">{c["expression"]}</code>
+                </div>
+                <div class="small muted">{c["description"]} · Next: {c["nextRun"]}</div>
+              </div>
+            end)}
+          </div>
+        </section>
+      </div>
+
+      <div class="two-col">
+        <section class="panel">
+          <h2>Live Activity Stream</h2>
+          <div class="activity-list">
+            {Enum.map(data["activities"] || [], fn a ->
+              <div key={a["id"]} class="activity-row">
+                <div>
+                  <strong>{a["actor"]}</strong> · {a["summary"]}
+                </div>
+                <span class="small muted">{a["at"]}</span>
+              </div>
+            end)}
+          </div>
+        </section>
+
+        <section class="panel">
+          <h2>Recent Background Jobs</h2>
+          {if length(data["recentJobs"] || []) == 0 do
+            <p class="small muted">No background jobs dispatched yet. Click "Export Project CSV" above or "Auto-Balance" on Sprints.</p>
+          else
+            <div class="activity-list">
+              {Enum.map(data["recentJobs"] || [], fn j ->
+                <div key={j["jobId"]} class="activity-row">
+                  <div>
+                    <strong>#{j["jobId"]}</strong> · {j["step"] || j["status"]} ({j["progress"]}%)
+                  </div>
+                  <a href={"/jobs/" <> to_string(j["jobId"])} class="btn btn-sm btn-ghost">Inspect</a>
+                </div>
+              end)}
+            </div>
+          end}
+        </section>
+      </div>
+    </div>
+  end
+end

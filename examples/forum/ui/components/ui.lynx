@@ -1,0 +1,214 @@
+defmodule Forum.Ui.Components.Ui do
+  alias Forum.App.Format
+
+  def Avatar(name, hue, size \\ "md", username \\ "") do
+    inner = <span class={"avatar avatar-" <> to_string(size)} style={%{"--h" => hue}} aria-hidden="true">{Format.initials(name)}</span>
+
+    if username != "" do
+      <a class="avatar-link" href={"/u/" <> String.downcase(to_string(username))} title={name}>{inner}</a>
+    else
+      inner
+    end
+  end
+
+  def UserLink(user, avatar \\ true, size \\ "sm") do
+    <a class="user-link" href={"/u/" <> String.downcase(to_string(user["username"]))}>
+      {if avatar do
+        <span class={"avatar avatar-" <> to_string(size)} style={%{"--h" => user["hue"]}} aria-hidden="true">{Format.initials(user["name"])}</span>
+      else
+        nil
+      end}
+      <span class="user-link-name">{user["name"]}</span>
+    </a>
+  end
+
+  def RoleBadge(role) do
+    case role do
+      "admin" -> <span class="role role-admin" title="Administrator">Admin</span>
+      "moderator" -> <span class="role role-mod" title="Moderator">Mod</span>
+      _ -> nil
+    end
+  end
+
+  def TrustBadge(trust) do
+    t = Format.to_int(trust)
+    <span class={"trust trust-" <> Integer.to_string(t)} title={"Trust level #{t}: #{Format.trust_name(t)}"}>TL{t} · {Format.trust_name(t)}</span>
+  end
+
+  def TagChip(name, link \\ true) do
+    if link do
+      <a class="tag" href={"/tag/" <> URI.encode_www_form(to_string(name))}>#{name}</a>
+    else
+      <span class="tag">#{name}</span>
+    end
+  end
+
+  def CategoryChip(category) do
+    <a class="cat-chip" href={"/c/" <> to_string(category["slug"])} style={%{"--c" => category["color"]}}>
+      <span class="cat-dot" aria-hidden="true"></span>{category["name"]}
+    </a>
+  end
+
+  def When(ts, prefix \\ "") do
+    ts_i = Format.to_int(ts)
+    label = Format.when_label(ts_i)
+    <time datetime={Format.format_iso8601(ts_i)} title={Format.format_full_utc(ts_i)}>{prefix}{label}</time>
+  end
+
+  def Pagination(page, pages, base, param \\ "page") do
+    page = Format.to_int(page)
+    pages = Format.to_int(pages)
+
+    if pages <= 1 do
+      nil
+    else
+      sep = if String.contains?(base, "?"), do: "&", else: "?"
+      href = fn p -> "#{base}#{sep}#{param}=#{p}" end
+
+      window =
+        [1, page - 2, page - 1, page, page + 1, page + 2, pages]
+        |> Enum.filter(&(&1 >= 1 and &1 <= pages))
+        |> Enum.uniq()
+        |> Enum.sort()
+
+      {items_rev, _} =
+        Enum.reduce(window, {[], 0}, fn p, {acc, prev} ->
+          acc2 = if p - prev > 1, do: [%{"gap" => true, "p" => 0} | acc], else: acc
+          {[%{"gap" => false, "p" => p} | acc2], p}
+        end)
+
+      items = Enum.reverse(items_rev)
+
+      <nav class="pagination" aria-label="Pages">
+        {if page > 1 do
+          <a class="page-link" href={href.(page - 1)} rel="prev">← Prev</a>
+        else
+          <span class="page-link disabled">← Prev</span>
+        end}
+        {Enum.map(items, fn it ->
+          cond do
+            it["gap"] -> <span class="page-gap">…</span>
+            it["p"] == page -> <span class="page-link current" aria-current="page">{it["p"]}</span>
+            true -> <a class="page-link" href={href.(it["p"])}>{it["p"]}</a>
+          end
+        end)}
+        {if page < pages do
+          <a class="page-link" href={href.(page + 1)} rel="next">Next →</a>
+        else
+          <span class="page-link disabled">Next →</span>
+        end}
+      </nav>
+    end
+  end
+
+  def Stat(label, value, note \\ "") do
+    <div class="stat">
+      <div class="stat-value">{value}</div>
+      <div class="stat-label">{label}</div>
+      {if note != "", do: <div class="stat-note">{note}</div>, else: nil}
+    </div>
+  end
+
+  def EmptyState(title, text \\ "", children \\ nil) do
+    <div class="empty">
+      <div class="empty-title">{title}</div>
+      {if text != "", do: <p>{text}</p>, else: nil}
+      {children}
+    </div>
+  end
+
+  def Sparkline(values, width \\ 560, height \\ 120, label \\ "") do
+    n = length(values)
+
+    if n < 2 do
+      nil
+    else
+      min_v = Enum.min(values)
+      max_v = Enum.max(values)
+      span = max(1, max_v - min_v)
+      pad = 6
+
+      pts =
+        values
+        |> Enum.with_index()
+        |> Enum.map(fn {v, i} ->
+          x = Float.round(pad + i * (width - 2 * pad) / (n - 1), 1)
+          y = Float.round(height - pad - (v - min_v) * (height - 2 * pad) / span, 1)
+          {x, y}
+        end)
+
+      line = Enum.map_join(pts, " ", fn {x, y} -> "#{x},#{y}" end)
+      area = "#{pad},#{height - pad} #{line} #{width - pad},#{height - pad}"
+      {lx, ly} = List.last(pts)
+      first_val = hd(values)
+      last_val = List.last(values)
+      aria = if label != "", do: label, else: "From #{first_val} to #{last_val}"
+
+      <figure class="sparkline">
+        <svg viewBox={"0 0 #{width} #{height}"} role="img" aria-label={aria} preserveAspectRatio="none">
+          <polygon points={area} class="spark-area" />
+          <polyline points={line} class="spark-line" fill="none" />
+          <circle cx={lx} cy={ly} r="3.5" class="spark-dot" />
+        </svg>
+        <figcaption>
+          <span>{Format.short_num(first_val)}</span>
+          <span class="muted">{label}</span>
+          <strong>{Format.short_num(last_val)}</strong>
+        </figcaption>
+      </figure>
+    end
+  end
+
+  def Bars(values, height \\ 90, label \\ "") do
+    max_v = max(1, if(values == [], do: 1, else: Enum.max(values)))
+    n = length(values)
+    w = 8
+    gap = 3
+    width = n * (w + gap)
+
+    bars =
+      values
+      |> Enum.with_index()
+      |> Enum.map(fn {v, i} ->
+        h = max(1, round(v * (height - 4) / max_v))
+        %{"x" => i * (w + gap), "y" => height - h, "h" => h, "v" => v, "day" => n - 1 - i}
+      end)
+
+    <figure class="bars">
+      <svg viewBox={"0 0 #{width} #{height}"} role="img" aria-label={label}>
+        {Enum.map(bars, fn b ->
+          day_label = if b["day"] == 0, do: "today", else: "#{b["day"]} days ago"
+          <rect x={b["x"]} y={b["y"]} width={w} height={b["h"]} rx="2"><title>{b["v"]} posts, {day_label}</title></rect>
+        end)}
+      </svg>
+      <figcaption class="muted">{label}</figcaption>
+    </figure>
+  end
+
+  def ActivityGrid(grid) do
+    max_v =
+      grid
+      |> List.flatten()
+      |> Enum.reduce(1, &max/2)
+
+    days = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}
+
+    <div class="heat" role="img" aria-label="Posting activity by weekday and hour, UTC">
+      {Enum.map(0..6, fn d ->
+        day_name = elem(days, d)
+        row = Enum.at(grid, d, [])
+
+        <div class="heat-row">
+          <span class="heat-day">{day_name}</span>
+          {Enum.map(0..23, fn h ->
+            cnt = Enum.at(row, h, 0)
+            v = Float.round(cnt / max_v, 2)
+            hh = h |> Integer.to_string() |> String.pad_leading(2, "0")
+            <span class="heat-cell" style={%{"--v" => v}} title={"#{day_name} #{hh}:00 — #{cnt} posts"}></span>
+          end)}
+        </div>
+      end)}
+      <div class="heat-row heat-axis"><span class="heat-day"></span><span>0h</span><span>6h</span><span>12h</span><span>18h</span><span>23h</span></div>
+    </div>
+  end
+end

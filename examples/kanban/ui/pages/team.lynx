@@ -1,0 +1,118 @@
+defmodule Kanban.Ui.Pages.Team do
+  alias Kanban.Ui.Actions.KanbanActions, as: Actions
+  alias Lyn.Page
+
+  def Team do
+    user = Actions.current_user()
+    if user == nil, do: Page.redirect("/login")
+    is_lead = is_map(user) and to_string(user["role"] || "") in ["admin", "lead"]
+
+    team = live(Actions.load_team_workload())
+    toast = context("toast", "")
+    recipient = state(to_string((user && user["email"]) || "maya@sprintflow.io"))
+    sending = state(false)
+    mail_err = state("")
+
+    Page.title("Team Workload & Email Digest — SprintFlow")
+
+    send_digest = fn e ->
+      e.preventDefault()
+      sending = true
+      mail_err = ""
+
+      try do
+        res = Actions.send_sprint_digest(recipient)
+        team = Actions.load_team_workload()
+        toast = "Queued & delivered Sprint Digest email (#" <> to_string(res["jobId"]) <> ") to " <> res["to"] <> "!"
+      rescue
+        err -> mail_err = Exception.message(err)
+      end
+
+      sending = false
+    end
+
+    <div class="page">
+      <header class="page-head">
+        <div>
+          <h1>Team Capacity &amp; Digest</h1>
+          <p class="muted">
+            Live story-point utilization · {team["unassignedCount"]} unassigned task(s) ({team["unassignedPts"]} pts)
+          </p>
+        </div>
+      </header>
+
+      <section class="team-grid">
+        {Enum.map(team["members"] || [], fn m ->
+          <article key={m["id"]} class="panel">
+            <div class="row-between">
+              <div class="row-gap">
+                <div class="avatar" style={%{"background" => m["avatar_color"]}}>
+                  {m["name"] |> String.slice(0, 2) |> String.upcase()}
+                </div>
+                <div>
+                  <strong>{m["name"]}</strong>
+                  <div class="small muted">{m["title"]}</div>
+                </div>
+              </div>
+              <span class={["pill", "pill-" <> m["status"]]}>{String.upcase(m["status"])}</span>
+            </div>
+
+            <div class="util-bar-wrap">
+              <div class="row-between small">
+                <span>Active Load</span>
+                <strong>{m["open_pts"]} / {m["capacity_pts"]} pts ({m["utilization_pct"]}%)</strong>
+              </div>
+              <div class="progress-track">
+                <div
+                  class={["progress-fill", if(m["utilization_pct"] > 100, do: "fill-danger")]}
+                  style={%{"width" => to_string(min(100, m["utilization_pct"])) <> "%"}}
+                ></div>
+              </div>
+            </div>
+
+            <div class="row-between small muted">
+              <span>{m["open_tasks"]} open · {m["done_pts"]} pts done</span>
+              <span>{m["urgent"]} urgent · {m["bugs"]} bugs</span>
+            </div>
+          </article>
+        end)}
+      </section>
+
+      <section class="panel">
+        <div class="row-between">
+          <div>
+            <h2>Queueable Email Digest (Lyn Mailer + Queue)</h2>
+            <p class="small muted">
+              Dispatches an HTML + plain-text workload digest via <code>Mailer.queue()</code> ({team["sentDigestsCount"]} sent to dev mail log)
+            </p>
+          </div>
+        </div>
+
+        {if is_lead do
+          <form class="inline-form" onSubmit={send_digest}>
+            <input
+              type="email"
+              value={recipient}
+              onInput={fn e -> recipient = e.target.value end}
+              placeholder="recipient@sprintflow.io"
+              required
+            />
+            <button type="submit" class="btn btn-primary" disabled={sending}>
+              {if sending, do: "Sending...", else: "✉ Send Digest Email"}
+            </button>
+          </form>
+        else
+          <p class="small muted">Switch to Admin or Lead role in the sidebar to trigger team digest emails.</p>
+        end}
+
+        {if mail_err != "", do: <div class="alert alert-danger">{mail_err}</div>, else: nil}
+
+        {if team["lastDigest"] != "" do
+          <pre class="mail-preview">{team["lastDigest"]}</pre>
+        else
+          nil
+        end}
+      </section>
+    </div>
+  end
+end

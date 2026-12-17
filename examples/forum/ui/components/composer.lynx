@@ -1,0 +1,676 @@
+defmodule Forum.Ui.Components.Composer do
+  alias Forum.Ui.Actions.Posts, warn: false
+
+  def Composer(thread_id, signed_in, locked, staff, suspended, trust, title) do
+    cond do
+      not signed_in ->
+        <div class="composer composer-guest" id="reply">
+          <p>
+            <strong>Join the conversation.</strong>{" "}
+            <a href={"/login?next=/t/" <> to_string(thread_id)}>Sign in</a> or <a href="/signup">create an account</a> to reply.
+          </p>
+        </div>
+
+      locked and not staff ->
+        <div class="composer composer-locked" id="reply">🔒 This thread is locked. New replies are closed.</div>
+
+      suspended ->
+        <div class="composer composer-locked" id="reply">Your account is suspended, so you can’t reply right now.</div>
+
+      true ->
+        <ComposerForm thread_id={thread_id} trust={trust} title={title} />
+    end
+  end
+
+  def ComposerForm(thread_id, trust, title) do
+    body = context("draft", "")
+    reply_to = context("replyTo", %{"id" => 0, "number" => 0, "username" => ""})
+    tab = state("write")
+    busy = state(false)
+    error = state("")
+    mentions = state([])
+    mention_at = state(-1)
+    mention_timer = state(0)
+    restorable = state("")
+    draft_key = "agora:draft:" <> to_string(thread_id)
+    body_len = String.length(body)
+
+    {_, _, _, _, run_mentions, _} =
+      call(
+        fn tok ->
+          mentions = Posts.mention_suggestions(tok)
+          mention_at = 0
+        end,
+        lazy: true
+      )
+
+    apply_wrap = fn before_s, after_s, placeholder ->
+      ta = document.getElementById("composer-body")
+      s_idx = if ta, do: ta.selectionStart || 0, else: 0
+      e_idx = if ta, do: ta.selectionEnd || 0, else: 0
+      sel = String.slice(body, s_idx, max(0, e_idx - s_idx))
+      mid = if sel != "", do: sel, else: placeholder
+      body = String.slice(body, 0, s_idx) <> before_s <> mid <> after_s <> String.slice(body, e_idx, String.length(body))
+    end
+
+    apply_prefix = fn prefix ->
+      ta = document.getElementById("composer-body")
+      s_idx = if ta, do: ta.selectionStart || 0, else: 0
+      e_idx = if ta, do: ta.selectionEnd || 0, else: 0
+      before_sel = String.slice(body, 0, s_idx)
+      before_lines = String.split(before_sel, "\n")
+      last_partial = Enum.at(before_lines, length(before_lines) - 1) || ""
+      line_start = s_idx - String.length(last_partial)
+      block = String.slice(body, line_start, max(0, e_idx - line_start))
+      prefixed = block |> String.split("\n") |> Enum.map(fn l -> prefix <> l end) |> Enum.join("\n")
+      tail_start = max(e_idx, line_start)
+      body = String.slice(body, 0, line_start) <> prefixed <> String.slice(body, tail_start, String.length(body))
+    end
+
+    apply_mention = fn caret, uname ->
+      head = String.slice(body, 0, caret)
+      parts = String.split(head, "@")
+      n = length(parts)
+      cand = if n >= 2, do: Enum.at(parts, n - 1) || "", else: ""
+      at_pos = max(0, caret - String.length(cand) - 1)
+      body = String.slice(body, 0, at_pos) <> "@" <> uname <> " " <> String.slice(body, caret, String.length(body))
+      mentions = []
+    end
+
+    <form
+      class="composer"
+      id="reply"
+      onSubmit={fn e ->
+        e.preventDefault()
+        busy = true
+        error = ""
+
+        try do
+          r = Posts.reply_to_thread(thread_id, body, reply_to["id"] || 0)
+          localStorage.removeItem(draft_key)
+          body = ""
+          reply_to = %{"id" => 0, "number" => 0, "username" => ""}
+          tab = "write"
+          navigate(r["url"])
+        rescue
+          ex -> error = Exception.message(ex)
+        end
+
+        busy = false
+      end}
+    >
+      <div class="composer-head">
+        <h2 class="composer-title">Reply to “{title}”</h2>
+        {if (reply_to["id"] || 0) > 0 do
+          <span class="replying-to">
+            ↩ replying to @{reply_to["username"]} #{reply_to["number"]}{" "}
+            <button
+              type="button"
+              class="link-btn"
+              aria-label="Reply to the thread instead"
+              onClick={fn -> reply_to = %{"id" => 0, "number" => 0, "username" => ""} end}
+            >
+              ✕
+            </button>
+          </span>
+        else
+          nil
+        end}
+      </div>
+
+      {if restorable != "" do
+        <div class="flash flash-info">
+          You have an unsent draft here.{" "}
+          <button
+            type="button"
+            class="link-btn"
+            onClick={fn ->
+              body = restorable
+              restorable = ""
+            end}
+          >
+            Restore it
+          </button>{" "}
+          <button
+            type="button"
+            class="link-btn"
+            onClick={fn ->
+              localStorage.removeItem(draft_key)
+              restorable = ""
+            end}
+          >
+            Discard
+          </button>
+        </div>
+      else
+        nil
+      end}
+
+      <div class="editor">
+        <div class="editor-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={if tab == "write", do: "true", else: "false"}
+            class={["tab", if(tab == "write", do: "on")]}
+            onClick={fn -> tab = "write" end}
+          >
+            Write
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={if tab == "preview", do: "true", else: "false"}
+            class={["tab", if(tab == "preview", do: "on")]}
+            onClick={fn ->
+              tab = "preview"
+              pv = document.getElementById("composer-preview")
+
+              if pv do
+                pv.innerHTML = "<p class=\"muted\">Rendering…</p>"
+                pv.innerHTML = Posts.preview_markdown(body)
+              end
+            end}
+          >
+            Preview
+          </button>
+          <div class="toolbar" role="toolbar" aria-label="Formatting" hidden={tab != "write"}>
+            <button type="button" title="Bold (wraps the selection)" onClick={fn -> apply_wrap.("**", "**", "bold text") end}><b>B</b></button>
+            <button type="button" title="Italic" onClick={fn -> apply_wrap.("*", "*", "italic text") end}><i>I</i></button>
+            <button type="button" title="Strikethrough" onClick={fn -> apply_wrap.("~~", "~~", "struck") end}><s>S</s></button>
+            <button type="button" title="Inline code" onClick={fn -> apply_wrap.("`", "`", "code") end}>{"</>"}</button>
+            <button type="button" title="Code block" onClick={fn -> apply_wrap.("\n```php\n", "\n```\n", "// code") end}>{"{ }"}</button>
+            <button type="button" title="Link" onClick={fn -> apply_wrap.("[", "](https://)", "link text") end}>🔗</button>
+            <button type="button" title="Quote the selected lines" onClick={fn -> apply_prefix.("> ") end}>❝</button>
+            <button type="button" title="Bulleted list" onClick={fn -> apply_prefix.("- ") end}>•</button>
+            <button type="button" title="Spoiler" onClick={fn -> apply_wrap.("||", "||", "hidden text") end}>▒</button>
+          </div>
+        </div>
+
+        <div class="editor-surface" hidden={tab != "write"}>
+          <label class="sr-only" for="composer-body">Your reply</label>
+          <textarea
+            id="composer-body"
+            class="editor-textarea"
+            rows="7"
+            placeholder="Write a reply… Markdown works. @ to mention, Ctrl+Enter to send."
+            value={body}
+            onFocus={fn ->
+              if body == "" and restorable == "" do
+                saved = localStorage.getItem(draft_key)
+
+                if saved != nil and saved != "" do
+                  restorable = saved
+                end
+              end
+            end}
+            onInput={fn e ->
+              body = e.target.value
+              localStorage.setItem(draft_key, body)
+              caret = e.target.selectionStart || 0
+              head = String.slice(body, 0, caret)
+              parts = String.split(head, "@")
+              n = length(parts)
+
+              tok =
+                if n < 2 do
+                  "-"
+                else
+                  cand = Enum.at(parts, n - 1) || ""
+                  prev_chunk = Enum.at(parts, n - 2) || ""
+                  prev_len = String.length(prev_chunk)
+                  prev_ch = if prev_len > 0, do: String.slice(prev_chunk, prev_len - 1, 1), else: ""
+                  ok_prev = prev_chunk == "" or prev_ch == " " or prev_ch == "\n" or prev_ch == "("
+                  if ok_prev and String.length(cand) <= 20 and not String.contains?(cand, " ") and not String.contains?(cand, "\n"), do: cand, else: "-"
+                end
+
+              clearTimeout(mention_timer)
+
+              if tok == "-" do
+                mentions = []
+              else
+                mention_timer = setTimeout(run_mentions, 150, tok)
+              end
+            end}
+            onKeyDown={fn e ->
+              if length(mentions) > 0 and (e.key == "ArrowDown" or e.key == "ArrowUp") do
+                e.preventDefault()
+                mention_at = if e.key == "ArrowDown", do: min(length(mentions) - 1, mention_at + 1), else: max(0, mention_at - 1)
+              else
+                if length(mentions) > 0 and (e.key == "Enter" or e.key == "Tab") do
+                  e.preventDefault()
+                  picked = Enum.at(mentions, mention_at)
+                  if picked, do: apply_mention.(e.target.selectionStart || 0, picked["username"])
+                else
+                  if length(mentions) > 0 and e.key == "Escape" do
+                    mentions = []
+                  else
+                    if (e.ctrlKey or e.metaKey) and e.key == "Enter" do
+                      e.preventDefault()
+                      btn = document.getElementById("composer-submit")
+                      if btn, do: btn.click()
+                    end
+                  end
+                end
+              end
+            end}
+          ></textarea>
+          {if length(mentions) > 0 do
+            <ul class="mention-list" role="listbox" aria-label="People">
+              {Enum.map(Enum.with_index(mentions), fn pair ->
+                m = elem(pair, 0)
+                i = elem(pair, 1)
+                mparts = Enum.reject(String.split(String.trim(m["name"]), " "), fn w -> w == "" end)
+                minit = String.upcase(String.slice(Enum.at(mparts, 0) || "", 0, 1) <> if(length(mparts) > 1, do: String.slice(Enum.at(mparts, length(mparts) - 1) || "", 0, 1), else: ""))
+
+                <li
+                  key={m["username"]}
+                  role="option"
+                  aria-selected={if i == mention_at, do: "true", else: "false"}
+                  class={if i == mention_at, do: "active", else: ""}
+                  onMouseDown={fn e ->
+                    e.preventDefault()
+                    ta = document.getElementById("composer-body")
+                    apply_mention.(if(ta, do: ta.selectionStart || 0, else: 0), m["username"])
+                  end}
+                >
+                  <span class="avatar avatar-xs" style={%{"--h" => m["hue"]}}>{minit}</span>
+                  <strong>@{m["username"]}</strong> <span class="muted">{m["name"]}</span>
+                </li>
+              end)}
+            </ul>
+          else
+            nil
+          end}
+        </div>
+        <div id="composer-preview" class="editor-preview md" hidden={tab != "preview"} aria-live="polite"></div>
+      </div>
+
+      {if error != "", do: <div class="flash flash-danger" role="alert">{error}</div>, else: nil}
+
+      <div class="composer-foot">
+        <span class={if body_len > 19_000, do: "counter warn", else: "counter"}>{body_len} / 20000</span>
+        {if trust == 0, do: <span class="hint">New members wait 30 s between posts and can add 2 links.</span>, else: nil}
+        <span class="spacer"></span>
+        {if body != "" do
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            onClick={fn ->
+              if confirm("Discard this reply?") do
+                body = ""
+                localStorage.removeItem(draft_key)
+                reply_to = %{"id" => 0, "number" => 0, "username" => ""}
+              end
+            end}
+          >
+            Discard
+          </button>
+        else
+          nil
+        end}
+        <button id="composer-submit" type="submit" class="btn btn-primary" disabled={busy or String.length(String.trim(body)) < 8}>
+          {if busy, do: "Posting…", else: "Post reply"}
+        </button>
+      </div>
+    </form>
+  end
+
+  def NewThreadForm(categories, initial_category, trust, known_tags) do
+    title = state("")
+    category_id = state(initial_category)
+    tags = state([])
+    tag_input = state("")
+    body = state("")
+    tab = state("write")
+    similar = state([])
+    sim_timer = state(0)
+    poll_on = state(false)
+    poll_q = state("")
+    opts = state(["", "", "", "", "", ""])
+    opt_count = state(2)
+    poll_multiple = state(false)
+    poll_days = state(0)
+    error = state("")
+    busy = state(false)
+    restorable = state(false)
+
+    {_, _, _, _, run_similar, _} =
+      call(
+        fn typed ->
+          found = Posts.similar_to(typed)
+          if typed == title, do: similar = found
+        end,
+        lazy: true
+      )
+
+    apply_wrap = fn before_s, after_s, placeholder ->
+      ta = document.getElementById("nt-body")
+      s_idx = if ta, do: ta.selectionStart || 0, else: 0
+      e_idx = if ta, do: ta.selectionEnd || 0, else: 0
+      sel = String.slice(body, s_idx, max(0, e_idx - s_idx))
+      mid = if sel != "", do: sel, else: placeholder
+      body = String.slice(body, 0, s_idx) <> before_s <> mid <> after_s <> String.slice(body, e_idx, String.length(body))
+    end
+
+    apply_prefix = fn prefix ->
+      ta = document.getElementById("nt-body")
+      s_idx = if ta, do: ta.selectionStart || 0, else: 0
+      e_idx = if ta, do: ta.selectionEnd || 0, else: 0
+      before_sel = String.slice(body, 0, s_idx)
+      before_lines = String.split(before_sel, "\n")
+      last_partial = Enum.at(before_lines, length(before_lines) - 1) || ""
+      line_start = s_idx - String.length(last_partial)
+      block = String.slice(body, line_start, max(0, e_idx - line_start))
+      prefixed = block |> String.split("\n") |> Enum.map(fn l -> prefix <> l end) |> Enum.join("\n")
+      tail_start = max(e_idx, line_start)
+      body = String.slice(body, 0, line_start) <> prefixed <> String.slice(body, tail_start, String.length(body))
+    end
+
+    tag_needle = String.downcase(String.trim(tag_input))
+
+    tag_matches =
+      known_tags
+      |> Enum.filter(fn t -> tag_input != "" and String.starts_with?(t, tag_needle) and not Enum.member?(tags, t) end)
+      |> Enum.take(6)
+
+    selected = Enum.filter(categories, fn c -> c["id"] == category_id end)
+    is_qa = length(selected) > 0 and Enum.at(selected, 0)["qa"] == true
+    title_len = String.length(String.trim(title))
+
+    <form
+      class="new-thread"
+      onSubmit={fn e ->
+        e.preventDefault()
+        busy = true
+        error = ""
+
+        try do
+          poll_map = %{
+            "enabled" => poll_on,
+            "question" => poll_q,
+            "options" => Enum.take(opts, opt_count),
+            "multiple" => poll_multiple,
+            "days" => poll_days
+          }
+
+          url = Posts.start_thread(category_id, title, body, tags, poll_map)
+          localStorage.removeItem("agora:draft:new")
+          navigate(url)
+        rescue
+          ex ->
+            error = Exception.message(ex)
+            busy = false
+        end
+      end}
+    >
+      {if restorable do
+        <div class="flash flash-info">
+          You have an unsent thread draft.{" "}
+          <button
+            type="button"
+            class="link-btn"
+            onClick={fn ->
+              d = json_decode(to_string(localStorage.getItem("agora:draft:new") || "")) || %{}
+              title = d["title"] || ""
+              body = d["body"] || ""
+              restorable = false
+            end}
+          >
+            Restore it
+          </button>{" "}
+          <button
+            type="button"
+            class="link-btn"
+            onClick={fn ->
+              localStorage.removeItem("agora:draft:new")
+              restorable = false
+            end}
+          >
+            Discard
+          </button>
+        </div>
+      else
+        nil
+      end}
+
+      <div class="field">
+        <label for="nt-title">Title</label>
+        <input
+          id="nt-title"
+          class="input input-lg"
+          maxlength="120"
+          placeholder="What is your question or topic? Be specific."
+          value={title}
+          onFocus={fn ->
+            if title == "" and body == "" do
+              saved = localStorage.getItem("agora:draft:new")
+              restorable = saved != nil and saved != ""
+            end
+          end}
+          onInput={fn e ->
+            title = e.target.value
+            localStorage.setItem("agora:draft:new", json_encode(%{"title" => title, "body" => body}))
+            clearTimeout(sim_timer)
+            typed = title
+            sim_timer = setTimeout(run_similar, 350, typed)
+          end}
+        />
+        <div class="field-foot">
+          <span class={if title_len > 0 and title_len < 10, do: "hint warn", else: "hint"}>
+            {if title_len > 0 and title_len < 10, do: "At least 10 characters", else: "A good title is a question someone would search for."}
+          </span>
+          <span class="counter">{title_len} / 120</span>
+        </div>
+        {if length(similar) > 0 do
+          <div class="similar">
+            <div class="similar-head">Similar threads. Your answer may already be here:</div>
+            <ul>
+              {Enum.map(similar, fn s ->
+                <li key={s["id"]}>
+                  <a href={"/t/" <> to_string(s["id"])} target="_blank">{s["title"]}</a>{" "}
+                  <span class="muted">{s["replies"]} replies{if s["solved"], do: " · ✓ solved", else: ""}</span>
+                </li>
+              end)}
+            </ul>
+          </div>
+        else
+          nil
+        end}
+      </div>
+
+      <div class="field-row">
+        <div class="field">
+          <label for="nt-cat">Category</label>
+          <select id="nt-cat" class="input" value={to_string(category_id)} onChange={fn e -> category_id = String.to_integer(e.target.value) end}>
+            <option value="0">Choose a category…</option>
+            {Enum.map(categories, fn c ->
+              <option key={c["id"]} value={to_string(c["id"])} disabled={not c["allowed"]}>
+                {c["label"]}{if c["allowed"], do: "", else: " (trust level " <> to_string(c["minTrust"]) <> ")"}
+              </option>
+            end)}
+          </select>
+          {if is_qa, do: <div class="hint">Question category: you can mark the reply that solves it.</div>, else: nil}
+        </div>
+        <div class="field">
+          <label for="nt-tags">Tags <span class="muted">(up to 5)</span></label>
+          <div class="tag-input">
+            {Enum.map(tags, fn t ->
+              <span key={t} class="tag tag-removable">
+                #{t}
+                <button
+                  type="button"
+                  aria-label={"Remove tag " <> t}
+                  onClick={fn -> tags = Enum.filter(tags, fn x -> x != t end) end}
+                >
+                  ×
+                </button>
+              </span>
+            end)}
+            <input
+              id="nt-tags"
+              placeholder={if length(tags) < 5, do: "type, then Enter", else: ""}
+              disabled={length(tags) >= 5}
+              value={tag_input}
+              onInput={fn e -> tag_input = e.target.value end}
+              onKeyDown={fn e ->
+                clean =
+                  tag_input
+                  |> String.replace(",", "")
+                  |> String.replace("#", "")
+                  |> String.replace(" ", "-")
+                  |> String.trim()
+                  |> String.downcase()
+
+                if (e.key == "Enter" or e.key == ",") and clean != "" do
+                  e.preventDefault()
+
+                  if not Enum.member?(tags, clean) and length(tags) < 5 do
+                    tags = tags ++ [clean]
+                  end
+
+                  tag_input = ""
+                else
+                  if e.key == "Backspace" and tag_input == "" and length(tags) > 0 do
+                    tags = Enum.take(tags, length(tags) - 1)
+                  end
+                end
+              end}
+            />
+          </div>
+          {if length(tag_matches) > 0 do
+            <div class="tag-suggest">
+              {Enum.map(tag_matches, fn t ->
+                <button
+                  key={t}
+                  type="button"
+                  class="tag"
+                  onClick={fn ->
+                    tags = tags ++ [t]
+                    tag_input = ""
+                  end}
+                >
+                  #{t}
+                </button>
+              end)}
+            </div>
+          else
+            nil
+          end}
+        </div>
+      </div>
+
+      <div class="editor">
+        <div class="editor-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={if tab == "write", do: "true", else: "false"}
+            class={["tab", if(tab == "write", do: "on")]}
+            onClick={fn -> tab = "write" end}
+          >
+            Write
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={if tab == "preview", do: "true", else: "false"}
+            class={["tab", if(tab == "preview", do: "on")]}
+            onClick={fn ->
+              tab = "preview"
+              pv = document.getElementById("nt-preview")
+              if pv, do: pv.innerHTML = Posts.preview_markdown(body)
+            end}
+          >
+            Preview
+          </button>
+          <div class="toolbar" role="toolbar" aria-label="Formatting" hidden={tab != "write"}>
+            <button type="button" title="Bold" onClick={fn -> apply_wrap.("**", "**", "bold text") end}><b>B</b></button>
+            <button type="button" title="Italic" onClick={fn -> apply_wrap.("*", "*", "italic text") end}><i>I</i></button>
+            <button type="button" title="Inline code" onClick={fn -> apply_wrap.("`", "`", "code") end}>{"</>"}</button>
+            <button type="button" title="Code block" onClick={fn -> apply_wrap.("\n```\n", "\n```\n", "code") end}>{"{ }"}</button>
+            <button type="button" title="Link" onClick={fn -> apply_wrap.("[", "](https://)", "link text") end}>🔗</button>
+            <button type="button" title="Quote" onClick={fn -> apply_prefix.("> ") end}>❝</button>
+            <button type="button" title="List" onClick={fn -> apply_prefix.("- ") end}>•</button>
+            <button type="button" title="Table" onClick={fn -> apply_wrap.("\n| Column | Column |\n| --- | --- |\n| ", " | |\n", "cell") end}>▦</button>
+          </div>
+        </div>
+        <div class="editor-surface" hidden={tab != "write"}>
+          <label class="sr-only" for="nt-body">Body</label>
+          <textarea
+            id="nt-body"
+            class="editor-textarea"
+            rows="12"
+            placeholder="Describe it. What did you try? What happened? What did you expect? Code blocks help a lot."
+            value={body}
+            onInput={fn e ->
+              body = e.target.value
+              localStorage.setItem("agora:draft:new", json_encode(%{"title" => title, "body" => body}))
+            end}
+            onKeyDown={fn e ->
+              if (e.ctrlKey or e.metaKey) and e.key == "Enter" do
+                e.preventDefault()
+                btn = document.getElementById("nt-submit")
+                if btn, do: btn.click()
+              end
+            end}
+          ></textarea>
+        </div>
+        <div id="nt-preview" class="editor-preview md" hidden={tab != "preview"}></div>
+      </div>
+
+      <div class="poll-builder">
+        <label class="check">
+          <input type="checkbox" checked={poll_on} disabled={trust < 1} onChange={fn e -> poll_on = e.target.checked end} />
+          Add a poll {if trust < 1, do: <span class="muted">(unlocks at trust level 1)</span>, else: nil}
+        </label>
+        <div class="poll-fields" hidden={not poll_on}>
+          <input class="input" placeholder="Poll question" value={poll_q} onInput={fn e -> poll_q = e.target.value end} />
+          <input class="input" placeholder="Option 1" value={Enum.at(opts, 0)} onInput={fn e -> opts = List.replace_at(opts, 0, e.target.value) end} />
+          <input class="input" placeholder="Option 2" value={Enum.at(opts, 1)} onInput={fn e -> opts = List.replace_at(opts, 1, e.target.value) end} />
+          <input class="input" placeholder="Option 3" hidden={opt_count < 3} value={Enum.at(opts, 2)} onInput={fn e -> opts = List.replace_at(opts, 2, e.target.value) end} />
+          <input class="input" placeholder="Option 4" hidden={opt_count < 4} value={Enum.at(opts, 3)} onInput={fn e -> opts = List.replace_at(opts, 3, e.target.value) end} />
+          <input class="input" placeholder="Option 5" hidden={opt_count < 5} value={Enum.at(opts, 4)} onInput={fn e -> opts = List.replace_at(opts, 4, e.target.value) end} />
+          <input class="input" placeholder="Option 6" hidden={opt_count < 6} value={Enum.at(opts, 5)} onInput={fn e -> opts = List.replace_at(opts, 5, e.target.value) end} />
+          <div class="poll-builder-row">
+            <button type="button" class="btn btn-sm" disabled={opt_count >= 6} onClick={fn -> opt_count = opt_count + 1 end}>+ Option</button>
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost"
+              disabled={opt_count <= 2}
+              onClick={fn ->
+                opts = List.replace_at(opts, opt_count - 1, "")
+                opt_count = opt_count - 1
+              end}
+            >
+              − Option
+            </button>
+            <label class="check">
+              <input type="checkbox" checked={poll_multiple} onChange={fn e -> poll_multiple = e.target.checked end} /> Allow several choices
+            </label>
+            <label>
+              Closes{" "}
+              <select class="input input-sm" value={to_string(poll_days)} onChange={fn e -> poll_days = String.to_integer(e.target.value) end}>
+                <option value="0">never</option>
+                <option value="1">in 1 day</option>
+                <option value="3">in 3 days</option>
+                <option value="7">in a week</option>
+                <option value="30">in a month</option>
+              </select>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      {if error != "", do: <div class="flash flash-danger" role="alert">{error}</div>, else: nil}
+
+      <div class="composer-foot">
+        <span class="hint">Markdown works. Ctrl+Enter to post.</span>
+        <span class="spacer"></span>
+        <button id="nt-submit" type="submit" class="btn btn-primary" disabled={busy or title_len < 10 or category_id == 0 or String.length(String.trim(body)) < 8}>
+          {if busy, do: "Posting…", else: "Start thread"}
+        </button>
+      </div>
+    </form>
+  end
+end

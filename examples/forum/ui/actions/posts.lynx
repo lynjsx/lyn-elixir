@@ -1,0 +1,190 @@
+defmodule Forum.Ui.Actions.Posts do
+  alias Lyn.Runtime.RpcError
+  alias Forum.App.{Auth, Db, Format, Forum, Markdown, Moderation, Search, Users}
+
+  def post_url(post_id :: integer) do
+    loc = Forum.post_location(post_id) || raise RpcError.new("Post not found.", 404)
+    "/t/#{loc["threadId"]}?page=#{loc["page"]}#p#{loc["number"]}"
+  end
+
+  def reply_to_thread(thread_id :: integer, body :: string, reply_to_id :: integer \\ 0) do
+    user = Auth.require_user()
+    res = Forum.create_post(user, thread_id, String.trim(body), if(reply_to_id > 0, do: reply_to_id, else: nil))
+    held = Moderation.screen_post(res["postId"])
+    %{"url" => "/t/#{thread_id}?page=#{res["page"]}#p#{res["number"]}", "held" => held}
+  end
+
+  def start_thread(category_id :: integer, title :: string, body :: string, tags :: list, poll :: map) do
+    user = Auth.require_user()
+    poll_arg = if Map.get(poll, "enabled"), do: poll, else: nil
+    res = Forum.create_thread(user, category_id, title, String.trim(body), tags, poll_arg)
+    Moderation.screen_post(res["postId"])
+    "/t/#{res["threadId"]}"
+  end
+
+  def preview_markdown(body :: string) do
+    _ = Auth.require_user()
+
+    if String.length(body) > 20_000 do
+      raise RpcError.new("Too long to preview.", 413)
+    end
+
+    if String.trim(body) == "" do
+      "<p class=\"muted\">Nothing to preview yet.</p>"
+    else
+      Markdown.render_markdown(body)
+    end
+  end
+
+  def save_edit(post_id :: integer, body :: string, reason :: string \\ "") do
+    Forum.edit_post(Auth.require_user(), post_id, body, reason)
+  end
+
+  def remove_post(post_id :: integer, reason :: string \\ "") do
+    res = Forum.delete_post(Auth.require_user(), post_id, reason)
+    %{"redirect" => Map.get(res, "redirect", "")}
+  end
+
+  def undelete_post(post_id :: integer) do
+    Forum.restore_post(Auth.require_user(), post_id)
+    true
+  end
+
+  def cast_vote(post_id :: integer, value :: integer) do
+    Forum.vote_post(Auth.require_user(), post_id, value)
+  end
+
+  def react(post_id :: integer, emoji :: string) do
+    Forum.toggle_reaction(Auth.require_user(), post_id, emoji)
+  end
+
+  def bookmark(post_id :: integer) do
+    Forum.toggle_bookmark(Auth.require_user(), post_id)
+  end
+
+  def accept_answer(post_id :: integer) do
+    Forum.toggle_solution(Auth.require_user(), post_id)
+    post_url(post_id)
+  end
+
+  def flag(post_id :: integer, reason :: string, detail :: string \\ "") do
+    Moderation.flag_post(Auth.require_user(), post_id, reason, detail)
+  end
+
+  def set_hidden(post_id :: integer, hidden :: boolean, reason :: string \\ "") do
+    Moderation.set_post_hidden(Auth.require_user(), post_id, hidden, reason)
+    hidden
+  end
+
+  def revisions_of(post_id :: integer) do
+    viewer = Auth.current_user()
+
+    p =
+      Db.row(
+        "SELECT p.hidden_reason, p.deleted_at, p.user_id, t.category_id FROM posts p JOIN threads t ON t.id = p.thread_id WHERE p.id = ?",
+        [post_id]
+      ) || raise RpcError.new("Post not found.", 404)
+
+    own = viewer != nil and Format.to_int(viewer["id"]) == Format.to_int(p["user_id"])
+    vis = Forum.visible_category_ids(viewer)
+
+    if Format.to_int(p["category_id"]) not in vis or ((p["hidden_reason"] != nil or p["deleted_at"] != nil) and not own and not Users.staff?(viewer)) do
+      raise RpcError.new("Post not found.", 404)
+    end
+
+    Forum.post_revisions(post_id)
+    |> Enum.map(fn r ->
+      Map.put(r, "when", Format.format_utc_datetime(r["createdAt"]) <> " UTC")
+    end)
+  end
+
+  def mention_suggestions(prefix :: string) do
+    _ = Auth.require_user()
+    Users.suggest_users(prefix, 6)
+  end
+
+  def vote_poll(poll_id :: integer, option_ids :: list) do
+    Forum.cast_poll_vote(Auth.require_user(), poll_id, option_ids)
+  end
+
+  def close_poll(poll_id :: integer, closed :: boolean) do
+    Forum.set_poll_closed(Auth.require_user(), poll_id, closed)
+  end
+
+  def set_thread_notify(thread_id :: integer, level :: string) do
+    Forum.set_subscription(Auth.require_user(), thread_id, level)
+  end
+
+  def moderate_thread(thread_id :: integer, changes :: map) do
+    allowed = Map.take(changes, ["pinned", "locked", "categoryId", "title", "tags"])
+    Moderation.update_thread(Auth.require_user(), thread_id, allowed)
+    "/t/#{thread_id}"
+  end
+
+  def delete_whole_thread(thread_id :: integer, reason :: string \\ "") do
+    user = Auth.require_user()
+    t = Forum.thread_row(thread_id) || raise RpcError.new("Thread not found.", 404)
+
+    if not Users.staff?(user) and (Format.to_int(t["user_id"]) != Format.to_int(user["id"]) or Format.to_int(t["reply_count"]) > 0) do
+      raise RpcError.new("Only moderators can delete a thread with replies.", 403)
+    end
+
+    Forum.delete_thread(user, thread_id, reason)
+    "/"
+  end
+
+  def pulse(thread_id :: integer, after_number :: integer) do
+    t = Forum.thread_row(thread_id) || raise RpcError.new("Thread not found.", 404)
+
+    if t["deleted_at"] != nil or Format.to_int(t["category_id"]) not in Forum.visible_category_ids(Auth.current_user()) do
+      raise RpcError.new("Thread not found.", 404)
+    end
+
+    Forum.thread_pulse(thread_id, after_number)
+  end
+
+  def similar_to(title :: string) do
+    if String.length(String.trim(title)) < 8 do
+      []
+    else
+      Search.similar_threads(title, Forum.visible_category_ids(Auth.current_user()))
+    end
+  end
+
+  def search_suggest(q :: string) do
+    res = Search.quick_suggest(q, Forum.visible_category_ids(Auth.current_user()))
+
+    threads =
+      Enum.map(res["threads"], fn t ->
+        marked =
+          t["titleHtml"]
+          |> String.replace("<mark>", <<1>>)
+          |> String.replace("</mark>", <<2>>)
+          |> Markdown.strip_tags()
+          |> Markdown.decode_entities()
+
+        Map.put(t, "parts", mark_parts(marked))
+      end)
+
+    Map.put(res, "threads", threads)
+  end
+
+  defp mark_parts(s) do
+    s
+    |> String.split(<<1>>)
+    |> Enum.with_index()
+    |> Enum.flat_map(fn
+      {chunk, 0} ->
+        if chunk != "", do: [%{"t" => chunk, "m" => false}], else: []
+
+      {chunk, _} ->
+        case String.split(chunk, <<2>>, parts: 2) do
+          [hit, rest] ->
+            [%{"t" => hit, "m" => true}] ++ if(rest != "", do: [%{"t" => rest, "m" => false}], else: [])
+
+          [hit] ->
+            [%{"t" => hit, "m" => true}]
+        end
+    end)
+  end
+end

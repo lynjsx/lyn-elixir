@@ -1,0 +1,20 @@
+defmodule Coop.Ui.Pages.Employees do
+  alias Coop.Ui.Actions.Auth
+  alias Coop.Ui.Data.Store
+
+  def Employees do
+    m = Auth.page_member()
+    data = Store.get_employees_portal_data(m["id"])
+    badges = Auth.member_badges(m["id"])
+
+    <Shell
+      title="Employees & Loan Configuration"
+      subtitle="Staff directory, role management, configurable loan parameters & store inventory"
+      active_path="/employees"
+      member={data["actor"]}
+      badges={badges}
+    >
+      <EmployeesPortal initial={data} />
+    </Shell>
+  end
+end

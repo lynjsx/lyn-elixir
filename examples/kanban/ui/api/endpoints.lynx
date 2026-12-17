@@ -1,0 +1,219 @@
+defmodule Kanban.Ui.Api.Endpoints do
+  alias Kanban.App.BoardEngine
+  alias Lyn.{Auth, Db, Queue, Storage}
+  alias Lyn.Db.Query
+  alias Lyn.Http.{Response, UploadedFile}
+
+  @admin group: "Dashboard",
+         type: "stats",
+         title: "Workspace Health",
+         description: "Live database record counts and queue depth",
+         order: 1
+  @route "/api/health"
+  def health do
+    Queue.ensure_tables()
+
+    Response.json(%{
+      "ok" => true,
+      "app" => "SprintFlow",
+      "projects" => Db.table("projects") |> Query.count(),
+      "tasks" => Db.table("tasks") |> Query.count(),
+      "users" => Db.table("users") |> Query.count(),
+      "queuePending" => Db.table("_lyn_jobs") |> Query.count()
+    })
+  end
+
+  @admin group: "Dashboard",
+         type: "stats",
+         title: "Project Metrics & WIP",
+         description: "Story-point completion, overdue counts, and per-column WIP status",
+         order: 2,
+         fields: %{"project" => %{"type" => "select", "label" => "Project", "options" => ["SFL", "API", "MOB"]}}
+  @route "/api/projects/metrics"
+  def project_metrics(project \\ "SFL") do
+    code = project |> to_string() |> String.trim() |> String.upcase()
+
+    proj =
+      (Db.table("projects") |> Query.where("code", code) |> Query.first()) ||
+        (Db.table("projects") |> Query.order_by("id", "ASC") |> Query.first())
+
+    if is_nil(proj) do
+      Response.json(%{"error" => "No project found"}, 404)
+    else
+      pid = to_int(proj["id"])
+      cols = Db.table("columns") |> Query.where("project_id", pid) |> Query.order_by("position", "ASC") |> Query.get()
+
+      {done_ids, wip_alerts, col_stats} =
+        Enum.reduce(cols, {MapSet.new(), 0, []}, fn c, {dids, wips, list} ->
+          cid = to_int(c["id"])
+          dids2 = if to_int(c["is_done"]) != 0, do: MapSet.put(dids, cid), else: dids
+          cnt = Db.table("tasks") |> Query.where("column_id", cid) |> Query.count()
+          wip = to_int(c["wip_limit"])
+          exceeded = wip > 0 and cnt > wip
+          wips2 = if exceeded, do: wips + 1, else: wips
+
+          stat = %{
+            "id" => cid,
+            "name" => to_string(c["name"]),
+            "color" => to_string(c["color"]),
+            "count" => cnt,
+            "wipLimit" => wip,
+            "exceeded" => exceeded
+          }
+
+          {dids2, wips2, list ++ [stat]}
+        end)
+
+      tasks = Db.table("tasks") |> Query.where("project_id", pid) |> Query.get()
+      today = Date.utc_today() |> Date.to_iso8601()
+
+      acc =
+        Enum.reduce(tasks, %{total_pts: 0, done_pts: 0, open: 0, done: 0, overdue: 0, unassigned: 0}, fn t, a ->
+          pts = to_int(t["story_points"])
+          is_done = MapSet.member?(done_ids, to_int(t["column_id"]))
+
+          if is_done do
+            %{a | total_pts: a.total_pts + pts, done_pts: a.done_pts + pts, done: a.done + 1}
+          else
+            un = if is_nil(t["assignee_id"]), do: 1, else: 0
+            ov = if is_binary(t["due_date"]) and t["due_date"] != "" and t["due_date"] < today, do: 1, else: 0
+            %{a | total_pts: a.total_pts + pts, open: a.open + 1, unassigned: a.unassigned + un, overdue: a.overdue + ov}
+          end
+        end)
+
+      Response.json(%{
+        "projectCode" => to_string(proj["code"]),
+        "projectName" => to_string(proj["name"]),
+        "totalTasks" => length(tasks),
+        "openTasks" => acc.open,
+        "doneTasks" => acc.done,
+        "totalPoints" => acc.total_pts,
+        "donePoints" => acc.done_pts,
+        "completionPct" => if(acc.total_pts > 0, do: round(acc.done_pts / acc.total_pts * 100), else: 0),
+        "overdueTasks" => acc.overdue,
+        "unassignedTasks" => acc.unassigned,
+        "wipAlerts" => wip_alerts,
+        "columns" => col_stats
+      })
+    end
+  end
+
+  @route "/api/tasks/{taskId}/attachments", method: "POST"
+  def upload_task_attachment(taskId :: integer, file :: UploadedFile) do
+    user = Auth.user()
+    tid = to_int(taskId)
+
+    cond do
+      not is_map(user) ->
+        Response.json(%{"error" => "Sign in to upload attachments."}, 401)
+
+      is_nil(Db.table("tasks") |> Query.where("id", tid) |> Query.first()) ->
+        Response.json(%{"error" => "Task not found."}, 404)
+
+      true ->
+        task = Db.table("tasks") |> Query.where("id", tid) |> Query.first()
+
+        UploadedFile.validate!(file,
+          max_bytes: 5_242_880,
+          allowed_extensions: ~w(png jpg jpeg gif webp pdf txt md csv json zip),
+          field: "file"
+        )
+
+        stored_path = UploadedFile.store(file, "tasks/#{tid}")
+
+        att_id =
+          Db.table("task_attachments")
+          |> Query.insert_get_id(%{
+            "task_id" => tid,
+            "user_id" => to_int(user["id"]),
+            "file_name" => file.name,
+            "storage_path" => stored_path,
+            "mime_type" => file.mime_type,
+            "size_bytes" => file.size,
+            "created_at" => System.system_time(:second)
+          })
+          |> String.to_integer()
+
+        BoardEngine.log_activity(to_int(task["project_id"]), tid, to_string(user["name"]), "uploaded_file", "Attached #{file.name} to #{task["code"]}")
+
+        Response.json(
+          %{
+            "id" => att_id,
+            "task_id" => tid,
+            "file_name" => file.name,
+            "mime_type" => file.mime_type,
+            "size_bytes" => file.size,
+            "download_url" => "/api/attachments/#{att_id}/download"
+          },
+          201
+        )
+    end
+  end
+
+  @route "/api/attachments/{id}/download"
+  def download_attachment(id :: integer) do
+    att = Db.table("task_attachments") |> Query.where("id", to_int(id)) |> Query.first()
+
+    if is_nil(att) do
+      Response.json(%{"error" => "Attachment not found."}, 404)
+    else
+      case Storage.get(to_string(att["storage_path"]), "local") do
+        nil ->
+          Response.json(%{"error" => "Attachment file missing on disk."}, 404)
+
+        bytes ->
+          safe_name = String.replace(to_string(att["file_name"]), ~r/[^A-Za-z0-9._-]/, "_")
+
+          Response.new(
+            200,
+            %{
+              "Content-Type" => to_string(att["mime_type"]),
+              "Content-Disposition" => ~s(attachment; filename="#{safe_name}"),
+              "Cache-Control" => "no-store"
+            },
+            bytes
+          )
+      end
+    end
+  end
+
+  @route "/api/exports/{jobId}/download"
+  def download_export(jobId :: integer) do
+    jid = to_int(jobId)
+    prog = Queue.progress(jid)
+    me = case Auth.user() do %{"id" => id} -> id; _ -> nil end
+
+    if is_nil(me) or not Queue.is_owner?(jid, me) or is_nil(prog) or prog["status"] != "completed" do
+      Response.json(%{"error" => "Export job is not ready yet."}, 404)
+    else
+      res = if is_map(prog["result"]), do: prog["result"], else: %{}
+      path = to_string(res["storagePath"] || "")
+      csv = if path != "", do: Storage.get(path, "local"), else: nil
+
+      if is_nil(csv) do
+        Response.json(%{"error" => "Export file not found."}, 404)
+      else
+        code = String.downcase(to_string(res["projectCode"] || "project"))
+
+        Response.new(
+          200,
+          %{
+            "Content-Type" => "text/csv; charset=utf-8",
+            "Content-Disposition" => ~s(attachment; filename="sprintflow_#{code}_export.csv"),
+            "Cache-Control" => "no-store"
+          },
+          csv
+        )
+      end
+    end
+  end
+
+  defp to_int(v) when is_integer(v), do: v
+  defp to_int(v) when is_binary(v) do
+    case Integer.parse(String.trim(v)) do
+      {n, _} -> n
+      :error -> 0
+    end
+  end
+  defp to_int(_), do: 0
+end

@@ -1,0 +1,123 @@
+defmodule Coop.Ui.Actions.Auth do
+  alias Coop.Ui.Data.Store
+  alias Lyn.Auth, as: LynAuth
+  alias Lyn.Auth.Session
+  alias Lyn.Page
+  alias Lyn.Runtime.RpcError
+
+  def session_sid do
+    case Session.get("coop_sid") do
+      s when is_binary(s) and s != "" -> s
+      _ -> nil
+    end
+  end
+
+  def remember_sid(sid, member_id \\ nil) do
+    Session.regenerate()
+
+    if is_binary(sid) and sid != "" do
+      Session.put("coop_sid", sid)
+      if member_id != nil, do: Session.put("_lyn_auth_id", member_id)
+    else
+      Session.forget("coop_sid")
+      Session.forget("_lyn_auth_id")
+    end
+
+    LynAuth.clear_cache()
+    :ok
+  end
+
+  def current_member do
+    case session_sid() do
+      sid when is_binary(sid) ->
+        Store.get_member_by_session(sid)
+
+      nil ->
+        case Session.get("_lyn_auth_id") do
+          nil -> nil
+          uid -> Store.get_member_by_id(uid)
+        end
+    end
+  end
+
+  def require_active_member do
+    m = current_member()
+    if is_map(m) and m["status"] == "active", do: m, else: nil
+  end
+
+  def page_member do
+    m = current_member()
+
+    cond do
+      is_nil(m) ->
+        Page.redirect("/login")
+
+      m["status"] == "pending" ->
+        Page.redirect("/pending")
+
+      true ->
+        m
+    end
+  end
+
+  def member_badges(member_id) do
+    Store.get_nav_badges(member_id)
+  end
+
+  def role_label(m) when is_map(m) do
+    parts = []
+    parts = if m["isDirector"], do: parts ++ ["Board: " <> to_string(m["boardRole"])], else: parts
+    parts = if m["isEmployee"], do: parts ++ ["Staff: " <> to_string(m["staffRole"])], else: parts
+
+    parts =
+      if parts == [] do
+        [if(m["status"] == "active", do: "Member", else: "Pending Member")]
+      else
+        parts
+      end
+
+    Enum.join(parts, " · ")
+  end
+
+  def sign_in(email :: string, password :: string) do
+    res = Store.authenticate_user(email, password)
+
+    if not res["ok"] do
+      raise RpcError.new(res["error"] || "Sign in failed.", 401)
+    end
+
+    remember_sid(res["sid"], res["member"]["id"])
+    if res["member"]["status"] == "pending", do: "/pending", else: "/"
+  end
+
+  def sign_up(input :: map) do
+    res = Store.signup_member(input)
+
+    if not res["ok"] do
+      raise RpcError.new(res["error"] || "Unable to register.", 422)
+    end
+
+    remember_sid(res["sid"], res["member"]["id"])
+    "/pending"
+  end
+
+  def sign_out do
+    case session_sid() do
+      sid when is_binary(sid) -> Store.logout_session(sid)
+      _ -> :ok
+    end
+
+    remember_sid(nil, nil)
+    "/login"
+  end
+
+  def switch_demo(email :: string) do
+    res = Store.quick_demo_login(email)
+
+    if res["ok"] do
+      remember_sid(res["sid"], res["member"]["id"])
+    end
+
+    "/"
+  end
+end

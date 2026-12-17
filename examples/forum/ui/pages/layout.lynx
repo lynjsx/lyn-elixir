@@ -1,0 +1,25 @@
+defmodule Forum.Ui.Pages.Layout do
+  alias Lyn.{Context, Page}
+  alias Forum.App.Auth
+
+  def Layout(children \\ nil) do
+    Page.head("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+    Page.head("<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">")
+    Page.head("<link rel=\"stylesheet\" href=\"/style.css\">")
+    Page.head("<link rel=\"alternate\" type=\"application/rss+xml\" title=\"Agora: latest threads\" href=\"/feed.xml\">")
+    Page.head("<meta name=\"color-scheme\" content=\"light dark\">")
+    Page.title("Agora")
+    _ = Auth.current_user()
+    viewer = Context.get("viewer")
+
+    <>
+      <a class="skip-link" href="#main">Skip to content</a>
+      <SiteHeader viewer={viewer} />
+      <main id="main" class="page">{children}</main>
+      <footer class="site-footer">
+        <span>Agora · a forum built with <a href="https://github.com/lyn-framework/lyn">Lyn</a></span>
+        <span><a href="/feed.xml">RSS</a> · <a href="/api/v1/threads">JSON API</a> · <a href="/t/1">How this forum works</a></span>
+      </footer>
+    </>
+  end
+end

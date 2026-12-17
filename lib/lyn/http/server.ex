@@ -1,0 +1,320 @@
+defmodule Lyn.Http.Server do
+  @moduledoc """
+  Zero-dependency pure Erlang/OTP `:gen_tcp` concurrent HTTP/1.1 + native SSE server.
+  - Spawns a lightweight BEAM process per incoming socket.
+  - Rejects `Content-Length` exceeding limit with `413 Payload Too Large` BEFORE reading body (H-06).
+  - Passes real socket peer IP via `:inet.peername/1` as `raw_peer` (H-01, H-12).
+  - Streams live Server-Sent Events (`stream_fn`) for `/_lyn/hmr` and `/_lyn/live?stream=1`.
+  - Never sends `X-Powered-By` or version banners (H-04).
+  """
+
+  alias Lyn.Http.{App, Request, Response}
+  alias Lyn.Routing.Endpoints
+
+  def start(app_or_handler, opts \\ []) do
+    host = Keyword.get(opts, :host, "127.0.0.1")
+    port = Keyword.get(opts, :port, 8080)
+    max_body_override = Keyword.get(opts, :max_body_bytes)
+    {:ok, ip_tuple} = parse_bind_host(host)
+
+    {:ok, listen_sock} =
+      :gen_tcp.listen(port, [
+        :binary,
+        {:ip, ip_tuple},
+        {:packet, :raw},
+        {:active, false},
+        {:reuseaddr, true},
+        {:backlog, 256}
+      ])
+
+    {:ok, actual_port} = :inet.port(listen_sock)
+
+    pid =
+      spawn_link(fn ->
+        accept_loop(listen_sock, app_or_handler, max_body_override)
+      end)
+
+    {:ok, %{pid: pid, socket: listen_sock, host: host, port: actual_port}}
+  end
+
+  def stop(%{pid: pid, socket: sock}) do
+    _ = :gen_tcp.close(sock)
+    if Process.alive?(pid), do: Process.exit(pid, :normal)
+    :ok
+  end
+
+  defp accept_loop(listen_sock, handler, max_body_override) do
+    case :gen_tcp.accept(listen_sock) do
+      {:ok, client} ->
+        spawn(fn -> serve_client(client, handler, max_body_override) end)
+        accept_loop(listen_sock, handler, max_body_override)
+
+      {:error, :closed} ->
+        :ok
+
+      {:error, _} ->
+        accept_loop(listen_sock, handler, max_body_override)
+    end
+  end
+
+  defp serve_client(sock, handler, max_body_override) do
+    peer_ip =
+      case :inet.peername(sock) do
+        {:ok, {ip_tuple, _port}} -> :inet.ntoa(ip_tuple) |> to_string()
+        _ -> "127.0.0.1"
+      end
+
+    case read_http_request(sock, peer_ip, max_body_override) do
+      {:ok, req} ->
+        resp =
+          case handler do
+            %App{} = app -> App.handle(app, req)
+            fun when is_function(fun, 1) -> fun.(req)
+          end
+
+        write_http_response(sock, resp)
+
+      {:error, :too_large} ->
+        write_http_response(sock, Response.json(%{"error" => "Payload Too Large"}, 413))
+
+      {:error, :bad_request} ->
+        write_http_response(sock, Response.text("Bad Request", 400))
+
+      {:error, _} ->
+        :ok
+    end
+  after
+    :gen_tcp.close(sock)
+  end
+
+  defp read_http_request(sock, peer_ip, max_body_override) do
+    case read_headers_block(sock, "", 0) do
+      {:ok, head_bin, leftover} ->
+        case String.split(head_bin, "\r\n") do
+          [req_line | hdr_lines] ->
+            case String.split(req_line, " ", parts: 3) do
+              [method, uri, _ver] ->
+                headers = parse_headers(hdr_lines)
+                ct = Map.get(headers, "content-type", "")
+                max_bytes = max_body_override || Endpoints.max_body_bytes(ct)
+
+                # H-06: Reject oversized Content-Length BEFORE buffering body!
+                body_mode =
+                  if String.contains?(String.downcase(Map.get(headers, "transfer-encoding", "")), "chunked") do
+                    :chunked
+                  else
+                    parse_content_length(Map.get(headers, "content-length"))
+                  end
+
+                case body_mode do
+                  {:ok, cl} when cl > max_bytes ->
+                    {:error, :too_large}
+
+                  {:ok, cl} ->
+                    case read_exact_body(sock, leftover, cl) do
+                      {:ok, body} ->
+                        {:ok,
+                         Request.new(
+                           method: method,
+                           uri: uri,
+                           headers: headers,
+                           body: body,
+                           raw_peer: peer_ip
+                         )}
+
+                      err ->
+                        err
+                    end
+
+                  :chunked ->
+                    case read_chunked_body(sock, leftover, max_bytes, []) do
+                      {:ok, body} ->
+                        {:ok,
+                         Request.new(
+                           method: method,
+                           uri: uri,
+                           headers: headers,
+                           body: body,
+                           raw_peer: peer_ip
+                         )}
+
+                      err ->
+                        err
+                    end
+
+                  :error ->
+                    {:error, :bad_request}
+                end
+
+              _ ->
+                {:error, :bad_request}
+            end
+
+          _ ->
+            {:error, :bad_request}
+        end
+
+      err ->
+        err
+    end
+  end
+
+  defp read_headers_block(_sock, _buf, size) when size > 65_536, do: {:error, :bad_request}
+
+  defp read_headers_block(sock, buf, size) do
+    case :binary.match(buf, "\r\n\r\n") do
+      {pos, 4} ->
+        head = binary_part(buf, 0, pos)
+        rest = binary_part(buf, pos + 4, byte_size(buf) - pos - 4)
+        {:ok, head, rest}
+
+      :nomatch ->
+        case :gen_tcp.recv(sock, 0, 10_000) do
+          {:ok, chunk} -> read_headers_block(sock, buf <> chunk, size + byte_size(chunk))
+          {:error, r} -> {:error, r}
+        end
+    end
+  end
+
+  defp parse_headers(lines) do
+    Enum.reduce(lines, %{}, fn line, acc ->
+      case String.split(line, ":", parts: 2) do
+        [k, v] ->
+          lk = String.downcase(String.trim(k))
+          val = String.trim(v)
+
+          if lk == "cookie" and Map.has_key?(acc, "cookie") do
+            Map.put(acc, "cookie", acc["cookie"] <> "; " <> val)
+          else
+            Map.put(acc, lk, val)
+          end
+
+        _ ->
+          acc
+      end
+    end)
+  end
+
+  defp parse_content_length(nil), do: {:ok, 0}
+
+  defp parse_content_length(s) do
+    case Integer.parse(String.trim(s)) do
+      {n, ""} when n >= 0 -> {:ok, n}
+      _ -> :error
+    end
+  end
+
+  defp read_exact_body(_sock, _buf, 0), do: {:ok, ""}
+  defp read_exact_body(_sock, buf, target) when byte_size(buf) >= target, do: {:ok, binary_part(buf, 0, target)}
+
+  defp read_exact_body(sock, buf, target) do
+    case :gen_tcp.recv(sock, 0, 15_000) do
+      {:ok, chunk} -> read_exact_body(sock, buf <> chunk, target)
+      {:error, r} -> {:error, r}
+    end
+  end
+
+  defp read_chunked_body(_sock, _buf, max_bytes, acc) when max_bytes < 0 do
+    _ = acc
+    {:error, :too_large}
+  end
+
+  defp read_chunked_body(sock, buf, max_bytes, acc) do
+    case :binary.match(buf, "\r\n") do
+      {pos, 2} ->
+        hex = binary_part(buf, 0, pos) |> String.split(";") |> hd() |> String.trim()
+        rest = binary_part(buf, pos + 2, byte_size(buf) - pos - 2)
+
+        case Integer.parse(hex, 16) do
+          {0, ""} ->
+            {:ok, IO.iodata_to_binary(Enum.reverse(acc))}
+
+          {len, ""} when len > max_bytes ->
+            {:error, :too_large}
+
+          {len, ""} ->
+            case read_exact_body(sock, rest, len + 2) do
+              {:ok, chunk_with_crlf} ->
+                data = binary_part(chunk_with_crlf, 0, len)
+                leftover = if byte_size(rest) > len + 2, do: binary_part(rest, len + 2, byte_size(rest) - len - 2), else: ""
+                read_chunked_body(sock, leftover, max_bytes - len, [data | acc])
+
+              err ->
+                err
+            end
+
+          _ ->
+            {:error, :bad_request}
+        end
+
+      :nomatch ->
+        case :gen_tcp.recv(sock, 0, 10_000) do
+          {:ok, chunk} -> read_chunked_body(sock, buf <> chunk, max_bytes, acc)
+          {:error, r} -> {:error, r}
+        end
+    end
+  end
+
+  defp write_http_response(sock, %Response{stream_fn: stream_fn} = resp) when is_function(stream_fn, 1) do
+    reason = status_reason(resp.status)
+
+    hdr_lines =
+      resp.headers
+      |> Map.put_new("Connection", "close")
+      |> Enum.map(fn {k, v} -> "#{k}: #{v}\r\n" end)
+
+    cookie_lines = Enum.map(resp.cookies, fn c -> "Set-Cookie: #{c}\r\n" end)
+    head = IO.iodata_to_binary(["HTTP/1.1 #{resp.status} #{reason}\r\n", hdr_lines, cookie_lines, "\r\n"])
+    :ok = :gen_tcp.send(sock, head)
+
+    emit = fn chunk -> :gen_tcp.send(sock, chunk) end
+    stream_fn.(emit)
+  end
+
+  defp write_http_response(sock, %Response{} = resp) do
+    reason = status_reason(resp.status)
+    body = resp.body || ""
+
+    hdr_lines =
+      resp.headers
+      |> Map.put("Content-Length", Integer.to_string(byte_size(body)))
+      |> Map.put("Connection", "close")
+      |> Enum.map(fn {k, v} -> "#{k}: #{v}\r\n" end)
+
+    cookie_lines = Enum.map(resp.cookies, fn c -> "Set-Cookie: #{c}\r\n" end)
+    frame = IO.iodata_to_binary(["HTTP/1.1 #{resp.status} #{reason}\r\n", hdr_lines, cookie_lines, "\r\n", body])
+    _ = :gen_tcp.send(sock, frame)
+    :ok
+  end
+
+  defp parse_bind_host("localhost"), do: {:ok, {127, 0, 0, 1}}
+  defp parse_bind_host("0.0.0.0"), do: {:ok, {0, 0, 0, 0}}
+
+  defp parse_bind_host(host) do
+    case :inet.parse_address(String.to_charlist(host)) do
+      {:ok, tuple} -> {:ok, tuple}
+      _ -> {:ok, {127, 0, 0, 1}}
+    end
+  end
+
+  defp status_reason(200), do: "OK"
+  defp status_reason(201), do: "Created"
+  defp status_reason(204), do: "No Content"
+  defp status_reason(301), do: "Moved Permanently"
+  defp status_reason(302), do: "Found"
+  defp status_reason(304), do: "Not Modified"
+  defp status_reason(308), do: "Permanent Redirect"
+  defp status_reason(400), do: "Bad Request"
+  defp status_reason(401), do: "Unauthorized"
+  defp status_reason(403), do: "Forbidden"
+  defp status_reason(404), do: "Not Found"
+  defp status_reason(405), do: "Method Not Allowed"
+  defp status_reason(413), do: "Payload Too Large"
+  defp status_reason(415), do: "Unsupported Media Type"
+  defp status_reason(422), do: "Unprocessable Entity"
+  defp status_reason(429), do: "Too Many Requests"
+  defp status_reason(500), do: "Internal Server Error"
+  defp status_reason(502), do: "Bad Gateway"
+  defp status_reason(503), do: "Service Unavailable"
+  defp status_reason(_), do: "OK"
+end

@@ -1,0 +1,14 @@
+defmodule Forum.Ui.Pages.NotFound do
+  alias Lyn.Page
+
+  def NotFound do
+    Page.title("Not found · Agora")
+
+    <div class="content-narrow center not-found">
+      <div class="big-404">404</div>
+      <h1>This page wandered off</h1>
+      <p class="muted">The thread may have been deleted or moved, or the link has a typo.</p>
+      <p><a class="btn btn-primary" href="/">Back to the forum</a> <a class="btn" href="/search">Search</a></p>
+    </div>
+  end
+end

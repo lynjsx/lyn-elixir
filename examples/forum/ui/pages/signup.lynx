@@ -1,0 +1,13 @@
+defmodule Forum.Ui.Pages.Signup do
+  alias Lyn.Page
+  alias Forum.App.Auth
+
+  def Signup do
+    if Auth.current_user() != nil do
+      Page.redirect("/")
+    end
+
+    Page.title("Join · Agora")
+    <div class="auth-page"><SignupForm /></div>
+  end
+end

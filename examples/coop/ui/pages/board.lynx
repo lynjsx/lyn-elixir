@@ -1,0 +1,446 @@
+defmodule Coop.Ui.Pages.Board do
+  alias Coop.Ui.Actions.Auth
+  alias Coop.Ui.Data.Store
+
+  defp board_result(m, res) do
+    if res["ok"], do: %{"ok" => true, "data" => Store.get_board_data(m["id"])}, else: res
+  end
+
+  def submit_resolution(title :: string, category :: string, summary :: string) do
+    case Auth.require_active_member() do
+      nil -> %{"ok" => false, "error" => "Sign in required."}
+      m -> board_result(m, Store.create_board_resolution(m["id"], %{"title" => title, "category" => category, "summary" => summary}))
+    end
+  end
+
+  def submit_resolution_vote(resolution_id :: integer, vote :: string, remark :: string) do
+    case Auth.require_active_member() do
+      nil -> %{"ok" => false, "error" => "Sign in required."}
+      m -> board_result(m, Store.vote_board_resolution(m["id"], resolution_id, vote, remark))
+    end
+  end
+
+  def submit_board_loan_vote(loan_id :: integer, vote :: string, note :: string) do
+    case Auth.require_active_member() do
+      nil -> %{"ok" => false, "error" => "Sign in required."}
+      m -> board_result(m, Store.review_loan_board(m["id"], loan_id, vote, note))
+    end
+  end
+
+  def BoardPortal(initial) do
+    data = state(initial)
+    res_title = state("")
+    res_category = state("Loan Policy")
+    res_summary = state("")
+    vote_remark = state("")
+    busy = state(false)
+    feedback = state("")
+    feedback_tone = state("info")
+
+    is_director = initial["actor"]["isDirector"]
+    quorum = max(2, ceil(length(data["directors"]) / 2))
+
+    <div style={%{"display" => "flex", "flex-direction" => "column", "gap" => "20px"}}>
+      {if not is_director do
+        <div class="alert alert-warning">
+          Only elected Board of Directors members (Elena, David, Ramon) can file resolutions or cast votes.
+        </div>
+      else
+        nil
+      end}
+
+      {if feedback != "" do
+        <div class={["alert", "alert-" <> feedback_tone]}>{feedback}</div>
+      else
+        nil
+      end}
+
+      <div class="grid grid-4">
+        <div class="stat-card">
+          <span class="stat-label">Directors Seated</span>
+          <span class="stat-value">{length(data["directors"])}</span>
+          <span class="stat-note">Quorum: {quorum} votes</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Total Coop Assets</span>
+          <span class="stat-value">
+            ₱{case number_format(data["balanceSheet"]["totalAssets"], 3) do
+              fv ->
+                cond do
+                  String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                  String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                  String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                  true -> fv
+                end
+            end}
+          </span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Loans Receivable</span>
+          <span class="stat-value">
+            ₱{case number_format(data["balanceSheet"]["loansReceivable"], 3) do
+              fv ->
+                cond do
+                  String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                  String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                  String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                  true -> fv
+                end
+            end}
+          </span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Net Surplus</span>
+          <span class="stat-value">
+            ₱{case number_format(data["balanceSheet"]["netSurplus"], 3) do
+              fv ->
+                cond do
+                  String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                  String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                  String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                  true -> fv
+                end
+            end}
+          </span>
+        </div>
+      </div>
+
+      <div class="grid grid-2">
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Board of Directors Roster</h2>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Director</th>
+                  <th>Seat</th>
+                  <th class="num">Share Capital</th>
+                </tr>
+              </thead>
+              <tbody>
+                {Enum.map(data["directors"], fn dir ->
+                  <tr key={dir["id"]}>
+                    <td>
+                      <strong>{dir["name"]}</strong>
+                      <div class="card-sub">{dir["department"]}</div>
+                    </td>
+                    <td><span class="badge badge-primary">{dir["boardRole"]}</span></td>
+                    <td class="num">
+                      ₱{case number_format(dir["shareCapital"], 3) do
+                        fv ->
+                          cond do
+                            String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                            String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                            String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                            true -> fv
+                          end
+                      end}
+                    </td>
+                  </tr>
+                end)}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">File New Board Resolution</h2>
+          </div>
+          {if not is_director do
+            <div class="empty-state">Switch to a Director account to propose a resolution.</div>
+          else
+            <form
+              class="form-grid"
+              onSubmit={fn evt ->
+                evt.preventDefault()
+                busy = true
+                res = submit_resolution(res_title, res_category, res_summary)
+                busy = false
+
+                if res["ok"] do
+                  res_title = ""
+                  res_summary = ""
+                  feedback_tone = "success"
+                  feedback = "Board resolution filed and open for Director votes!"
+                  data = res["data"]
+                else
+                  feedback_tone = "danger"
+                  feedback = res["error"] || "Could not file resolution."
+                end
+              end}
+            >
+              <div class="field full">
+                <label for="br-title">Resolution Title</label>
+                <input id="br-title" value={res_title} onInput={fn evt -> res_title = evt.target.value end} required placeholder="e.g., Lower Appliance Loan Rate to 8%" />
+              </div>
+              <div class="field full">
+                <label for="br-cat">Category</label>
+                <select id="br-cat" value={res_category} onChange={fn evt -> res_category = evt.target.value end}>
+                  <option value="Loan Policy">Loan Policy</option>
+                  <option value="Dividends & Savings">Dividends &amp; Savings</option>
+                  <option value="Treasury & Petty Cash">Treasury &amp; Petty Cash</option>
+                  <option value="Member Engagement">Member Engagement</option>
+                </select>
+              </div>
+              <div class="field full">
+                <label for="br-sum">Summary / Motion</label>
+                <textarea id="br-sum" rows="3" value={res_summary} onInput={fn evt -> res_summary = evt.target.value end} required placeholder="Detail the policy change or budget authorization..."></textarea>
+              </div>
+              <div class="field full">
+                <button class="btn btn-primary" type="submit" disabled={busy}>Submit Resolution for Vote</button>
+              </div>
+            </form>
+          end}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">High-Value Loans Requiring Board Vote</h2>
+            <div class="card-sub">Loans exceeding each product's board approval threshold</div>
+          </div>
+        </div>
+        {if length(data["boardLoans"]) == 0 do
+          <div class="empty-state">No board-level loans recorded.</div>
+        else
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Loan #</th>
+                  <th>Borrower</th>
+                  <th>Product</th>
+                  <th class="num">Amount</th>
+                  <th>Status</th>
+                  <th>Votes</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {Enum.map(data["boardLoans"], fn loan ->
+                  loan_badge =
+                    cond do
+                      loan["status"] == "approved" or loan["status"] == "active" -> "badge-success"
+                      loan["status"] == "rejected" -> "badge-danger"
+                      true -> "badge-warning"
+                    end
+
+                  votes_text =
+                    if length(loan["boardVotes"]) > 0 do
+                      loan["boardVotes"]
+                      |> Enum.map(fn vt -> vt["memberName"] <> " (" <> vt["vote"] <> ")" end)
+                      |> Enum.join(", ")
+                    else
+                      "None"
+                    end
+
+                  <tr key={loan["id"]}>
+                    <td class="mono">{loan["loanNumber"]}</td>
+                    <td>{loan["memberName"]}</td>
+                    <td>{loan["configName"]}</td>
+                    <td class="num">
+                      ₱{case number_format(loan["principal"], 3) do
+                        fv ->
+                          cond do
+                            String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                            String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                            String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                            true -> fv
+                          end
+                      end}
+                    </td>
+                    <td><span class={["badge", loan_badge]}>{loan["status"]}</span></td>
+                    <td>{votes_text}</td>
+                    <td>
+                      {if is_director and loan["status"] == "pending_board" do
+                        <div class="row-actions">
+                          <button
+                            type="button"
+                            class="btn btn-primary btn-sm"
+                            disabled={busy}
+                            onClick={fn ->
+                              busy = true
+                              res = submit_board_loan_vote(loan["id"], "approve", vote_remark)
+                              busy = false
+
+                              if res["ok"] do
+                                vote_remark = ""
+                                feedback_tone = "success"
+                                feedback = "Board loan vote recorded."
+                                data = res["data"]
+                              else
+                                feedback_tone = "danger"
+                                feedback = res["error"] || "Vote failed."
+                              end
+                            end}
+                          >
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-danger btn-sm"
+                            disabled={busy}
+                            onClick={fn ->
+                              busy = true
+                              res = submit_board_loan_vote(loan["id"], "reject", vote_remark)
+                              busy = false
+
+                              if res["ok"] do
+                                vote_remark = ""
+                                feedback_tone = "success"
+                                feedback = "Board loan vote recorded."
+                                data = res["data"]
+                              else
+                                feedback_tone = "danger"
+                                feedback = res["error"] || "Vote failed."
+                              end
+                            end}
+                          >
+                            Reject
+                          </button>
+                        </div>
+                      else
+                        nil
+                      end}
+                    </td>
+                  </tr>
+                end)}
+              </tbody>
+            </table>
+          </div>
+        end}
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Board Resolutions &amp; Voting Ledger</h2>
+            <div class="card-sub">Majority quorum automatically passes or rejects open motions</div>
+          </div>
+        </div>
+        <div class="field" style={%{"max-width" => "420px", "margin-bottom" => "14px"}}>
+          <label for="bd-remark">Vote Remark (Optional)</label>
+          <input id="bd-remark" value={vote_remark} onInput={fn evt -> vote_remark = evt.target.value end} placeholder="Optional comment recorded with your vote" />
+        </div>
+        <div style={%{"display" => "flex", "flex-direction" => "column", "gap" => "12px"}}>
+          {Enum.map(data["resolutions"], fn res_item ->
+            res_badge =
+              cond do
+                res_item["status"] == "passed" -> "badge-success"
+                res_item["status"] == "rejected" -> "badge-danger"
+                true -> "badge-warning"
+              end
+
+            votes_str =
+              res_item["votes"]
+              |> Enum.map(fn vt -> vt["memberName"] <> " [" <> vt["vote"] <> "]" end)
+              |> Enum.join(" · ")
+
+            <div key={res_item["id"]} class="card" style={%{"background" => "var(--surface-alt)"}}>
+              <div class="card-header">
+                <div>
+                  <span class="mono">{res_item["code"]}</span> · <strong>{res_item["title"]}</strong>
+                  <div class="card-sub">{res_item["category"]} · Proposed by {res_item["proposedBy"]}</div>
+                </div>
+                <span class={["badge", res_badge]}>{res_item["status"]}</span>
+              </div>
+              <p style={%{"margin" => "0 0 10px", "font-size" => "0.9rem"}}>{res_item["summary"]}</p>
+              <div class="card-sub" style={%{"margin-bottom" => "10px"}}>Votes: {votes_str}</div>
+              {if is_director and res_item["status"] == "open" do
+                <div class="row-actions">
+                  <button
+                    type="button"
+                    class="btn btn-primary btn-sm"
+                    disabled={busy}
+                    onClick={fn ->
+                      busy = true
+                      res = submit_resolution_vote(res_item["id"], "approve", vote_remark)
+                      busy = false
+
+                      if res["ok"] do
+                        vote_remark = ""
+                        feedback_tone = "success"
+                        feedback = "Director vote recorded on resolution."
+                        data = res["data"]
+                      else
+                        feedback_tone = "danger"
+                        feedback = res["error"] || "Vote failed."
+                      end
+                    end}
+                  >
+                    Vote Approve
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={busy}
+                    onClick={fn ->
+                      busy = true
+                      res = submit_resolution_vote(res_item["id"], "abstain", vote_remark)
+                      busy = false
+
+                      if res["ok"] do
+                        vote_remark = ""
+                        feedback_tone = "success"
+                        feedback = "Director vote recorded on resolution."
+                        data = res["data"]
+                      else
+                        feedback_tone = "danger"
+                        feedback = res["error"] || "Vote failed."
+                      end
+                    end}
+                  >
+                    Abstain
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-danger btn-sm"
+                    disabled={busy}
+                    onClick={fn ->
+                      busy = true
+                      res = submit_resolution_vote(res_item["id"], "reject", vote_remark)
+                      busy = false
+
+                      if res["ok"] do
+                        vote_remark = ""
+                        feedback_tone = "success"
+                        feedback = "Director vote recorded on resolution."
+                        data = res["data"]
+                      else
+                        feedback_tone = "danger"
+                        feedback = res["error"] || "Vote failed."
+                      end
+                    end}
+                  >
+                    Vote Reject
+                  </button>
+                </div>
+              else
+                nil
+              end}
+            </div>
+          end)}
+        </div>
+      </div>
+    </div>
+  end
+
+  def Board do
+    m = Auth.page_member()
+    data = Store.get_board_data(m["id"])
+
+    <Shell
+      title="Board of Directors"
+      subtitle="Cooperative governance, resolutions, quorum voting & high-value loan approvals"
+      active_path="/board"
+      member={data["actor"]}
+      badges={Auth.member_badges(m["id"])}
+    >
+      <BoardPortal initial={data} />
+    </Shell>
+  end
+end

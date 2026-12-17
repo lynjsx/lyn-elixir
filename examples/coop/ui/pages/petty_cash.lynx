@@ -1,0 +1,512 @@
+defmodule Coop.Ui.Pages.PettyCash do
+  alias Coop.Ui.Actions.Auth
+  alias Coop.Ui.Data.Store
+
+  defp petty_cash_result(m, res) do
+    if res["ok"], do: %{"ok" => true, "data" => Store.get_petty_cash_data(m["id"])}, else: res
+  end
+
+  def submit_petty_voucher(payee :: string, category :: string, amount :: float, purpose :: string, receipt_ref :: string) do
+    case Auth.require_active_member() do
+      nil ->
+        %{"ok" => false, "error" => "Sign in required."}
+
+      m ->
+        petty_cash_result(
+          m,
+          Store.create_petty_cash_voucher(m["id"], %{
+            "payee" => payee,
+            "category" => category,
+            "amount" => amount,
+            "purpose" => purpose,
+            "receiptRef" => receipt_ref
+          })
+        )
+    end
+  end
+
+  def submit_voucher_step(voucher_id :: integer, action :: string, actual_spent :: float, receipt_ref :: string) do
+    case Auth.require_active_member() do
+      nil ->
+        %{"ok" => false, "error" => "Sign in required."}
+
+      m ->
+        petty_cash_result(
+          m,
+          Store.action_petty_cash_voucher(m["id"], voucher_id, action, %{
+            "actualSpent" => actual_spent,
+            "receiptRef" => receipt_ref
+          })
+        )
+    end
+  end
+
+  def submit_replenish(amount :: float, note :: string) do
+    case Auth.require_active_member() do
+      nil -> %{"ok" => false, "error" => "Sign in required."}
+      m -> petty_cash_result(m, Store.replenish_petty_cash(m["id"], amount, note))
+    end
+  end
+
+  def PettyCashPortal(initial) do
+    data = state(initial)
+    payee = state("")
+    category = state("Office Supplies")
+    amount = state("1500")
+    purpose = state("")
+    receipt_ref = state("")
+    rep_amount = state("5000")
+    rep_note = state("")
+    busy = state(false)
+    feedback = state("")
+    feedback_tone = state("info")
+    liquidating = state(%{})
+
+    can_staff = initial["actor"]["isEmployee"] or initial["actor"]["isDirector"]
+    pc = data["pettyCash"]
+    pct = min(100, round(pc["balance"] / max(1, pc["fundLimit"]) * 100))
+    is_low = pc["balance"] <= pc["lowThreshold"]
+    active_voucher_count = Enum.count(pc["vouchers"], fn v -> v["status"] != "liquidated" and v["status"] != "rejected" end)
+
+    <div style={%{"display" => "flex", "flex-direction" => "column", "gap" => "20px"}}>
+      {if is_low do
+        <div class="alert alert-warning">
+          Low Petty Cash Alert: Current balance (₱{case number_format(pc["balance"], 3) do
+            fv ->
+              cond do
+                String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                true -> fv
+              end
+          end}) is at or below threshold (₱{case number_format(pc["lowThreshold"], 3) do
+            fv ->
+              cond do
+                String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                true -> fv
+              end
+          end}).
+        </div>
+      else
+        nil
+      end}
+
+      {if feedback != "" do
+        <div class={["alert", "alert-" <> feedback_tone]}>{feedback}</div>
+      else
+        nil
+      end}
+
+      <div class="grid grid-3">
+        <div class="stat-card">
+          <span class="stat-label">Petty Cash Balance</span>
+          <span class="stat-value">
+            ₱{case number_format(pc["balance"], 3) do
+              fv ->
+                cond do
+                  String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                  String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                  String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                  true -> fv
+                end
+            end}
+          </span>
+          <span class="stat-note">
+            {pct}% of ₱{case number_format(pc["fundLimit"], 3) do
+              fv ->
+                cond do
+                  String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                  String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                  String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                  true -> fv
+                end
+            end} revolving ceiling
+          </span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Fund Custodian</span>
+          <span class="stat-value" style={%{"font-size" => "1.2rem"}}>{pc["custodianName"]}</span>
+          <span class="stat-note">
+            Low-balance threshold: ₱{case number_format(pc["lowThreshold"], 3) do
+              fv ->
+                cond do
+                  String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                  String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                  String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                  true -> fv
+                end
+            end}
+          </span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Active Vouchers</span>
+          <span class="stat-value">{active_voucher_count}</span>
+          <span class="stat-note">Total vouchers recorded: {length(pc["vouchers"])}</span>
+        </div>
+      </div>
+
+      <div class="grid grid-2">
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Request Petty Cash Voucher</h2>
+          </div>
+          {if not can_staff do
+            <div class="alert alert-warning">Only Cooperative Employees or Board Directors can request petty cash vouchers.</div>
+          else
+            <form
+              class="form-grid"
+              onSubmit={fn evt ->
+                evt.preventDefault()
+                busy = true
+                res = submit_petty_voucher(payee, category, parseFloat(amount) || 0, purpose, receipt_ref)
+                busy = false
+
+                if res["ok"] do
+                  payee = ""
+                  purpose = ""
+                  receipt_ref = ""
+                  feedback_tone = "success"
+                  feedback = "Petty cash voucher requested!"
+                  data = res["data"]
+                else
+                  feedback_tone = "danger"
+                  feedback = res["error"] || "Could not create voucher."
+                end
+              end}
+            >
+              <div class="field">
+                <label for="pc-payee">Payee / Vendor</label>
+                <input id="pc-payee" value={payee} onInput={fn evt -> payee = evt.target.value end} required placeholder="National Book Store" />
+              </div>
+              <div class="field">
+                <label for="pc-cat">Expense Category</label>
+                <select id="pc-cat" value={category} onChange={fn evt -> category = evt.target.value end}>
+                  <option value="Office Supplies">Office Supplies</option>
+                  <option value="Delivery Fuel">Delivery Fuel</option>
+                  <option value="Board Meeting">Board Meeting</option>
+                  <option value="Repairs & Maintenance">Repairs &amp; Maintenance</option>
+                  <option value="Utilities & Postage">Utilities &amp; Postage</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="pc-amt">Requested Amount (₱)</label>
+                <input id="pc-amt" type="number" min="50" step="50" value={amount} onInput={fn evt -> amount = evt.target.value end} required />
+              </div>
+              <div class="field">
+                <label for="pc-ref">Estimate / OR Ref</label>
+                <input id="pc-ref" value={receipt_ref} onInput={fn evt -> receipt_ref = evt.target.value end} placeholder="EST-2026-01" />
+              </div>
+              <div class="field full">
+                <label for="pc-purp">Purpose</label>
+                <input id="pc-purp" value={purpose} onInput={fn evt -> purpose = evt.target.value end} required placeholder="Describe operational expense..." />
+              </div>
+              <div class="field full">
+                <button class="btn btn-primary" type="submit" disabled={busy}>Submit Petty Cash Voucher</button>
+              </div>
+            </form>
+          end}
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Replenish Revolving Fund</h2>
+          </div>
+          {if not can_staff do
+            <div class="empty-state">Treasury / Staff authorization required.</div>
+          else
+            <form
+              class="form-grid"
+              style={%{"margin-bottom" => "16px"}}
+              onSubmit={fn evt ->
+                evt.preventDefault()
+                busy = true
+                res = submit_replenish(parseFloat(rep_amount) || 0, rep_note)
+                busy = false
+
+                if res["ok"] do
+                  rep_note = ""
+                  feedback_tone = "success"
+                  feedback = "Petty cash fund replenished from treasury!"
+                  data = res["data"]
+                else
+                  feedback_tone = "danger"
+                  feedback = res["error"] || "Replenishment failed."
+                end
+              end}
+            >
+              <div class="field">
+                <label for="rep-amt">Replenishment Amount (₱)</label>
+                <input id="rep-amt" type="number" min="100" step="100" value={rep_amount} onInput={fn evt -> rep_amount = evt.target.value end} required />
+              </div>
+              <div class="field">
+                <label for="rep-note">Treasury Reference</label>
+                <input id="rep-note" value={rep_note} onInput={fn evt -> rep_note = evt.target.value end} placeholder="Check # / Batch ref" />
+              </div>
+              <div class="field full">
+                <button class="btn btn-primary" type="submit" disabled={busy}>Replenish Fund</button>
+              </div>
+            </form>
+          end}
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>By</th>
+                  <th>Note</th>
+                  <th class="num">Amount</th>
+                </tr>
+              </thead>
+              <tbody>
+                {Enum.map(pc["replenishments"], fn rep ->
+                  <tr key={rep["id"]}>
+                    <td class="mono">{String.slice(to_string(rep["createdAt"] || ""), 0, 10)}</td>
+                    <td>{rep["byName"]}</td>
+                    <td>{rep["note"]}</td>
+                    <td class="num">
+                      ₱{case number_format(rep["amount"], 3) do
+                        fv ->
+                          cond do
+                            String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                            String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                            String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                            true -> fv
+                          end
+                      end}
+                    </td>
+                  </tr>
+                end)}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Petty Cash Vouchers (PCV)</h2>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>PCV #</th>
+                <th>Payee &amp; Purpose</th>
+                <th>Requested By</th>
+                <th class="num">Requested</th>
+                <th class="num">Actual Spent</th>
+                <th>OR Ref</th>
+                <th>Status</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {Enum.map(pc["vouchers"], fn v ->
+                v_key = to_string(v["id"])
+                liq_entry = liquidating[v_key]
+
+                v_badge =
+                  cond do
+                    v["status"] == "liquidated" -> "badge-success"
+                    v["status"] == "rejected" -> "badge-danger"
+                    true -> "badge-warning"
+                  end
+
+                <tr key={v["id"]}>
+                  <td class="mono">{v["voucherNo"]}</td>
+                  <td>
+                    <strong>{v["payee"]}</strong> · <span class="badge">{v["category"]}</span>
+                    <div class="card-sub">{v["purpose"]}</div>
+                  </td>
+                  <td>{v["requestedByName"]}</td>
+                  <td class="num">
+                    ₱{case number_format(v["amount"], 3) do
+                      fv ->
+                        cond do
+                          String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                          String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                          String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                          true -> fv
+                        end
+                    end}
+                  </td>
+                  <td class="num">
+                    {if v["actualSpent"] != nil do
+                      "₱" <>
+                        case number_format(v["actualSpent"], 3) do
+                          fv ->
+                            cond do
+                              String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                              String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                              String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                              true -> fv
+                            end
+                        end
+                    else
+                      "—"
+                    end}
+                  </td>
+                  <td class="mono">{v["receiptRef"]}</td>
+                  <td><span class={["badge", v_badge]}>{v["status"]}</span></td>
+                  <td>
+                    {cond do
+                      can_staff and v["status"] == "requested" ->
+                        <div class="row-actions">
+                          <button
+                            type="button"
+                            class="btn btn-primary btn-sm"
+                            disabled={busy}
+                            onClick={fn ->
+                              busy = true
+                              res = submit_voucher_step(v["id"], "approve", 0, "")
+                              busy = false
+
+                              if res["ok"] do
+                                feedback_tone = "success"
+                                feedback = "Voucher updated (approve)."
+                                data = res["data"]
+                              else
+                                feedback_tone = "danger"
+                                feedback = res["error"] || "Action failed."
+                              end
+                            end}
+                          >
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-danger btn-sm"
+                            disabled={busy}
+                            onClick={fn ->
+                              busy = true
+                              res = submit_voucher_step(v["id"], "reject", 0, "")
+                              busy = false
+
+                              if res["ok"] do
+                                feedback_tone = "success"
+                                feedback = "Voucher updated (reject)."
+                                data = res["data"]
+                              else
+                                feedback_tone = "danger"
+                                feedback = res["error"] || "Action failed."
+                              end
+                            end}
+                          >
+                            Reject
+                          </button>
+                        </div>
+
+                      can_staff and v["status"] == "approved" ->
+                        <button
+                          type="button"
+                          class="btn btn-accent btn-sm"
+                          disabled={busy}
+                          onClick={fn ->
+                            busy = true
+                            res = submit_voucher_step(v["id"], "disburse", 0, "")
+                            busy = false
+
+                            if res["ok"] do
+                              feedback_tone = "success"
+                              feedback = "Voucher updated (disburse)."
+                              data = res["data"]
+                            else
+                              feedback_tone = "danger"
+                              feedback = res["error"] || "Action failed."
+                            end
+                          end}
+                        >
+                          Disburse Cash
+                        </button>
+
+                      can_staff and v["status"] == "disbursed" ->
+                        <div>
+                          {if liq_entry != nil do
+                            <div style={%{"display" => "flex", "flex-direction" => "column", "gap" => "6px", "min-width" => "190px"}}>
+                              <input
+                                type="number"
+                                value={liq_entry["spent"]}
+                                onInput={fn evt ->
+                                  cur = liquidating[v_key] || %{}
+                                  liquidating = Map.put(liquidating, v_key, Map.put(cur, "spent", evt.target.value))
+                                end}
+                                placeholder="Actual spent"
+                              />
+                              <input
+                                value={liq_entry["receipt"]}
+                                onInput={fn evt ->
+                                  cur = liquidating[v_key] || %{}
+                                  liquidating = Map.put(liquidating, v_key, Map.put(cur, "receipt", evt.target.value))
+                                end}
+                                placeholder="Final OR #"
+                              />
+                              <div class="row-actions">
+                                <button
+                                  type="button"
+                                  class="btn btn-primary btn-sm"
+                                  disabled={busy}
+                                  onClick={fn ->
+                                    cur = liquidating[v_key] || %{}
+                                    busy = true
+                                    res = submit_voucher_step(v["id"], "liquidate", parseFloat(cur["spent"]) || 0, to_string(cur["receipt"] || ""))
+                                    busy = false
+                                    liquidating = Map.delete(liquidating, v_key)
+
+                                    if res["ok"] do
+                                      feedback_tone = "success"
+                                      feedback = "Voucher updated (liquidate)."
+                                      data = res["data"]
+                                    else
+                                      feedback_tone = "danger"
+                                      feedback = res["error"] || "Action failed."
+                                    end
+                                  end}
+                                >
+                                  Confirm
+                                </button>
+                                <button type="button" class="btn btn-sm" onClick={fn -> liquidating = Map.delete(liquidating, v_key) end}>
+                                  Cancel
+                                </button>
+                              </div>
+                            </div>
+                          else
+                            <button
+                              type="button"
+                              class="btn btn-sm"
+                              onClick={fn -> liquidating = Map.put(liquidating, v_key, %{"spent" => v["amount"], "receipt" => v["receiptRef"]}) end}
+                            >
+                              Liquidate
+                            </button>
+                          end}
+                        </div>
+
+                      true ->
+                        nil
+                    end}
+                  </td>
+                </tr>
+              end)}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  end
+
+  def PettyCash do
+    m = Auth.page_member()
+    data = Store.get_petty_cash_data(m["id"])
+
+    <Shell
+      title="Petty Cash Management"
+      subtitle="Revolving petty cash fund, vouchers, disbursements & liquidations"
+      active_path="/petty-cash"
+      member={data["actor"]}
+      badges={Auth.member_badges(m["id"])}
+    >
+      <PettyCashPortal initial={data} />
+    </Shell>
+  end
+end

@@ -1,0 +1,815 @@
+defmodule Roster.Ui.Pages.Index do
+  alias Lyn.Page
+  alias Lyn.Ui.ZIndex
+  alias Roster.Ui.Actions.RosterActions, as: Actions
+
+  def Index(week \\ "", dept \\ "ALL", q \\ "", view \\ "grid") do
+    user = Actions.current_persona()
+    if user == nil, do: Page.redirect("/login")
+    is_manager = is_map(user) and to_string(user["role"] || "") in ["manager", "lead"]
+
+    # 1. Live DB subscription: auto-tracks shifts, employees, departments, time_off
+    roster = live(Actions.list_week_roster(week))
+    toast = context("toast", "")
+
+    week_iso = to_string(Map.get(roster || %{}, "week", ""))
+    week_label = to_string(Map.get(roster || %{}, "weekLabel", ""))
+    year = Map.get(roster || %{}, "year", 2026)
+    prev_week = to_string(Map.get(roster || %{}, "prevWeek", ""))
+    next_week = to_string(Map.get(roster || %{}, "nextWeek", ""))
+    days = Map.get(roster || %{}, "days", [])
+    departments = Map.get(roster || %{}, "departments", [])
+    default_dept_id = if length(departments) > 0, do: Enum.at(departments, 0)["id"], else: 1
+    default_day_date = if length(days) > 0, do: Enum.at(days, 0)["date"], else: week_iso
+
+    # Filter state synced with URL via shallow SPA navigation
+    dept_filter = state(String.upcase(if dept != "", do: dept, else: "ALL"))
+    search = state(to_string(q || ""))
+    active_view = state(if view == "coverage", do: "coverage", else: "grid")
+    country = state("US")
+
+    # Reactive Page.title(): updates automatically as open shifts or filters change
+    sum = Map.get(roster || %{}, "summary", %{})
+    open_total = Map.get(sum, "open", 0)
+    dept_tag = if dept_filter != "ALL", do: " · " <> dept_filter, else: ""
+    Page.title((if open_total > 0, do: "(#{open_total} open) ", else: "") <> "Roster " <> week_label <> dept_tag <> " — ShiftGrid")
+
+    # 2. Reactive call() wrappers (ZERO async/await!)
+    {forecast, _f_status, _f_err, f_load, reload_forecast, _f_prog} =
+      call("/api/roster/forecast?week=" <> URI.encode_www_form(week_iso), initial: %{})
+
+    {holidays, _h_status, _h_err, _h_load, reload_holidays, _h_prog} =
+      call("/api/holidays?year=" <> to_string(year) <> "&country=" <> URI.encode_www_form(country), initial: [])
+
+    # Optional live cross-origin call to external public holiday API (Nager.Date)
+    {ext_holidays, ext_status, ext_err, ext_load, sync_external, _ext_prog} =
+      call(
+        "https://date.nager.at/api/v3/PublicHolidays/" <> to_string(year) <> "/" <> URI.encode_www_form(country),
+        initial: [],
+        lazy: true
+      )
+
+    # Durable Queue Auto-Fill Open Shifts wrapped in call() (zero async/await!)
+    auto_job_id = state(0)
+
+    {_auto_job, auto_status, auto_err, auto_loading, run_auto_fill, _auto_prog} =
+      call(
+        fn ->
+          d = Actions.dispatch_auto_schedule(week_iso)
+          Actions.process_queued_jobs(3)
+          auto_job_id = d["jobId"]
+          d
+        end,
+        lazy: true
+      )
+
+    # Active holidays: prefer external Nager.Date sync once loaded, otherwise local /api/holidays
+    active_holidays = if length(ext_holidays || []) > 0, do: ext_holidays, else: holidays || []
+
+    holiday_map =
+      Enum.reduce(active_holidays, %{}, fn h, acc ->
+        dt = Map.get(h, "date", "")
+        if dt != "", do: Map.put(acc, dt, Map.get(h, "localName") || Map.get(h, "name") || "Holiday"), else: acc
+      end)
+
+    # Derived filtered employee rows
+    needle = search |> String.trim() |> String.downcase()
+
+    visible_employees =
+      Enum.filter(Map.get(roster || %{}, "employees", []), fn e ->
+        (dept_filter == "ALL" or e["dept_code"] == dept_filter) and
+          (needle == "" or
+             String.contains?(
+               String.downcase(e["name"] <> " " <> e["title"] <> " " <> to_string(e["skills"] || "")),
+               needle
+             ))
+      end)
+
+    # Shift Editor Modal state + Z-Index Layer Manager
+    modal_open = state(false)
+    modal_z = state(ZIndex.layer("modal"))
+    edit_id = state(0)
+    edit_emp_id = state(0)
+    edit_dept_id = state(default_dept_id)
+    edit_date = state(default_day_date)
+    edit_start = state("08:00")
+    edit_end = state("16:30")
+    edit_break = state(30)
+    edit_type = state("morning")
+    edit_status = state("draft")
+    edit_notes = state("")
+    modal_error = state("")
+    modal_saving = state(false)
+    conflict_info = state(%{"hard" => [], "warnings" => [], "hours" => 8})
+
+    sync_url = fn d, sq, v, replace ->
+      url = "/?week=" <> URI.encode_www_form(week_iso)
+      url = if d != "ALL", do: url <> "&dept=" <> URI.encode_www_form(d), else: url
+      sq_t = String.trim(sq)
+      url = if sq_t != "", do: url <> "&q=" <> URI.encode_www_form(sq_t), else: url
+      url = if v != "grid", do: url <> "&view=" <> URI.encode_www_form(v), else: url
+
+      if replace do
+        navigate(url, shallow: true, replace: true)
+      else
+        navigate(url, shallow: true)
+      end
+    end
+
+    run_conflict_preview = fn emp_id, dt, st, en, brk, ign ->
+      conflict_info = Actions.preview_shift_conflicts(emp_id, dt, st, en, brk, ign)
+    end
+
+    open_new_modal = fn emp_id, dept_id, dt ->
+      edit_id = 0
+      edit_emp_id = emp_id
+      edit_dept_id = if dept_id > 0, do: dept_id, else: default_dept_id
+      edit_date = dt
+      edit_start = "08:00"
+      edit_end = "16:30"
+      edit_break = 30
+      edit_type = "morning"
+      edit_status = if emp_id > 0, do: "draft", else: "open"
+      edit_notes = ""
+      modal_error = ""
+      modal_z = ZIndex.next("modal")
+      modal_open = true
+      conflict_info = Actions.preview_shift_conflicts(emp_id, dt, "08:00", "16:30", 30, 0)
+    end
+
+    open_edit_modal = fn shift ->
+      edit_id = shift["id"]
+      edit_emp_id = shift["employee_id"]
+      edit_dept_id = shift["department_id"]
+      edit_date = to_string(shift["work_date"])
+      edit_start = to_string(shift["start_time"])
+      edit_end = to_string(shift["end_time"])
+      edit_break = shift["break_mins"]
+      edit_type = to_string(shift["shift_type"])
+      edit_status = to_string(shift["status"])
+      edit_notes = to_string(shift["notes"] || "")
+      modal_error = ""
+      modal_z = ZIndex.next("modal")
+      modal_open = true
+      conflict_info = Actions.preview_shift_conflicts(edit_emp_id, edit_date, edit_start, edit_end, edit_break, edit_id)
+    end
+
+    close_modal = fn ->
+      ZIndex.release("modal", modal_z)
+      modal_open = false
+      modal_error = ""
+    end
+
+    submit_shift = fn e ->
+      e.preventDefault()
+      modal_saving = true
+      modal_error = ""
+
+      try do
+        res =
+          Actions.save_shift(
+            edit_id,
+            edit_emp_id,
+            edit_dept_id,
+            edit_date,
+            edit_start,
+            edit_end,
+            edit_break,
+            edit_type,
+            edit_status,
+            edit_notes
+          )
+
+        roster = Actions.list_week_roster(week_iso)
+        reload_forecast.()
+        warn_txt = if length(res["warnings"] || []) > 0, do: " (with compliance warning)", else: ""
+        toast = (if edit_id > 0, do: "Shift updated", else: "Shift scheduled") <> warn_txt
+        close_modal.()
+      rescue
+        err -> modal_error = Exception.message(err)
+      end
+
+      modal_saving = false
+    end
+
+    remove_shift = fn ->
+      if edit_id > 0 do
+        modal_saving = true
+
+        try do
+          Actions.delete_shift(edit_id)
+          roster = Actions.list_week_roster(week_iso)
+          reload_forecast.()
+          toast = "Shift deleted."
+          close_modal.()
+        rescue
+          err -> modal_error = Exception.message(err)
+        end
+
+        modal_saving = false
+      end
+    end
+
+    do_publish = fn ->
+      try do
+        cnt = Actions.publish_week(week_iso)
+        roster = Actions.list_week_roster(week_iso)
+        reload_forecast.()
+        toast = if cnt > 0, do: "Published " <> to_string(cnt) <> " draft shift(s) for " <> week_label <> ".", else: "No draft shifts to publish."
+      rescue
+        err -> toast = Exception.message(err)
+      end
+    end
+
+    do_copy_prev = fn ->
+      try do
+        r = Actions.copy_previous_week(week_iso)
+        roster = Actions.list_week_roster(week_iso)
+        reload_forecast.()
+
+        toast =
+          "Copied " <>
+            to_string(r["copied"]) <>
+            " shift(s) from previous week" <>
+            if(r["skipped"] > 0, do: " (" <> to_string(r["skipped"]) <> " skipped due to conflicts).", else: ".")
+      rescue
+        err -> toast = Exception.message(err)
+      end
+    end
+
+    do_auto_fill = fn ->
+      run_auto_fill.()
+      toast = "Auto-Fill Open Shifts job started in durable Queue..."
+    end
+
+    do_claim = fn shift_id ->
+      try do
+        Actions.claim_open_shift(shift_id)
+        roster = Actions.list_week_roster(week_iso)
+        reload_forecast.()
+        toast = "Open shift claimed and added to your schedule!"
+      rescue
+        err -> toast = Exception.message(err)
+      end
+    end
+
+    <div
+      class="page"
+      onMount={fn ->
+        on_pop = fn e ->
+          if e.detail.pathname == "/" and Map.get(e.detail.query, "week", week_iso) == week_iso do
+            e.preventDefault()
+            dept_filter = String.upcase(Map.get(e.detail.query, "dept", "ALL"))
+            search = Map.get(e.detail.query, "q", "")
+            active_view = if Map.get(e.detail.query, "view", "grid") == "coverage", do: "coverage", else: "grid"
+          end
+        end
+
+        document.addEventListener("lyn:popstate", on_pop)
+        fn -> document.removeEventListener("lyn:popstate", on_pop) end
+      end}
+    >
+      <header class="page-head">
+        <div>
+          <div class="week-nav">
+            <a href={"/?week=" <> URI.encode_www_form(prev_week)} class="btn btn-sm btn-ghost">← Prev</a>
+            <h1 class="week-title">{week_label}</h1>
+            <a href={"/?week=" <> URI.encode_www_form(next_week)} class="btn btn-sm btn-ghost">Next →</a>
+            <a href="/" class="btn btn-sm btn-ghost">This Week</a>
+          </div>
+          <p class="muted">
+            Live synced roster · Click any cell to schedule · Zero JavaScript written
+          </p>
+        </div>
+
+        <div class="head-actions">
+          {if is_manager do
+            <>
+              <button type="button" class="btn btn-ghost" onClick={fn -> do_copy_prev.() end}>
+                ⧉ Copy Prev Week
+              </button>
+              <button type="button" class="btn btn-ghost" onClick={fn -> do_auto_fill.() end} disabled={auto_loading}>
+                {if auto_loading, do: "⚡ Auto-Filling...", else: "⚡ Auto-Fill Open Shifts"}
+              </button>
+              <button type="button" class="btn btn-ghost" onClick={fn -> do_publish.() end}>
+                ✓ Publish Drafts ({Map.get(sum, "draft", 0)})
+              </button>
+              <button type="button" class="btn btn-primary" onClick={fn -> open_new_modal.(0, default_dept_id, default_day_date) end}>
+                + New Shift
+              </button>
+            </>
+          else
+            <span class="pill pill-info">Staff View · Claim open shifts below</span>
+          end}
+        </div>
+      </header>
+
+      {if auto_status == "success" and auto_job_id > 0 do
+        <div class="alert alert-ok row-between">
+          <span>
+            Auto-Fill job <strong>#{auto_job_id}</strong> finished!
+          </span>
+          <div class="row-gap">
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost"
+              onClick={fn ->
+                roster = Actions.list_week_roster(week_iso)
+                reload_forecast.()
+              end}
+            >
+              ↻ Sync Grid
+            </button>
+            <a href={"/jobs/" <> to_string(auto_job_id)} class="btn btn-sm btn-primary">Inspect Job Report →</a>
+          </div>
+        </div>
+      else
+        nil
+      end}
+      {if auto_err != nil, do: <div class="alert alert-danger">{auto_err}</div>, else: nil}
+
+      <section class="kpi-strip">
+        <div class="kpi-card">
+          <div class="kpi-label">Assigned Shifts</div>
+          <div class="kpi-val">{Map.get(sum, "assigned", 0)}</div>
+          <div class="kpi-sub">{Map.get(sum, "published", 0)} published · {Map.get(sum, "draft", 0)} draft</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Open Shifts</div>
+          <div class={["kpi-val", if(Map.get(sum, "open", 0) > 0, do: "text-warn")]}>{Map.get(sum, "open", 0)}</div>
+          <div class="kpi-sub">Ready to claim or auto-fill</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Weekly Hours &amp; OT</div>
+          <div class="kpi-val">{Map.get(sum, "hours", 0)}h</div>
+          <div class={["kpi-sub", if(Map.get(sum, "overtime", 0) > 0, do: "text-danger")]}>
+            {if Map.get(sum, "overtime", 0) > 0, do: to_string(Map.get(sum, "overtime", 0)) <> "h overtime (1.5×)", else: "0h overtime"}
+          </div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">
+            Projected Budget
+            {if f_load, do: <span class="muted"> · syncing…</span>, else: nil}
+          </div>
+          <div class="kpi-val">
+            ${number_format(Map.get(forecast || %{}, "projectedCost") || Map.get(sum, "cost", 0), 0)}
+          </div>
+          <div class="kpi-sub">
+            {if Map.get(forecast || %{}, "totalBudget") != nil do
+              to_string(Map.get(forecast || %{}, "budgetPct", 0)) <>
+                "% of $" <>
+                number_format(Map.get(forecast || %{}, "totalBudget", 0), 0) <>
+                " · " <>
+                to_string(Map.get(forecast || %{}, "understaffedDays", 0)) <>
+                " understaffed day(s)"
+            else
+              "Forecast loaded via call()"
+            end}
+          </div>
+        </div>
+      </section>
+
+      <section class="toolbar">
+        <div class="dept-pills">
+          <button
+            type="button"
+            class={["chip", if(dept_filter == "ALL", do: "active")]}
+            onClick={fn ->
+              dept_filter = "ALL"
+              sync_url.("ALL", search, active_view, false)
+            end}
+          >
+            All Depts
+          </button>
+          {Enum.map(departments, fn d ->
+            <button
+              key={d["id"]}
+              type="button"
+              class={["chip", if(dept_filter == d["code"], do: "active")]}
+              onClick={fn ->
+                dept_filter = d["code"]
+                sync_url.(d["code"], search, active_view, false)
+              end}
+            >
+              <span class="dot" style={%{"background" => d["color"]}}></span>
+              {d["code"]}
+            </button>
+          end)}
+        </div>
+
+        <div class="toolbar-right">
+          <input
+            type="search"
+            class="search-input"
+            placeholder="Filter employee, role, skill..."
+            value={search}
+            onInput={fn e ->
+              search = e.target.value
+              sync_url.(dept_filter, search, active_view, true)
+            end}
+          />
+          <select
+            class="compact-select"
+            value={country}
+            onChange={fn e ->
+              country = e.target.value
+              reload_holidays.("/api/holidays?year=" <> to_string(year) <> "&country=" <> URI.encode_www_form(country))
+            end}
+          >
+            <option value="US">Holidays: US</option>
+            <option value="PH">Holidays: PH</option>
+            <option value="GB">Holidays: UK</option>
+          </select>
+          <button type="button" class="btn btn-sm btn-ghost" onClick={sync_external} disabled={ext_load}>
+            {if ext_load, do: "Syncing API...", else: if(ext_status == "success", do: "✓ Nager API Synced", else: "🌐 Sync Nager API")}
+          </button>
+          <div class="seg">
+            <button
+              type="button"
+              class={["seg-btn", if(active_view == "grid", do: "active")]}
+              onClick={fn ->
+                active_view = "grid"
+                sync_url.(dept_filter, search, "grid", false)
+              end}
+            >
+              Grid
+            </button>
+            <button
+              type="button"
+              class={["seg-btn", if(active_view == "coverage", do: "active")]}
+              onClick={fn ->
+                active_view = "coverage"
+                sync_url.(dept_filter, search, "coverage", false)
+              end}
+            >
+              Coverage
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {if ext_err != nil do
+        <div class="alert alert-warn">
+          External holiday API unreachable ({ext_err}) — using built-in <code>/api/holidays</code> schedule.
+        </div>
+      else
+        nil
+      end}
+
+      {if active_view == "grid" do
+        <div class="roster-wrap">
+          <table class="roster-table">
+            <thead>
+              <tr>
+                <th class="col-emp">Employee ({length(visible_employees)})</th>
+                {Enum.map(days, fn d ->
+                  <th key={d["date"]} class={["col-day", if(d["isToday"], do: "today"), if(d["isWeekend"], do: "weekend")]}>
+                    <div class="day-head">
+                      <span class="day-dow">{d["dow"]}</span>
+                      <span class="day-num">{d["month"]} {d["dayNum"]}</span>
+                    </div>
+                    {if Map.get(holiday_map, d["date"]) != nil do
+                      <div class="holiday-pill" title={Map.get(holiday_map, d["date"])}>
+                        ★ {Map.get(holiday_map, d["date"])}
+                      </div>
+                    else
+                      nil
+                    end}
+                  </th>
+                end)}
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="open-row">
+                <td class="emp-cell">
+                  <div class="emp-title">
+                    <span class="open-badge">OPEN</span>
+                    <strong>Unassigned Shifts</strong>
+                  </div>
+                  <div class="muted small">
+                    {if is_manager, do: "Click to assign or Auto-Fill", else: "Click Claim to pick up"}
+                  </div>
+                </td>
+                {Enum.map(days, fn d ->
+                  <td key={d["date"]} class={["shift-cell", if(d["isWeekend"], do: "weekend")]}>
+                    {Enum.map(Map.get(Map.get(roster || %{}, "openShifts", %{}), d["date"], []), fn sh ->
+                      if dept_filter == "ALL" or sh["dept_code"] == dept_filter do
+                        <div key={sh["id"]} class="shift-pill shift-open" style={%{"border-left-color" => sh["dept_color"]}}>
+                          <div class="shift-top">
+                            <span class="shift-time">{sh["start_time"]}–{sh["end_time"]}</span>
+                            <span class="shift-dept">{sh["dept_code"]}</span>
+                          </div>
+                          <div class="shift-meta">{sh["hours"]}h · {if sh["notes"] != "", do: sh["notes"], else: "Open"}</div>
+                          <div class="shift-actions">
+                            <button type="button" class="mini-btn mini-claim" onClick={fn -> do_claim.(sh["id"]) end}>
+                              Claim
+                            </button>
+                            {if is_manager do
+                              <button type="button" class="mini-btn" onClick={fn -> open_edit_modal.(sh) end}>
+                                Assign
+                              </button>
+                            else
+                              nil
+                            end}
+                          </div>
+                        </div>
+                      else
+                        nil
+                      end
+                    end)}
+                    {if is_manager do
+                      <button
+                        type="button"
+                        class="cell-add"
+                        onClick={fn -> open_new_modal.(0, default_dept_id, d["date"]) end}
+                      >
+                        + Open
+                      </button>
+                    else
+                      nil
+                    end}
+                  </td>
+                end)}
+              </tr>
+
+              {Enum.map(visible_employees, fn emp ->
+                <tr key={emp["id"]}>
+                  <td class="emp-cell">
+                    <div class="emp-top">
+                      <span class="dot" style={%{"background" => emp["dept_color"]}}></span>
+                      <strong>{emp["name"]}</strong>
+                      {if emp["overtime_hours"] > 0 do
+                        <span class="pill pill-danger">OT +{emp["overtime_hours"]}h</span>
+                      else
+                        nil
+                      end}
+                    </div>
+                    <div class="muted small">{emp["dept_code"]} · {emp["title"]}</div>
+                    <div class="util-row">
+                      <div class="util-bar">
+                        <div
+                          class={["util-fill", if(emp["overtime_hours"] > 0, do: "over")]}
+                          style={%{"width" => to_string(min(100, emp["util_pct"])) <> "%"}}
+                        ></div>
+                      </div>
+                      <span class="small muted">{emp["week_hours"]}/{emp["max_hours_week"]}h</span>
+                    </div>
+                  </td>
+
+                  {Enum.map(days, fn d ->
+                    <td key={d["date"]} class={["shift-cell", if(d["isToday"], do: "today"), if(d["isWeekend"], do: "weekend")]}>
+                      {if Map.get(emp["off"] || %{}, d["date"]) != nil do
+                        <div class="off-pill">⊘ {Map.get(emp["off"] || %{}, d["date"])} Approved</div>
+                      else
+                        nil
+                      end}
+
+                      {Enum.map(Map.get(emp["shifts"] || %{}, d["date"], []), fn sh ->
+                        <button
+                          key={sh["id"]}
+                          type="button"
+                          class={["shift-pill", "shift-" <> sh["shift_type"], if(sh["status"] == "draft", do: "shift-draft")]}
+                          style={%{"border-left-color" => sh["dept_color"]}}
+                          onClick={fn -> if is_manager, do: open_edit_modal.(sh) end}
+                        >
+                          <div class="shift-top">
+                            <span class="shift-time">{sh["start_time"]}–{sh["end_time"]}</span>
+                            <span class="shift-dept">{if sh["status"] == "draft", do: "DRAFT", else: sh["dept_code"]}</span>
+                          </div>
+                          <div class="shift-meta">
+                            {sh["hours"]}h · {String.capitalize(sh["shift_type"])}{if sh["notes"] != "", do: " · " <> sh["notes"], else: ""}
+                          </div>
+                        </button>
+                      end)}
+
+                      {if is_manager and Map.get(emp["off"] || %{}, d["date"]) == nil do
+                        <button
+                          type="button"
+                          class="cell-add"
+                          onClick={fn -> open_new_modal.(emp["id"], emp["department_id"], d["date"]) end}
+                        >
+                          +
+                        </button>
+                      else
+                        nil
+                      end}
+                    </td>
+                  end)}
+                </tr>
+              end)}
+            </tbody>
+            <tfoot>
+              <tr class="coverage-row">
+                <td class="emp-cell">
+                  <strong>Daily Staffing Coverage</strong>
+                  <div class="muted small">Assigned vs Min Target</div>
+                </td>
+                {Enum.map(Map.get(roster || %{}, "coverage", []), fn cov ->
+                  <td key={cov["date"]} class="cov-cell">
+                    <span class={["pill", if(cov["shortfall"] > 0, do: "pill-warn", else: "pill-ok")]}>
+                      {cov["assigned"]} / {cov["target"]}
+                    </span>
+                    {if cov["open"] > 0, do: <div class="small muted">{cov["open"]} open</div>, else: nil}
+                  </td>
+                end)}
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      else
+        <section class="panel">
+          <h2>Daily Coverage Heatmap ({week_label})</h2>
+          <div class="cov-grid">
+            {Enum.map(Map.get(roster || %{}, "coverage", []), fn cov ->
+              <div key={cov["date"]} class="cov-card">
+                <div class="cov-date">{cov["date"]}</div>
+                <div class="cov-num">{cov["assigned"]} <span>/ {cov["target"]} target</span></div>
+                <div class="progress-track">
+                  <div
+                    class={["progress-fill", if(cov["shortfall"] > 0, do: "fill-warn")]}
+                    style={%{"width" => to_string(min(100, if(cov["target"] > 0, do: round(cov["assigned"] / cov["target"] * 100), else: 100))) <> "%"}}
+                  ></div>
+                </div>
+                <div class="small muted">
+                  {if cov["shortfall"] > 0 do
+                    "Short by " <> to_string(cov["shortfall"]) <> " staff (" <> to_string(cov["open"]) <> " open shift(s))"
+                  else
+                    "Fully staffed ✓"
+                  end}
+                </div>
+              </div>
+            end)}
+          </div>
+        </section>
+      end}
+
+      {if modal_open do
+        <div
+          class="modal-backdrop"
+          style={%{"z-index" => modal_z}}
+          onClick={fn -> close_modal.() end}
+          onKeyDown={fn e -> if e.key == "Escape", do: close_modal.() end}
+        >
+          <div class="modal-card" role="dialog" aria-modal="true" onClick={fn e -> e.stopPropagation() end}>
+            <div class="modal-head">
+              <h2>{if edit_id > 0, do: "Edit Shift #" <> to_string(edit_id), else: "Schedule New Shift"}</h2>
+              <button type="button" class="btn btn-sm btn-ghost" onClick={fn -> close_modal.() end}>×</button>
+            </div>
+
+            <form onSubmit={fn e -> submit_shift.(e) end} class="stack">
+              <div class="form-grid">
+                <label class="field">
+                  <span>Assigned Employee</span>
+                  <select
+                    value={to_string(edit_emp_id)}
+                    onChange={fn e ->
+                      edit_emp_id = String.to_integer(e.target.value)
+                      run_conflict_preview.(edit_emp_id, edit_date, edit_start, edit_end, edit_break, edit_id)
+                    end}
+                  >
+                    <option value="0">— Open / Unassigned Shift —</option>
+                    {Enum.map(Map.get(roster || %{}, "employees", []), fn emp ->
+                      <option key={emp["id"]} value={to_string(emp["id"])}>{emp["name"]} ({emp["dept_code"]} · {emp["week_hours"]}/{emp["max_hours_week"]}h)</option>
+                    end)}
+                  </select>
+                </label>
+
+                <label class="field">
+                  <span>Department</span>
+                  <select value={to_string(edit_dept_id)} onChange={fn e -> edit_dept_id = String.to_integer(e.target.value) end}>
+                    {Enum.map(departments, fn d ->
+                      <option key={d["id"]} value={to_string(d["id"])}>{d["code"]} — {d["name"]}</option>
+                    end)}
+                  </select>
+                </label>
+
+                <label class="field">
+                  <span>Work Date</span>
+                  <select
+                    value={edit_date}
+                    onChange={fn e ->
+                      edit_date = e.target.value
+                      run_conflict_preview.(edit_emp_id, edit_date, edit_start, edit_end, edit_break, edit_id)
+                    end}
+                  >
+                    {Enum.map(days, fn d ->
+                      <option key={d["date"]} value={d["date"]}>{d["label"]} ({d["date"]})</option>
+                    end)}
+                  </select>
+                </label>
+
+                <label class="field">
+                  <span>Shift Type</span>
+                  <select value={edit_type} onChange={fn e -> edit_type = e.target.value end}>
+                    <option value="morning">Morning</option>
+                    <option value="afternoon">Afternoon</option>
+                    <option value="night">Night (wraps midnight)</option>
+                    <option value="on_call">On-Call</option>
+                  </select>
+                </label>
+
+                <label class="field">
+                  <span>Start Time</span>
+                  <input
+                    type="time"
+                    value={edit_start}
+                    onInput={fn e ->
+                      edit_start = e.target.value
+                      run_conflict_preview.(edit_emp_id, edit_date, edit_start, edit_end, edit_break, edit_id)
+                    end}
+                    required
+                  />
+                </label>
+
+                <label class="field">
+                  <span>End Time</span>
+                  <input
+                    type="time"
+                    value={edit_end}
+                    onInput={fn e ->
+                      edit_end = e.target.value
+                      run_conflict_preview.(edit_emp_id, edit_date, edit_start, edit_end, edit_break, edit_id)
+                    end}
+                    required
+                  />
+                </label>
+
+                <label class="field">
+                  <span>Unpaid Break (mins)</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="180"
+                    value={to_string(edit_break)}
+                    onInput={fn e ->
+                      edit_break = if e.target.value != "", do: String.to_integer(e.target.value), else: 0
+                      run_conflict_preview.(edit_emp_id, edit_date, edit_start, edit_end, edit_break, edit_id)
+                    end}
+                  />
+                </label>
+
+                <label class="field">
+                  <span>Status</span>
+                  <select value={edit_status} onChange={fn e -> edit_status = e.target.value end}>
+                    <option value="draft">Draft</option>
+                    <option value="published">Published</option>
+                    <option value="open">Open</option>
+                  </select>
+                </label>
+              </div>
+
+              <label class="field">
+                <span>Shift Notes</span>
+                <input type="text" value={edit_notes} onInput={fn e -> edit_notes = e.target.value end} placeholder="e.g. Trauma coverage, Lead handover..." />
+              </label>
+
+              <div class="compliance-box">
+                <div class="small muted">
+                  Paid duration: <strong>{Map.get(conflict_info || %{}, "hours", 0)}h</strong>
+                </div>
+                {if length(Map.get(conflict_info || %{}, "hard", [])) > 0 do
+                  <div class="alert alert-danger">
+                    <strong>Hard Conflict (blocked):</strong> {Enum.join(Map.get(conflict_info || %{}, "hard", []), " ")}
+                  </div>
+                else
+                  nil
+                end}
+                {if length(Map.get(conflict_info || %{}, "warnings", [])) > 0 do
+                  <div class="alert alert-warn">
+                    <strong>Compliance Warning:</strong> {Enum.join(Map.get(conflict_info || %{}, "warnings", []), " ")}
+                  </div>
+                else
+                  nil
+                end}
+              </div>
+
+              {if modal_error != "", do: <div class="alert alert-danger">{modal_error}</div>, else: nil}
+
+              <div class="modal-foot">
+                {if edit_id > 0 do
+                  <button type="button" class="btn btn-danger" onClick={fn -> remove_shift.() end} disabled={modal_saving}>
+                    Delete Shift
+                  </button>
+                else
+                  <span></span>
+                end}
+                <div class="row-gap">
+                  <button type="button" class="btn btn-ghost" onClick={fn -> close_modal.() end}>Cancel</button>
+                  <button
+                    type="submit"
+                    class="btn btn-primary"
+                    disabled={modal_saving or length(Map.get(conflict_info || %{}, "hard", [])) > 0}
+                  >
+                    {if modal_saving, do: "Saving...", else: if(edit_id > 0, do: "Save Changes", else: "Create Shift")}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      else
+        nil
+      end}
+    </div>
+  end
+end

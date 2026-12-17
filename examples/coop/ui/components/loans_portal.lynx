@@ -1,0 +1,766 @@
+defmodule Coop.Ui.Components.LoansPortal do
+  alias Coop.Ui.Actions.Auth
+  alias Coop.Ui.Data.Store
+
+  defp loans_result(m, res) do
+    if res["ok"], do: Map.put(res, "data", Store.get_loan_page_data(m["id"])), else: res
+  end
+
+  def loans_quote(config_id :: integer, principal :: float, term_months :: float) do
+    case Auth.require_active_member() do
+      nil -> nil
+      _m -> Store.preview_loan_quote(config_id, principal, term_months, 0)
+    end
+  end
+
+  def loans_apply(config_id :: integer, principal :: float, term_months :: float, purpose :: string, co_maker_ids :: list) do
+    case Auth.require_active_member() do
+      nil ->
+        %{"ok" => false, "error" => "Sign in required."}
+
+      m ->
+        loans_result(
+          m,
+          Store.apply_for_loan(m["id"], %{
+            "configId" => config_id,
+            "principal" => principal,
+            "termMonths" => term_months,
+            "purpose" => purpose,
+            "coMakerIds" => co_maker_ids
+          })
+        )
+    end
+  end
+
+  def loans_co_maker_decision(request_id :: integer, decision :: string, note :: string) do
+    case Auth.require_active_member() do
+      nil -> %{"ok" => false, "error" => "Sign in required."}
+      m -> loans_result(m, Store.respond_co_maker(m["id"], request_id, decision, note))
+    end
+  end
+
+  def loans_repay(loan_id :: integer, source :: string) do
+    case Auth.require_active_member() do
+      nil -> %{"ok" => false, "error" => "Sign in required."}
+      m -> loans_result(m, Store.repay_loan_installment(m["id"], loan_id, source))
+    end
+  end
+
+  def LoansPortal(initial, initial_quote \\ nil) do
+    first_cfg = List.first(initial["configs"] || [])
+    data = state(initial)
+    active_tab = state("apply")
+    selected_config_id = state(if first_cfg, do: first_cfg["id"], else: 1)
+    principal = state("20000")
+    principal_num = state(20000)
+    term_months = state("12")
+    term_months_num = state(12)
+    purpose = state("")
+    selected_co_makers = state([])
+    expanded_loan_id = state(0)
+    co_maker_note = state("")
+    busy = state(false)
+    feedback = state("")
+    feedback_tone = state("info")
+    quote_data = state(initial_quote)
+
+    active_configs = Enum.filter(data["configs"] || [], fn cfg -> cfg["active"] end)
+    current_cfg = Enum.find(active_configs, fn cfg -> cfg["id"] == selected_config_id end) || List.first(active_configs)
+    min_cbu_needed = if current_cfg != nil, do: round(principal_num * current_cfg["minShareCapitalRatio"]), else: 0
+    pending_co_maker_count = Enum.count(data["incomingCoMaker"] || [], fn req -> req["status"] == "pending" end)
+
+    <div style={%{"display" => "flex", "flex-direction" => "column", "gap" => "20px"}}>
+      {if feedback != "" do
+        <div class={["alert", "alert-" <> feedback_tone]}>{feedback}</div>
+      else
+        nil
+      end}
+
+      <div class="tabs">
+        <button type="button" class={["tab-btn", if(active_tab == "apply", do: "active")]} onClick={fn -> active_tab = "apply" end}>
+          Apply &amp; Loan Calculator
+        </button>
+        <button type="button" class={["tab-btn", if(active_tab == "myloans", do: "active")]} onClick={fn -> active_tab = "myloans" end}>
+          My Loans ({length(data["myLoans"])})
+        </button>
+        <button type="button" class={["tab-btn", if(active_tab == "comakers", do: "active")]} onClick={fn -> active_tab = "comakers" end}>
+          Co-Maker Requests ({pending_co_maker_count} pending)
+        </button>
+      </div>
+
+      {cond do
+        active_tab == "apply" ->
+          <div class="grid grid-2">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Configurable Loan Application</h2>
+                  <div class="card-sub">Rates, terms, CBU ratio &amp; required co-makers are configured by Coop Staff / Board</div>
+                </div>
+                <a class="btn btn-sm" href="/appliances">Appliance Loans</a>
+              </div>
+
+              <form
+                class="form-grid"
+                onSubmit={fn evt ->
+                  evt.preventDefault()
+
+                  if current_cfg != nil do
+                    busy = true
+                    res = loans_apply(current_cfg["id"], parseFloat(principal) || 0, parseFloat(term_months) || 1, purpose, selected_co_makers)
+                    busy = false
+
+                    if res["ok"] do
+                      purpose = ""
+                      selected_co_makers = []
+                      feedback_tone = "success"
+                      feedback = "Loan " <> to_string(res["loanNumber"] || "") <> " submitted! Awaiting co-maker / staff approval."
+                      active_tab = "myloans"
+                      data = res["data"]
+                    else
+                      feedback_tone = "danger"
+                      feedback = res["error"] || "Loan submission failed."
+                    end
+                  end
+                end}
+              >
+                <div class="field full">
+                  <label for="ln-cfg">Loan Product</label>
+                  <select
+                    id="ln-cfg"
+                    value={to_string(selected_config_id)}
+                    onChange={fn evt ->
+                      cid = parseInt(evt.target.value, 10) || 1
+                      selected_config_id = cid
+                      quote_data = loans_quote(cid, parseFloat(principal) || 0, parseFloat(term_months) || 1)
+                    end}
+                  >
+                    {Enum.map(active_configs, fn cfg ->
+                      <option key={cfg["id"]} value={to_string(cfg["id"])}>
+                        {cfg["name"]} ({cfg["interestRateAnnual"]}% {cfg["interestMethod"]})
+                      </option>
+                    end)}
+                  </select>
+                </div>
+
+                {if current_cfg != nil do
+                  <div class="field full">
+                    <div class="alert alert-info">
+                      <strong>{current_cfg["code"]} Rules:</strong>{" "}
+                      Amount ₱{case number_format(current_cfg["minAmount"], 3) do
+                        fv ->
+                          cond do
+                            String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                            String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                            String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                            true -> fv
+                          end
+                      end}–₱{case number_format(current_cfg["maxAmount"], 3) do
+                        fv ->
+                          cond do
+                            String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                            String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                            String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                            true -> fv
+                          end
+                      end} · Term {current_cfg["minTermMonths"]}–{current_cfg["maxTermMonths"]} mos · Fee {current_cfg["processingFeePct"]}% · Co-makers required:{" "}
+                      <strong>{current_cfg["requiredCoMakers"]}</strong> · Board approval above ₱{case number_format(current_cfg["boardApprovalAbove"], 3) do
+                        fv ->
+                          cond do
+                            String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                            String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                            String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                            true -> fv
+                          end
+                      end}
+                    </div>
+                  </div>
+                else
+                  nil
+                end}
+
+                <div class="field">
+                  <label for="ln-amt">Loan Amount (₱)</label>
+                  <input
+                    id="ln-amt"
+                    type="number"
+                    min="1000"
+                    step="500"
+                    value={principal}
+                    onInput={fn evt ->
+                      raw_val = evt.target.value
+                      num_val = parseFloat(raw_val) || 0
+                      principal = raw_val
+                      principal_num = num_val
+                      quote_data = loans_quote(selected_config_id, num_val, term_months_num)
+                    end}
+                    required
+                  />
+                  <span class="card-sub">
+                    Required CBU: ₱{case number_format(min_cbu_needed, 3) do
+                      fv ->
+                        cond do
+                          String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                          String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                          String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                          true -> fv
+                        end
+                    end} (Your CBU: ₱{case number_format(data["member"]["shareCapital"], 3) do
+                      fv ->
+                        cond do
+                          String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                          String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                          String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                          true -> fv
+                        end
+                    end})
+                  </span>
+                </div>
+
+                <div class="field">
+                  <label for="ln-term">Term (Months)</label>
+                  <input
+                    id="ln-term"
+                    type="number"
+                    min="1"
+                    max="60"
+                    value={term_months}
+                    onInput={fn evt ->
+                      raw_t = evt.target.value
+                      num_t = parseFloat(raw_t) || 1
+                      term_months = raw_t
+                      term_months_num = num_t
+                      quote_data = loans_quote(selected_config_id, principal_num, num_t)
+                    end}
+                    required
+                  />
+                </div>
+
+                <div class="field full">
+                  <label for="ln-purpose">Loan Purpose</label>
+                  <input
+                    id="ln-purpose"
+                    value={purpose}
+                    onInput={fn evt -> purpose = evt.target.value end}
+                    placeholder="Education, medical, home improvement, livelihood..."
+                    required
+                  />
+                </div>
+
+                <div class="field full">
+                  <label>Select Co-Makers ({length(selected_co_makers)} selected)</label>
+                  <div style={%{"display" => "flex", "flex-wrap" => "wrap", "gap" => "8px", "margin-top" => "4px"}}>
+                    {Enum.map(data["peers"], fn peer ->
+                      <button
+                        key={peer["id"]}
+                        type="button"
+                        class={["btn btn-sm", if(Enum.member?(selected_co_makers, peer["id"]), do: "btn-primary")]}
+                        onClick={fn ->
+                          selected_co_makers =
+                            if Enum.member?(selected_co_makers, peer["id"]) do
+                              Enum.filter(selected_co_makers, fn cid -> cid != peer["id"] end)
+                            else
+                              selected_co_makers ++ [peer["id"]]
+                            end
+                        end}
+                      >
+                        {if Enum.member?(selected_co_makers, peer["id"]), do: "✓ ", else: "+ "}{peer["name"]} ({peer["memberCode"]})
+                      </button>
+                    end)}
+                  </div>
+                </div>
+
+                <div class="field full">
+                  <button class="btn btn-primary" type="submit" disabled={busy}>Submit Loan Application</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Live Amortization Quote</h2>
+                  <div class="card-sub">Calculated server-side from active loan rules</div>
+                </div>
+              </div>
+              {if quote_data == nil do
+                <div class="empty-state">Calculating loan quote...</div>
+              else
+                <div style={%{"display" => "flex", "flex-direction" => "column", "gap" => "14px"}}>
+                  <div class="grid grid-2">
+                    <div class="stat-card">
+                      <span class="stat-label">Monthly Payment</span>
+                      <span class="stat-value">
+                        ₱{case number_format(quote_data["quote"]["monthlyPayment"], 3) do
+                          fv ->
+                            cond do
+                              String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                              String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                              String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                              true -> fv
+                            end
+                        end}
+                      </span>
+                    </div>
+                    <div class="stat-card">
+                      <span class="stat-label">Net Cash Proceeds</span>
+                      <span class="stat-value">
+                        ₱{case number_format(quote_data["quote"]["netProceeds"], 3) do
+                          fv ->
+                            cond do
+                              String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                              String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                              String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                              true -> fv
+                            end
+                        end}
+                      </span>
+                      <span class="stat-note">
+                        Processing fee: ₱{case number_format(quote_data["quote"]["processingFee"], 3) do
+                          fv ->
+                            cond do
+                              String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                              String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                              String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                              true -> fv
+                            end
+                        end}
+                      </span>
+                    </div>
+                  </div>
+                  <table>
+                    <tbody>
+                      <tr>
+                        <td>Total Interest ({quote_data["quote"]["interestRateAnnual"]}% {quote_data["quote"]["interestMethod"]})</td>
+                        <td class="num">
+                          ₱{case number_format(quote_data["quote"]["totalInterest"], 3) do
+                            fv ->
+                              cond do
+                                String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                                String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                                String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                                true -> fv
+                              end
+                          end}
+                        </td>
+                      </tr>
+                      <tr>
+                        <td>Total Payable</td>
+                        <td class="num">
+                          <strong>
+                            ₱{case number_format(quote_data["quote"]["totalPayable"], 3) do
+                              fv ->
+                                cond do
+                                  String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                                  String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                                  String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                                  true -> fv
+                                end
+                            end}
+                          </strong>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                  <div class="table-wrap" style={%{"max-height" => "260px", "overflow-y" => "auto"}}>
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>#</th>
+                          <th>Due Date</th>
+                          <th class="num">Principal</th>
+                          <th class="num">Interest</th>
+                          <th class="num">Total</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {Enum.map(quote_data["schedule"], fn row ->
+                          <tr key={row["installment"]}>
+                            <td>{row["installment"]}</td>
+                            <td class="mono">{row["dueDate"]}</td>
+                            <td class="num">
+                              ₱{case number_format(row["principal"], 3) do
+                                fv ->
+                                  cond do
+                                    String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                                    String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                                    String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                                    true -> fv
+                                  end
+                              end}
+                            </td>
+                            <td class="num">
+                              ₱{case number_format(row["interest"], 3) do
+                                fv ->
+                                  cond do
+                                    String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                                    String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                                    String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                                    true -> fv
+                                  end
+                              end}
+                            </td>
+                            <td class="num">
+                              ₱{case number_format(row["total"], 3) do
+                                fv ->
+                                  cond do
+                                    String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                                    String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                                    String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                                    true -> fv
+                                  end
+                              end}
+                            </td>
+                          </tr>
+                        end)}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              end}
+            </div>
+          </div>
+
+        active_tab == "myloans" ->
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">My Loan Applications &amp; Repayment Schedules</h2>
+            </div>
+            {if length(data["myLoans"]) == 0 do
+              <div class="empty-state">You have not applied for any loans yet.</div>
+            else
+              <div style={%{"display" => "flex", "flex-direction" => "column", "gap" => "14px"}}>
+                {Enum.map(data["myLoans"], fn loan ->
+                  cm_summary =
+                    data["coMakerDetails"]
+                    |> Enum.filter(fn cm -> cm["loanId"] == loan["id"] end)
+                    |> Enum.map(fn cm -> cm["coMakerName"] <> " (" <> cm["status"] <> ")" end)
+                    |> Enum.join(", ")
+
+                  status_badge =
+                    cond do
+                      loan["status"] == "active" or loan["status"] == "paid" -> "badge-success"
+                      loan["status"] == "rejected" -> "badge-danger"
+                      true -> "badge-warning"
+                    end
+
+                  <div key={loan["id"]} class="card" style={%{"background" => "var(--surface-alt)"}}>
+                    <div class="card-header">
+                      <div>
+                        <strong>{loan["loanNumber"]}</strong> · {loan["configName"]}
+                        {if loan["isAppliance"] and loan["applianceName"] do
+                          <span class="badge badge-info" style={%{"margin-left" => "8px"}}>{loan["applianceName"]}</span>
+                        else
+                          nil
+                        end}
+                        <div class="card-sub">{loan["purpose"]} · Applied {String.slice(to_string(loan["createdAt"] || ""), 0, 10)}</div>
+                      </div>
+                      <div class="row-actions">
+                        <span class={["badge", status_badge]}>{loan["status"]}</span>
+                        {if length(loan["schedule"] || []) > 0 do
+                          <button
+                            type="button"
+                            class="btn btn-sm"
+                            onClick={fn -> expanded_loan_id = if expanded_loan_id == loan["id"], do: 0, else: loan["id"] end}
+                          >
+                            {if expanded_loan_id == loan["id"], do: "Hide Schedule", else: "View Schedule"}
+                          </button>
+                        else
+                          nil
+                        end}
+                      </div>
+                    </div>
+
+                    <div class="grid grid-4" style={%{"margin-bottom" => "10px"}}>
+                      <div>
+                        <span class="card-sub">Principal</span>
+                        <div>
+                          <strong>
+                            ₱{case number_format(loan["principal"], 3) do
+                              fv ->
+                                cond do
+                                  String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                                  String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                                  String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                                  true -> fv
+                                end
+                            end}
+                          </strong>
+                        </div>
+                      </div>
+                      <div>
+                        <span class="card-sub">Monthly Due</span>
+                        <div>
+                          <strong>
+                            ₱{case number_format(loan["monthlyPayment"], 3) do
+                              fv ->
+                                cond do
+                                  String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                                  String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                                  String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                                  true -> fv
+                                end
+                            end}
+                          </strong>
+                        </div>
+                      </div>
+                      <div>
+                        <span class="card-sub">Remaining</span>
+                        <div>
+                          <strong>
+                            ₱{case number_format(loan["remainingBalance"], 3) do
+                              fv ->
+                                cond do
+                                  String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                                  String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                                  String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                                  true -> fv
+                                end
+                            end}
+                          </strong>
+                        </div>
+                      </div>
+                      <div>
+                        <span class="card-sub">Co-Makers</span>
+                        <div><strong>{if cm_summary != "", do: cm_summary, else: "None"}</strong></div>
+                      </div>
+                    </div>
+
+                    {if loan["rejectionReason"] do
+                      <div class="alert alert-danger" style={%{"margin-bottom" => "10px"}}>{loan["rejectionReason"]}</div>
+                    else
+                      nil
+                    end}
+
+                    {if loan["status"] == "active" do
+                      <div class="row-actions">
+                        <button
+                          type="button"
+                          class="btn btn-primary btn-sm"
+                          disabled={busy}
+                          onClick={fn ->
+                            busy = true
+                            res = loans_repay(loan["id"], "savings")
+                            busy = false
+
+                            if res["ok"] do
+                              feedback_tone = "success"
+                              feedback = "Installment payment recorded!"
+                              data = res["data"]
+                            else
+                              feedback_tone = "danger"
+                              feedback = res["error"] || "Payment failed."
+                            end
+                          end}
+                        >
+                          Pay Next Installment from Savings
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          disabled={busy}
+                          onClick={fn ->
+                            busy = true
+                            res = loans_repay(loan["id"], "cash")
+                            busy = false
+
+                            if res["ok"] do
+                              feedback_tone = "success"
+                              feedback = "Installment payment recorded!"
+                              data = res["data"]
+                            else
+                              feedback_tone = "danger"
+                              feedback = res["error"] || "Payment failed."
+                            end
+                          end}
+                        >
+                          Record Cash Counter Payment
+                        </button>
+                      </div>
+                    else
+                      nil
+                    end}
+
+                    {if expanded_loan_id == loan["id"] and length(loan["schedule"] || []) > 0 do
+                      <div class="table-wrap" style={%{"margin-top" => "12px"}}>
+                        <table>
+                          <thead>
+                            <tr>
+                              <th>#</th>
+                              <th>Due Date</th>
+                              <th class="num">Principal</th>
+                              <th class="num">Interest</th>
+                              <th class="num">Total Due</th>
+                              <th>Status</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {Enum.map(loan["schedule"], fn row ->
+                              <tr key={row["installment"]}>
+                                <td>{row["installment"]}</td>
+                                <td class="mono">{row["dueDate"]}</td>
+                                <td class="num">
+                                  ₱{case number_format(row["principal"], 3) do
+                                    fv ->
+                                      cond do
+                                        String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                                        String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                                        String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                                        true -> fv
+                                      end
+                                  end}
+                                </td>
+                                <td class="num">
+                                  ₱{case number_format(row["interest"], 3) do
+                                    fv ->
+                                      cond do
+                                        String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                                        String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                                        String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                                        true -> fv
+                                      end
+                                  end}
+                                </td>
+                                <td class="num">
+                                  ₱{case number_format(row["total"], 3) do
+                                    fv ->
+                                      cond do
+                                        String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                                        String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                                        String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                                        true -> fv
+                                      end
+                                  end}
+                                </td>
+                                <td>
+                                  <span class={["badge", if(row["paid"], do: "badge-success", else: "badge-warning")]}>
+                                    {if row["paid"], do: "Paid", else: "Due"}
+                                  </span>
+                                </td>
+                              </tr>
+                            end)}
+                          </tbody>
+                        </table>
+                      </div>
+                    else
+                      nil
+                    end}
+                  </div>
+                end)}
+              </div>
+            end}
+          </div>
+
+        true ->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Co-Maker Guarantee Requests</h2>
+                <div class="card-sub">Loans where fellow members nominated you as a co-maker</div>
+              </div>
+            </div>
+            <div class="field" style={%{"max-width" => "420px", "margin-bottom" => "12px"}}>
+              <label for="cm-note">Optional Note for Response</label>
+              <input id="cm-note" value={co_maker_note} onInput={fn evt -> co_maker_note = evt.target.value end} placeholder="e.g., Confirmed borrower repayment capacity" />
+            </div>
+            {if length(data["incomingCoMaker"]) == 0 do
+              <div class="empty-state">No co-maker requests assigned to you.</div>
+            else
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Loan #</th>
+                      <th>Borrower</th>
+                      <th class="num">Guaranteed Amount</th>
+                      <th>Status</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {Enum.map(data["incomingCoMaker"], fn req ->
+                      req_badge =
+                        cond do
+                          req["status"] == "accepted" -> "badge-success"
+                          req["status"] == "declined" -> "badge-danger"
+                          true -> "badge-warning"
+                        end
+
+                      <tr key={req["id"]}>
+                        <td class="mono">{req["loanNumber"]}</td>
+                        <td>{req["borrowerName"]}</td>
+                        <td class="num">
+                          ₱{case number_format(req["guaranteedAmount"], 3) do
+                            fv ->
+                              cond do
+                                String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                                String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                                String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                                true -> fv
+                              end
+                          end}
+                        </td>
+                        <td><span class={["badge", req_badge]}>{req["status"]}</span></td>
+                        <td>
+                          {if req["status"] == "pending" do
+                            <div class="row-actions">
+                              <button
+                                type="button"
+                                class="btn btn-primary btn-sm"
+                                disabled={busy}
+                                onClick={fn ->
+                                  busy = true
+                                  res = loans_co_maker_decision(req["id"], "accept", co_maker_note)
+                                  busy = false
+
+                                  if res["ok"] do
+                                    co_maker_note = ""
+                                    feedback_tone = "success"
+                                    feedback = "Co-maker guarantee accepted."
+                                    data = res["data"]
+                                  else
+                                    feedback_tone = "danger"
+                                    feedback = res["error"] || "Could not update co-maker status."
+                                  end
+                                end}
+                              >
+                                Accept
+                              </button>
+                              <button
+                                type="button"
+                                class="btn btn-danger btn-sm"
+                                disabled={busy}
+                                onClick={fn ->
+                                  busy = true
+                                  res = loans_co_maker_decision(req["id"], "decline", co_maker_note)
+                                  busy = false
+
+                                  if res["ok"] do
+                                    co_maker_note = ""
+                                    feedback_tone = "success"
+                                    feedback = "Co-maker guarantee declined."
+                                    data = res["data"]
+                                  else
+                                    feedback_tone = "danger"
+                                    feedback = res["error"] || "Could not update co-maker status."
+                                  end
+                                end}
+                              >
+                                Decline
+                              </button>
+                            </div>
+                          else
+                            <span class="muted">{if req["note"] != nil and req["note"] != "", do: req["note"], else: "Responded"}</span>
+                          end}
+                        </td>
+                      </tr>
+                    end)}
+                  </tbody>
+                </table>
+              </div>
+            end}
+          </div>
+      end}
+    </div>
+  end
+end

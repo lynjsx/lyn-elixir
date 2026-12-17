@@ -1,0 +1,683 @@
+defmodule Coop.Ui.Components.EmployeesPortal do
+  alias Coop.Ui.Actions.Auth
+  alias Coop.Ui.Data.Store
+  alias Lyn.Runtime.RpcError
+
+  def employees_save_loan_config(
+        id :: integer,
+        code :: string,
+        name :: string,
+        description :: string,
+        interest_rate_annual :: float,
+        interest_method :: string,
+        min_amount :: float,
+        max_amount :: float,
+        min_term_months :: float,
+        max_term_months :: float,
+        processing_fee_pct :: float,
+        required_co_makers :: float,
+        min_share_capital_ratio :: float,
+        board_approval_above :: float,
+        is_appliance :: boolean,
+        active :: boolean
+      ) do
+    case Auth.require_active_member() do
+      nil ->
+        %{"ok" => false, "error" => "Sign in required."}
+
+      m ->
+        Store.save_loan_config(m["id"], %{
+          "id" => id,
+          "code" => code,
+          "name" => name,
+          "description" => description,
+          "interestRateAnnual" => interest_rate_annual,
+          "interestMethod" => interest_method,
+          "minAmount" => min_amount,
+          "maxAmount" => max_amount,
+          "minTermMonths" => min_term_months,
+          "maxTermMonths" => max_term_months,
+          "processingFeePct" => processing_fee_pct,
+          "requiredCoMakers" => required_co_makers,
+          "minShareCapitalRatio" => min_share_capital_ratio,
+          "boardApprovalAbove" => board_approval_above,
+          "isAppliance" => is_appliance,
+          "active" => active
+        })
+    end
+  end
+
+  def employees_save_product(
+        id :: integer,
+        sku :: string,
+        name :: string,
+        category :: string,
+        retail_price :: float,
+        member_price :: float,
+        stock :: float,
+        appliance_eligible :: boolean,
+        warranty_months :: float,
+        description :: string
+      ) do
+    case Auth.require_active_member() do
+      nil ->
+        %{"ok" => false, "error" => "Sign in required."}
+
+      m ->
+        Store.save_store_product(m["id"], %{
+          "id" => id,
+          "sku" => sku,
+          "name" => name,
+          "category" => category,
+          "retailPrice" => retail_price,
+          "memberPrice" => member_price,
+          "stock" => stock,
+          "applianceEligible" => appliance_eligible,
+          "warrantyMonths" => warranty_months,
+          "description" => description
+        })
+    end
+  end
+
+  def employees_save_roles(target_member_id :: integer, is_employee :: boolean, staff_role :: string, monthly_salary :: float, is_director :: boolean, board_role :: string) do
+    case Auth.require_active_member() do
+      nil ->
+        %{"ok" => false, "error" => "Sign in required."}
+
+      m ->
+        Store.update_member_roles(m["id"], target_member_id, %{
+          "isEmployee" => is_employee,
+          "staffRole" => staff_role,
+          "monthlySalary" => monthly_salary,
+          "isDirector" => is_director,
+          "boardRole" => board_role
+        })
+    end
+  end
+
+  def employees_refresh do
+    case Auth.require_active_member() do
+      nil -> raise RpcError.new("Unauthorized", 401)
+      m -> Store.get_employees_portal_data(m["id"])
+    end
+  end
+
+  def EmployeesPortal(initial) do
+    first_mem = List.first(initial["allMembers"] || [])
+    data = state(initial)
+    tab = state("loan-config")
+    busy = state(false)
+    feedback = state("")
+    feedback_tone = state("info")
+
+    cfg =
+      state(%{
+        "id" => 0,
+        "code" => "EDU",
+        "name" => "",
+        "description" => "",
+        "interestRateAnnual" => 8,
+        "interestMethod" => "diminishing",
+        "minAmount" => 3000,
+        "maxAmount" => 60000,
+        "minTermMonths" => 3,
+        "maxTermMonths" => 18,
+        "processingFeePct" => 1,
+        "requiredCoMakers" => 1,
+        "minShareCapitalRatio" => 0.2,
+        "boardApprovalAbove" => 40000,
+        "isAppliance" => false,
+        "active" => true
+      })
+
+    prod =
+      state(%{
+        "id" => 0,
+        "sku" => "",
+        "name" => "",
+        "category" => "Groceries",
+        "retailPrice" => 1000,
+        "memberPrice" => 900,
+        "stock" => 20,
+        "applianceEligible" => false,
+        "warrantyMonths" => 0,
+        "description" => ""
+      })
+
+    role =
+      state(%{
+        "memberId" => if(first_mem, do: first_mem["id"], else: 1),
+        "isEmployee" => true,
+        "staffRole" => "teller",
+        "salary" => 28000,
+        "isDirector" => false,
+        "boardRole" => "none"
+      })
+
+    blank_cfg = %{
+      "id" => 0,
+      "code" => "NEW",
+      "name" => "",
+      "description" => "",
+      "interestRateAnnual" => 10,
+      "interestMethod" => "diminishing",
+      "minAmount" => 3000,
+      "maxAmount" => 50000,
+      "minTermMonths" => 3,
+      "maxTermMonths" => 12,
+      "processingFeePct" => 1,
+      "requiredCoMakers" => 1,
+      "minShareCapitalRatio" => 0.2,
+      "boardApprovalAbove" => 30000,
+      "isAppliance" => false,
+      "active" => true
+    }
+
+    can_staff = initial["actor"]["isEmployee"] or initial["actor"]["isDirector"]
+    can_assign_roles = initial["actor"]["isDirector"] or initial["actor"]["staffRole"] == "manager"
+
+    <div style={%{"display" => "flex", "flex-direction" => "column", "gap" => "20px"}}>
+      {if feedback != "" do
+        <div class={["alert", "alert-" <> feedback_tone]}>{feedback}</div>
+      else
+        nil
+      end}
+
+      <div class="tabs">
+        <button type="button" class={["tab-btn", if(tab == "loan-config", do: "active")]} onClick={fn -> tab = "loan-config" end}>
+          Configurable Loan Products ({length(data["loanConfigs"])})
+        </button>
+        <button type="button" class={["tab-btn", if(tab == "staff", do: "active")]} onClick={fn -> tab = "staff" end}>
+          Employees &amp; Roles ({length(data["employees"])})
+        </button>
+        <button type="button" class={["tab-btn", if(tab == "inventory", do: "active")]} onClick={fn -> tab = "inventory" end}>
+          Store Inventory ({length(data["storeProducts"])})
+        </button>
+        <button type="button" class={["tab-btn", if(tab == "audit", do: "active")]} onClick={fn -> tab = "audit" end}>
+          Audit Trail
+        </button>
+      </div>
+
+      {cond do
+        tab == "loan-config" ->
+          <div class="grid grid-2">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Active Loan Configurations</h2>
+                  <div class="card-sub">Click any product to customize rates, terms, co-makers &amp; thresholds</div>
+                </div>
+                <button type="button" class="btn btn-sm" onClick={fn -> cfg = blank_cfg end}>+ New Loan Type</button>
+              </div>
+              <div style={%{"display" => "flex", "flex-direction" => "column", "gap" => "10px"}}>
+                {Enum.map(data["loanConfigs"], fn cfg_item ->
+                  <div key={cfg_item["id"]} class="card" style={%{"background" => "var(--surface-alt)", "padding" => "12px"}}>
+                    <div class="card-header" style={%{"margin-bottom" => "6px"}}>
+                      <div>
+                        <strong>{cfg_item["code"]} · {cfg_item["name"]}</strong>
+                        <div class="card-sub">
+                          {cfg_item["interestRateAnnual"]}% {cfg_item["interestMethod"]} · {cfg_item["requiredCoMakers"]} co-maker(s) · Board ≥ ₱{case number_format(cfg_item["boardApprovalAbove"], 3) do
+                            fv ->
+                              cond do
+                                String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                                String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                                String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                                true -> fv
+                              end
+                          end}
+                        </div>
+                      </div>
+                      <button type="button" class="btn btn-sm" onClick={fn -> cfg = cfg_item end}>Edit</button>
+                    </div>
+                    <div class="row-actions">
+                      <span class={["badge", if(cfg_item["active"], do: "badge-success", else: "badge-danger")]}>
+                        {if cfg_item["active"], do: "Active", else: "Disabled"}
+                      </span>
+                      <span class="badge">
+                        ₱{case number_format(cfg_item["minAmount"], 3) do
+                          fv ->
+                            cond do
+                              String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                              String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                              String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                              true -> fv
+                            end
+                        end}–₱{case number_format(cfg_item["maxAmount"], 3) do
+                          fv ->
+                            cond do
+                              String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                              String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                              String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                              true -> fv
+                            end
+                        end}
+                      </span>
+                      <span class="badge">{cfg_item["minTermMonths"]}–{cfg_item["maxTermMonths"]} mos</span>
+                      {if cfg_item["isAppliance"] do
+                        <span class="badge badge-info">Appliance</span>
+                      else
+                        nil
+                      end}
+                    </div>
+                  </div>
+                end)}
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2 class="card-title">{if cfg["id"] > 0, do: "Edit Loan Configuration", else: "Create Configurable Loan Product"}</h2>
+              </div>
+              {if not can_staff do
+                <div class="alert alert-warning">Sign in as Staff or Board Director to edit loan product rules.</div>
+              else
+                <form
+                  class="form-grid"
+                  onSubmit={fn evt ->
+                    evt.preventDefault()
+                    busy = true
+
+                    res =
+                      employees_save_loan_config(
+                        parseInt(cfg["id"], 10) || 0,
+                        to_string(cfg["code"] || ""),
+                        to_string(cfg["name"] || ""),
+                        to_string(cfg["description"] || ""),
+                        parseFloat(cfg["interestRateAnnual"]) || 0,
+                        to_string(cfg["interestMethod"] || "diminishing"),
+                        parseFloat(cfg["minAmount"]) || 0,
+                        parseFloat(cfg["maxAmount"]) || 0,
+                        parseFloat(cfg["minTermMonths"]) || 1,
+                        parseFloat(cfg["maxTermMonths"]) || 1,
+                        parseFloat(cfg["processingFeePct"]) || 0,
+                        parseFloat(cfg["requiredCoMakers"]) || 0,
+                        parseFloat(cfg["minShareCapitalRatio"]) || 0,
+                        parseFloat(cfg["boardApprovalAbove"]) || 0,
+                        if(cfg["isAppliance"], do: true, else: false),
+                        if(cfg["active"], do: true, else: false)
+                      )
+
+                    busy = false
+
+                    if not res["ok"] do
+                      feedback_tone = "danger"
+                      feedback = res["error"] || "Could not save loan config."
+                    else
+                      feedback_tone = "success"
+                      feedback = "Configurable loan product saved!"
+                      cfg = blank_cfg
+                      data = employees_refresh()
+                    end
+                  end}
+                >
+                  <div class="field">
+                    <label for="lc-code">Code</label>
+                    <input id="lc-code" value={cfg["code"]} onInput={fn evt -> cfg = Map.put(cfg, "code", evt.target.value) end} required />
+                  </div>
+                  <div class="field">
+                    <label for="lc-name">Product Name</label>
+                    <input id="lc-name" value={cfg["name"]} onInput={fn evt -> cfg = Map.put(cfg, "name", evt.target.value) end} required placeholder="Educational Assistance Loan" />
+                  </div>
+                  <div class="field full">
+                    <label for="lc-desc">Description</label>
+                    <input id="lc-desc" value={cfg["description"]} onInput={fn evt -> cfg = Map.put(cfg, "description", evt.target.value) end} />
+                  </div>
+                  <div class="field">
+                    <label for="lc-rate">Annual Interest Rate (%)</label>
+                    <input id="lc-rate" type="number" step="0.25" value={cfg["interestRateAnnual"]} onInput={fn evt -> cfg = Map.put(cfg, "interestRateAnnual", evt.target.value) end} />
+                  </div>
+                  <div class="field">
+                    <label for="lc-method">Interest Method</label>
+                    <select id="lc-method" value={cfg["interestMethod"]} onChange={fn evt -> cfg = Map.put(cfg, "interestMethod", evt.target.value) end}>
+                      <option value="diminishing">Diminishing Balance</option>
+                      <option value="flat">Flat Rate</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="lc-min">Min Amount (₱)</label>
+                    <input id="lc-min" type="number" value={cfg["minAmount"]} onInput={fn evt -> cfg = Map.put(cfg, "minAmount", evt.target.value) end} />
+                  </div>
+                  <div class="field">
+                    <label for="lc-max">Max Amount (₱)</label>
+                    <input id="lc-max" type="number" value={cfg["maxAmount"]} onInput={fn evt -> cfg = Map.put(cfg, "maxAmount", evt.target.value) end} />
+                  </div>
+                  <div class="field">
+                    <label for="lc-mint">Min Term (mos)</label>
+                    <input id="lc-mint" type="number" value={cfg["minTermMonths"]} onInput={fn evt -> cfg = Map.put(cfg, "minTermMonths", evt.target.value) end} />
+                  </div>
+                  <div class="field">
+                    <label for="lc-maxt">Max Term (mos)</label>
+                    <input id="lc-maxt" type="number" value={cfg["maxTermMonths"]} onInput={fn evt -> cfg = Map.put(cfg, "maxTermMonths", evt.target.value) end} />
+                  </div>
+                  <div class="field">
+                    <label for="lc-fee">Processing Fee (%)</label>
+                    <input id="lc-fee" type="number" step="0.1" value={cfg["processingFeePct"]} onInput={fn evt -> cfg = Map.put(cfg, "processingFeePct", evt.target.value) end} />
+                  </div>
+                  <div class="field">
+                    <label for="lc-cm">Required Co-Makers</label>
+                    <input id="lc-cm" type="number" min="0" max="4" value={cfg["requiredCoMakers"]} onInput={fn evt -> cfg = Map.put(cfg, "requiredCoMakers", evt.target.value) end} />
+                  </div>
+                  <div class="field">
+                    <label for="lc-cbu">Min Share Capital Ratio (0–1)</label>
+                    <input id="lc-cbu" type="number" step="0.05" min="0" max="1" value={cfg["minShareCapitalRatio"]} onInput={fn evt -> cfg = Map.put(cfg, "minShareCapitalRatio", evt.target.value) end} />
+                  </div>
+                  <div class="field">
+                    <label for="lc-brd">Board Approval Above (₱)</label>
+                    <input id="lc-brd" type="number" step="1000" value={cfg["boardApprovalAbove"]} onInput={fn evt -> cfg = Map.put(cfg, "boardApprovalAbove", evt.target.value) end} />
+                  </div>
+                  <div class="field">
+                    <label>
+                      <input type="checkbox" checked={cfg["isAppliance"]} onChange={fn evt -> cfg = Map.put(cfg, "isAppliance", evt.target.checked) end} /> Appliance Loan Product
+                    </label>
+                  </div>
+                  <div class="field">
+                    <label>
+                      <input type="checkbox" checked={cfg["active"]} onChange={fn evt -> cfg = Map.put(cfg, "active", evt.target.checked) end} /> Product Active
+                    </label>
+                  </div>
+                  <div class="field full">
+                    <button class="btn btn-primary" type="submit" disabled={busy}>Save Loan Configuration</button>
+                  </div>
+                </form>
+              end}
+            </div>
+          </div>
+
+        tab == "staff" ->
+          <div class="grid grid-2">
+            <div class="card">
+              <div class="card-header">
+                <h2 class="card-title">Cooperative Employees</h2>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Employee</th>
+                      <th>Staff Role</th>
+                      <th>Department</th>
+                      <th class="num">Monthly Pay</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {Enum.map(data["employees"], fn emp ->
+                      <tr key={emp["id"]}>
+                        <td>
+                          <strong>{emp["name"]}</strong>
+                          <div class="card-sub mono">{emp["memberCode"]}</div>
+                        </td>
+                        <td><span class="badge badge-primary">{emp["staffRole"]}</span></td>
+                        <td>{emp["department"]}</td>
+                        <td class="num">
+                          ₱{case number_format(emp["monthlySalary"], 3) do
+                            fv ->
+                              cond do
+                                String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                                String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                                String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                                true -> fv
+                              end
+                          end}
+                        </td>
+                      </tr>
+                    end)}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Assign Employee &amp; Board Roles</h2>
+                  <div class="card-sub">Board Directors or Manager can promote/assign staff and board seats</div>
+                </div>
+              </div>
+              {if not can_assign_roles do
+                <div class="alert alert-warning">Only Board Directors or Coop Manager can modify staff/board appointments.</div>
+              else
+                <form
+                  class="form-grid"
+                  onSubmit={fn evt ->
+                    evt.preventDefault()
+                    busy = true
+
+                    res =
+                      employees_save_roles(
+                        parseInt(role["memberId"], 10) || 1,
+                        if(role["isEmployee"], do: true, else: false),
+                        to_string(role["staffRole"] || "teller"),
+                        parseFloat(role["salary"]) || 0,
+                        if(role["isDirector"], do: true, else: false),
+                        to_string(role["boardRole"] || "none")
+                      )
+
+                    busy = false
+
+                    if not res["ok"] do
+                      feedback_tone = "danger"
+                      feedback = res["error"] || "Could not update roles."
+                    else
+                      feedback_tone = "success"
+                      feedback = "Member employee / board roles updated!"
+                      data = employees_refresh()
+                    end
+                  end}
+                >
+                  <div class="field full">
+                    <label for="rl-mem">Select Active Member</label>
+                    <select id="rl-mem" value={to_string(role["memberId"])} onChange={fn evt -> role = Map.put(role, "memberId", evt.target.value) end}>
+                      {Enum.map(initial["allMembers"], fn mem ->
+                        <option key={mem["id"]} value={to_string(mem["id"])}>{mem["name"]} ({mem["memberCode"]})</option>
+                      end)}
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label>
+                      <input type="checkbox" checked={role["isEmployee"]} onChange={fn evt -> role = Map.put(role, "isEmployee", evt.target.checked) end} /> Cooperative Employee
+                    </label>
+                  </div>
+                  <div class="field">
+                    <label for="rl-st">Staff Role</label>
+                    <select id="rl-st" value={role["staffRole"]} onChange={fn evt -> role = Map.put(role, "staffRole", evt.target.value) end}>
+                      <option value="teller">Teller / Cashier</option>
+                      <option value="loan_officer">Loan Officer</option>
+                      <option value="store_clerk">Store Clerk</option>
+                      <option value="accountant">Accountant / Bookkeeper</option>
+                      <option value="manager">General Manager</option>
+                    </select>
+                  </div>
+                  <div class="field full">
+                    <label for="rl-sal">Monthly Salary (₱)</label>
+                    <input id="rl-sal" type="number" step="500" value={role["salary"]} onInput={fn evt -> role = Map.put(role, "salary", evt.target.value) end} />
+                  </div>
+                  <div class="field">
+                    <label>
+                      <input type="checkbox" checked={role["isDirector"]} onChange={fn evt -> role = Map.put(role, "isDirector", evt.target.checked) end} /> Board of Directors Seat
+                    </label>
+                  </div>
+                  <div class="field">
+                    <label for="rl-bd">Board Seat</label>
+                    <select id="rl-bd" value={role["boardRole"]} onChange={fn evt -> role = Map.put(role, "boardRole", evt.target.value) end}>
+                      <option value="none">None</option>
+                      <option value="director">Director</option>
+                      <option value="secretary">Board Secretary</option>
+                      <option value="treasurer">Board Treasurer</option>
+                      <option value="vice_chair">Vice Chairperson</option>
+                      <option value="chair">Chairperson</option>
+                    </select>
+                  </div>
+                  <div class="field full">
+                    <button class="btn btn-primary" type="submit" disabled={busy}>Save Role Assignment</button>
+                  </div>
+                </form>
+              end}
+            </div>
+          </div>
+
+        tab == "inventory" ->
+          <div class="grid grid-2">
+            <div class="card">
+              <div class="card-header">
+                <h2 class="card-title">Store Catalog &amp; Stock</h2>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>SKU</th>
+                      <th>Product</th>
+                      <th class="num">Member ₱</th>
+                      <th class="num">Stock</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {Enum.map(data["storeProducts"], fn prod_item ->
+                      <tr key={prod_item["id"]}>
+                        <td class="mono">{prod_item["sku"]}</td>
+                        <td>{prod_item["name"]}</td>
+                        <td class="num">
+                          ₱{case number_format(prod_item["memberPrice"], 3) do
+                            fv ->
+                              cond do
+                                String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                                String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                                String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                                true -> fv
+                              end
+                          end}
+                        </td>
+                        <td class="num">{prod_item["stock"]}</td>
+                        <td><button type="button" class="btn btn-sm" onClick={fn -> prod = prod_item end}>Edit</button></td>
+                      </tr>
+                    end)}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2 class="card-title">{if prod["id"] > 0, do: "Update Store Item", else: "Add Store Product"}</h2>
+              </div>
+              {if not can_staff do
+                <div class="alert alert-warning">Staff authorization required to manage store inventory.</div>
+              else
+                <form
+                  class="form-grid"
+                  onSubmit={fn evt ->
+                    evt.preventDefault()
+                    busy = true
+
+                    res =
+                      employees_save_product(
+                        parseInt(prod["id"], 10) || 0,
+                        to_string(prod["sku"] || ""),
+                        to_string(prod["name"] || ""),
+                        to_string(prod["category"] || "Groceries"),
+                        parseFloat(prod["retailPrice"]) || 0,
+                        parseFloat(prod["memberPrice"]) || 0,
+                        parseFloat(prod["stock"]) || 0,
+                        if(prod["applianceEligible"], do: true, else: false),
+                        parseFloat(prod["warrantyMonths"]) || 0,
+                        to_string(prod["description"] || "")
+                      )
+
+                    busy = false
+
+                    if not res["ok"] do
+                      feedback_tone = "danger"
+                      feedback = res["error"] || "Could not save product."
+                    else
+                      feedback_tone = "success"
+                      feedback = "Store product saved!"
+                      prod = prod |> Map.put("id", 0) |> Map.put("sku", "") |> Map.put("name", "") |> Map.put("description", "")
+                      data = employees_refresh()
+                    end
+                  end}
+                >
+                  <div class="field">
+                    <label for="pr-sku">SKU</label>
+                    <input id="pr-sku" value={prod["sku"]} onInput={fn evt -> prod = Map.put(prod, "sku", evt.target.value) end} required placeholder="GRO-SUG-02" />
+                  </div>
+                  <div class="field">
+                    <label for="pr-cat">Category</label>
+                    <select id="pr-cat" value={prod["category"]} onChange={fn evt -> prod = Map.put(prod, "category", evt.target.value) end}>
+                      <option value="Groceries">Groceries</option>
+                      <option value="Appliances">Appliances</option>
+                      <option value="Tech & Work">Tech &amp; Work</option>
+                      <option value="Home & Living">Home &amp; Living</option>
+                    </select>
+                  </div>
+                  <div class="field full">
+                    <label for="pr-name">Product Name</label>
+                    <input id="pr-name" value={prod["name"]} onInput={fn evt -> prod = Map.put(prod, "name", evt.target.value) end} required />
+                  </div>
+                  <div class="field">
+                    <label for="pr-ret">Retail Price (₱)</label>
+                    <input id="pr-ret" type="number" value={prod["retailPrice"]} onInput={fn evt -> prod = Map.put(prod, "retailPrice", evt.target.value) end} />
+                  </div>
+                  <div class="field">
+                    <label for="pr-mem">Member Price (₱)</label>
+                    <input id="pr-mem" type="number" value={prod["memberPrice"]} onInput={fn evt -> prod = Map.put(prod, "memberPrice", evt.target.value) end} />
+                  </div>
+                  <div class="field">
+                    <label for="pr-stk">Stock Qty</label>
+                    <input id="pr-stk" type="number" value={prod["stock"]} onInput={fn evt -> prod = Map.put(prod, "stock", evt.target.value) end} />
+                  </div>
+                  <div class="field">
+                    <label for="pr-war">Warranty (mos)</label>
+                    <input id="pr-war" type="number" value={prod["warrantyMonths"]} onInput={fn evt -> prod = Map.put(prod, "warrantyMonths", evt.target.value) end} />
+                  </div>
+                  <div class="field full">
+                    <label>
+                      <input type="checkbox" checked={prod["applianceEligible"]} onChange={fn evt -> prod = Map.put(prod, "applianceEligible", evt.target.checked) end} /> Eligible for Appliance Loan Financing
+                    </label>
+                  </div>
+                  <div class="field full">
+                    <label for="pr-desc">Description</label>
+                    <input id="pr-desc" value={prod["description"]} onInput={fn evt -> prod = Map.put(prod, "description", evt.target.value) end} />
+                  </div>
+                  <div class="field full">
+                    <button class="btn btn-primary" type="submit" disabled={busy}>Save Store Product</button>
+                  </div>
+                </form>
+              end}
+            </div>
+          </div>
+
+        true ->
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Cooperative System Audit Trail</h2>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Actor</th>
+                    <th>Action</th>
+                    <th>Target</th>
+                    <th>Detail</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {Enum.map(data["auditLogs"], fn al ->
+                    <tr key={al["id"]}>
+                      <td class="mono">{String.replace(String.slice(to_string(al["createdAt"] || ""), 0, 16), "T", " ")}</td>
+                      <td><strong>{al["actorName"]}</strong></td>
+                      <td><span class="badge">{al["action"]}</span></td>
+                      <td class="mono">{al["target"]}</td>
+                      <td>{al["detail"]}</td>
+                    </tr>
+                  end)}
+                </tbody>
+              </table>
+            </div>
+          </div>
+      end}
+    </div>
+  end
+end

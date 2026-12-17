@@ -1,0 +1,17 @@
+defmodule Coop.Ui.Lib.Format do
+  @moduledoc """
+  Formats numbers like JavaScript's toLocaleString('en-US'): thousands separators
+  and up to three decimals, trailing zeros dropped (1234.5 -> "1,234.5", 1200 -> "1,200").
+  """
+
+  def fmt(n) do
+    s = number_format(n, 3)
+
+    cond do
+      String.ends_with?(s, ".000") -> String.slice(s, 0, String.length(s) - 4)
+      String.ends_with?(s, "00") -> String.slice(s, 0, String.length(s) - 2)
+      String.ends_with?(s, "0") -> String.slice(s, 0, String.length(s) - 1)
+      true -> s
+    end
+  end
+end

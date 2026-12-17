@@ -1,0 +1,10 @@
+{
+  "sources": {
+    "ui": "Coop.Ui"
+  },
+  "pages": "ui/pages",
+  "public": "public",
+  "cache": ".lyn-cache",
+  "navigation": "spa",
+  "bootstrap": "bootstrap.exs"
+}

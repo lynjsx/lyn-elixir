@@ -1,0 +1,315 @@
+defmodule Roster.Ui.Pages.Staff do
+  alias Lyn.Page
+  alias Lyn.Ui.ZIndex
+  alias Roster.Ui.Actions.RosterActions, as: Actions
+
+  def Staff(dept \\ "ALL", q \\ "") do
+    user = Actions.current_persona()
+    if user == nil, do: Page.redirect("/login")
+    is_manager = is_map(user) and to_string(user["role"] || "") in ["manager", "lead"]
+
+    dir = live(Actions.list_staff_directory())
+    toast = context("toast", "")
+
+    dept_filter = state(String.upcase(if dept != "", do: dept, else: "ALL"))
+    search = state(to_string(q || ""))
+
+    Page.title("Staff & Departments (" <> to_string(length(Map.get(dir || %{}, "employees", []))) <> ") — ShiftGrid")
+
+    needle = search |> String.trim() |> String.downcase()
+
+    filtered =
+      Enum.filter(Map.get(dir || %{}, "employees", []), fn e ->
+        (dept_filter == "ALL" or e["dept_code"] == dept_filter) and
+          (needle == "" or
+             String.contains?(
+               String.downcase(e["name"] <> " " <> e["title"] <> " " <> to_string(e["skills"] || "")),
+               needle
+             ))
+      end)
+
+    depts_list = Map.get(dir || %{}, "departments", [])
+    default_dept_id = if length(depts_list) > 0, do: Enum.at(depts_list, 0)["id"], else: 1
+
+    # Employee Editor Modal (Z-Index Manager)
+    modal_open = state(false)
+    modal_z = state(ZIndex.layer("modal"))
+    e_id = state(0)
+    e_name = state("")
+    e_email = state("")
+    e_dept_id = state(default_dept_id)
+    e_role = state("staff")
+    e_title = state("")
+    e_rate = state(32.0)
+    e_max = state(40)
+    e_skills = state("")
+    e_err = state("")
+    e_busy = state(false)
+
+    open_add = fn ->
+      e_id = 0
+      e_name = ""
+      e_email = ""
+      e_dept_id = default_dept_id
+      e_role = "staff"
+      e_title = ""
+      e_rate = 32.0
+      e_max = 40
+      e_skills = ""
+      e_err = ""
+      modal_z = ZIndex.next("modal")
+      modal_open = true
+    end
+
+    open_edit = fn emp ->
+      e_id = emp["id"]
+      e_name = to_string(emp["name"])
+      e_email = to_string(emp["email"])
+      e_dept_id = emp["department_id"]
+      e_role = to_string(emp["role"])
+      e_title = to_string(emp["title"])
+      e_rate = emp["hourly_rate"]
+      e_max = emp["max_hours_week"]
+      e_skills = to_string(emp["skills"] || "")
+      e_err = ""
+      modal_z = ZIndex.next("modal")
+      modal_open = true
+    end
+
+    close_modal = fn ->
+      ZIndex.release("modal", modal_z)
+      modal_open = false
+    end
+
+    submit_emp = fn e ->
+      e.preventDefault()
+      e_busy = true
+      e_err = ""
+
+      try do
+        Actions.save_employee(e_id, e_name, e_email, e_dept_id, e_role, e_title, e_rate, e_max, e_skills)
+        dir = Actions.list_staff_directory()
+        toast = if e_id > 0, do: "Updated " <> e_name <> ".", else: "Added " <> e_name <> " to roster."
+        close_modal.()
+      rescue
+        err -> e_err = Exception.message(err)
+      end
+
+      e_busy = false
+    end
+
+    toggle_emp = fn id ->
+      try do
+        active = Actions.toggle_employee_active(id)
+        dir = Actions.list_staff_directory()
+        toast = if active, do: "Employee reactivated.", else: "Employee deactivated."
+      rescue
+        err -> toast = Exception.message(err)
+      end
+    end
+
+    <div
+      class="page"
+      onMount={fn ->
+        on_pop = fn e ->
+          if e.detail.pathname == "/staff" do
+            e.preventDefault()
+            dept_filter = String.upcase(Map.get(e.detail.query, "dept", "ALL"))
+            search = Map.get(e.detail.query, "q", "")
+          end
+        end
+
+        document.addEventListener("lyn:popstate", on_pop)
+        fn -> document.removeEventListener("lyn:popstate", on_pop) end
+      end}
+    >
+      <header class="page-head">
+        <div>
+          <h1>Staff &amp; Departments</h1>
+          <p class="muted">Utilization for week of {Map.get(dir || %{}, "weekLabel", "")} · Skills, pay rates &amp; weekly hour caps</p>
+        </div>
+        {if is_manager do
+          <button type="button" class="btn btn-primary" onClick={fn -> open_add.() end}>+ Add Employee</button>
+        else
+          nil
+        end}
+      </header>
+
+      <section class="dept-cards">
+        {Enum.map(depts_list, fn d ->
+          <button
+            key={d["id"]}
+            type="button"
+            class={["dept-card", if(dept_filter == d["code"], do: "active")]}
+            onClick={fn ->
+              dept_filter = if dept_filter == d["code"], do: "ALL", else: d["code"]
+              navigate("/staff" <> if(dept_filter != "ALL", do: "?dept=" <> URI.encode_www_form(dept_filter), else: ""), shallow: true)
+            end}
+          >
+            <div class="row-between">
+              <strong><span class="dot" style={%{"background" => d["color"]}}></span>{d["name"]}</strong>
+              <span class="pill pill-subtle">{d["code"]}</span>
+            </div>
+            <div class="small muted">Min {d["min_daily_staff"]}/day · Budget ${number_format(d["weekly_budget"], 0)}/wk</div>
+          </button>
+        end)}
+      </section>
+
+      <div class="toolbar">
+        <input
+          type="search"
+          class="search-input"
+          placeholder="Search staff by name, title, or skill (e.g. ACLS)..."
+          value={search}
+          onInput={fn e -> search = e.target.value end}
+        />
+        {if dept_filter != "ALL" do
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost"
+            onClick={fn ->
+              dept_filter = "ALL"
+              navigate("/staff", shallow: true)
+            end}
+          >
+            Clear {dept_filter} Filter
+          </button>
+        else
+          nil
+        end}
+      </div>
+
+      <div class="staff-grid">
+        {Enum.map(filtered, fn emp ->
+          <article key={emp["id"]} class={["staff-card", if(not emp["active"], do: "inactive")]}>
+            <div class="row-between">
+              <div class="row-gap">
+                <div class="avatar" style={%{"background" => emp["dept_color"]}}>
+                  {emp["name"] |> String.slice(0, 2) |> String.upcase()}
+                </div>
+                <div>
+                  <strong>{emp["name"]}</strong>
+                  <div class="small muted">{emp["title"]} · {emp["dept_code"]}</div>
+                </div>
+              </div>
+              <span class={["pill", if(emp["active"], do: "pill-ok", else: "pill-subtle")]}>
+                {if emp["active"], do: String.upcase(emp["role"]), else: "INACTIVE"}
+              </span>
+            </div>
+
+            <div class="staff-stats">
+              <div><span class="muted">Rate</span><strong>${number_format(emp["hourly_rate"], 2)}/h</strong></div>
+              <div><span class="muted">Cap</span><strong>{emp["max_hours_week"]}h/wk</strong></div>
+              <div><span class="muted">Scheduled</span><strong>{emp["week_hours"]}h ({emp["util_pct"]}%)</strong></div>
+            </div>
+
+            <div class="progress-track">
+              <div
+                class={["progress-fill", if(emp["util_pct"] > 100, do: "fill-danger")]}
+                style={%{"width" => to_string(min(100, emp["util_pct"])) <> "%"}}
+              ></div>
+            </div>
+
+            <div class="skill-row">
+              {Enum.map(emp["skill_list"] || [], fn sk ->
+                <span key={sk} class="pill pill-subtle">{sk}</span>
+              end)}
+            </div>
+
+            {if is_manager do
+              <div class="row-between" style={%{"margin-top" => "10px"}}>
+                <button type="button" class="btn btn-sm btn-ghost" onClick={fn -> open_edit.(emp) end}>Edit Profile</button>
+                <button type="button" class="btn btn-sm btn-ghost" onClick={fn -> toggle_emp.(emp["id"]) end}>
+                  {if emp["active"], do: "Deactivate", else: "Reactivate"}
+                </button>
+              </div>
+            else
+              nil
+            end}
+          </article>
+        end)}
+      </div>
+
+      {if modal_open do
+        <div class="modal-backdrop" style={%{"z-index" => modal_z}} onClick={fn -> close_modal.() end}>
+          <div class="modal-card" role="dialog" aria-modal="true" onClick={fn e -> e.stopPropagation() end}>
+            <div class="modal-head">
+              <h2>{if e_id > 0, do: "Edit Employee", else: "Add Employee"}</h2>
+              <button type="button" class="btn btn-sm btn-ghost" onClick={fn -> close_modal.() end}>×</button>
+            </div>
+            <form onSubmit={fn e -> submit_emp.(e) end} class="stack">
+              <div class="form-grid">
+                <label class="field">
+                  <span>Full Name</span>
+                  <input type="text" value={e_name} onInput={fn e -> e_name = e.target.value end} required />
+                </label>
+                <label class="field">
+                  <span>Work Email</span>
+                  <input type="email" value={e_email} onInput={fn e -> e_email = e.target.value end} required />
+                </label>
+                <label class="field">
+                  <span>Department</span>
+                  <select value={to_string(e_dept_id)} onChange={fn e -> e_dept_id = String.to_integer(e.target.value) end}>
+                    {Enum.map(depts_list, fn d ->
+                      <option key={d["id"]} value={to_string(d["id"])}>{d["name"]}</option>
+                    end)}
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Role</span>
+                  <select value={e_role} onChange={fn e -> e_role = e.target.value end}>
+                    <option value="staff">Staff</option>
+                    <option value="lead">Lead</option>
+                    <option value="manager">Manager</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Job Title</span>
+                  <input type="text" value={e_title} onInput={fn e -> e_title = e.target.value end} required />
+                </label>
+                <label class="field">
+                  <span>Hourly Rate (USD)</span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="10"
+                    value={to_string(e_rate)}
+                    onInput={fn e -> e_rate = if e.target.value != "", do: String.to_float(e.target.value), else: 0.0 end}
+                    required
+                  />
+                </label>
+                <label class="field">
+                  <span>Max Hours / Week</span>
+                  <input
+                    type="number"
+                    min="8"
+                    max="72"
+                    value={to_string(e_max)}
+                    onInput={fn e -> e_max = if e.target.value != "", do: String.to_integer(e.target.value), else: 0 end}
+                    required
+                  />
+                </label>
+                <label class="field">
+                  <span>Skills (comma-separated)</span>
+                  <input type="text" value={e_skills} onInput={fn e -> e_skills = e.target.value end} placeholder="ACLS,Triage,EHR" />
+                </label>
+              </div>
+              {if e_err != "", do: <div class="alert alert-danger">{e_err}</div>, else: nil}
+              <div class="modal-foot">
+                <span></span>
+                <div class="row-gap">
+                  <button type="button" class="btn btn-ghost" onClick={fn -> close_modal.() end}>Cancel</button>
+                  <button type="submit" class="btn btn-primary" disabled={e_busy}>
+                    {if e_busy, do: "Saving...", else: "Save Employee"}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      else
+        nil
+      end}
+    </div>
+  end
+end

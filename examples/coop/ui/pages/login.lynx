@@ -1,0 +1,15 @@
+defmodule Coop.Ui.Pages.Login do
+  alias Coop.Ui.Actions.Auth
+  alias Lyn.Page
+
+  def Login do
+    m = Auth.current_member()
+
+    if m != nil do
+      Page.redirect(if m["status"] == "pending", do: "/pending", else: "/")
+    end
+
+    Page.title("Sign In — BayaniCoop")
+    <div class="auth-page"><LoginCard /></div>
+  end
+end

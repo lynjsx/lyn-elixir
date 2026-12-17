@@ -1,0 +1,8 @@
+def NotFound() do
+  Page.title("Not found")
+
+  <section>
+    <h1>Nothing here</h1>
+    <p>There is no page at {Page.path()}. <a href="/">Go home</a></p>
+  </section>
+end

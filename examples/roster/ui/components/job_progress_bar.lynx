@@ -1,0 +1,44 @@
+defmodule Roster.Ui.Components.JobProgressBar do
+  alias Roster.Ui.Actions.RosterActions, as: Actions
+
+  def JobProgressBar(jobId, label \\ "Background Job") do
+    snap = live("job:#{jobId}", Actions.get_job_progress(jobId))
+    pct = Map.get(snap || %{}, "progress", 0)
+    state = to_string(Map.get(snap || %{}, "status", "pending"))
+    msg = to_string(Map.get(snap || %{}, "message") || "Queued...")
+    err = Map.get(snap || %{}, "error")
+    res = Map.get(snap || %{}, "result")
+    download_url = if is_map(res), do: Map.get(res, "downloadUrl"), else: nil
+    details = if is_map(res) and is_list(Map.get(res, "details")), do: Map.get(res, "details"), else: []
+
+    <div class={["job-card", "job-" <> state]}>
+      <div class="job-head">
+        <strong>{label} #{jobId}</strong>
+        <span class={["pill", "pill-" <> state]}>{String.upcase(state)} · {pct}%</span>
+      </div>
+      <div class="progress-track">
+        <div class="progress-fill" style={%{"width" => to_string(pct) <> "%"}}></div>
+      </div>
+      <p class="job-msg">{msg}</p>
+      {if state == "failed" and err != nil do
+        <p class="err-text">{err}</p>
+      else
+        nil
+      end}
+      {if download_url != nil do
+        <a class="btn btn-primary btn-sm" href={download_url} data-reload>Download Payroll CSV</a>
+      else
+        nil
+      end}
+      {if length(details) > 0 do
+        <ul class="job-details">
+          {Enum.map(details, fn line ->
+            <li>{line}</li>
+          end)}
+        </ul>
+      else
+        nil
+      end}
+    </div>
+  end
+end

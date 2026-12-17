@@ -1,0 +1,37 @@
+defmodule Coop.Ui.Api.V1 do
+  alias Coop.Ui.Data.Store
+  alias Lyn.Runtime.RpcError
+
+  @route "/api/v1/health"
+  def health do
+    %{"ok" => true, "service" => "bayanicoop-api"}
+  end
+
+  @route "/api/v1/summary"
+  def summary do
+    Store.get_public_summary()
+  end
+
+  @route "/api/v1/loan-configs"
+  def loan_configs do
+    Store.get_public_loan_configs()
+  end
+
+  @route "/api/v1/loan-quote"
+  def loan_quote(configId :: integer, principal :: float, termMonths :: integer) do
+    case Store.preview_loan_quote(configId, principal, termMonths, 0) do
+      nil -> raise RpcError.new("Loan config not found", 404)
+      res -> res
+    end
+  end
+
+  @route "/api/v1/store/products"
+  def store_products do
+    Store.get_public_store_products()
+  end
+
+  @route "/api/v1/raffles"
+  def raffles do
+    Store.get_public_raffles()
+  end
+end

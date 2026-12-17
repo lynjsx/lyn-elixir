@@ -1,0 +1,47 @@
+defmodule Forum.Ui.Pages.Settings do
+  alias Lyn.Page
+  alias Forum.App.{Auth, Format, Moderation}
+
+  def Settings do
+    u = Auth.page_user()
+    trust = Format.to_int(u["trust_level"])
+    interval = Moderation.post_interval(trust)
+    Page.title("Settings · Agora")
+
+    initial_profile = %{
+      "name" => to_string(u["display_name"]),
+      "bio" => to_string(u["bio"] || ""),
+      "location" => to_string(u["location"] || ""),
+      "hue" => Format.to_int(u["hue"]),
+      "notifyMentions" => Format.to_int(u["notify_mentions"]) == 1,
+      "notifyReactions" => Format.to_int(u["notify_reactions"]) == 1
+    }
+
+    <div class="content-narrow">
+      <div class="page-head"><h1>Settings</h1></div>
+      <div class="settings-grid">
+        <section class="card">
+          <h2>Profile</h2>
+          <ProfileForm initial={initial_profile} />
+        </section>
+        <div class="stack">
+          <section class="card">
+            <h2>Password</h2>
+            <PasswordForm />
+          </section>
+          <section class="card">
+            <h2>Your trust level</h2>
+            <p><TrustBadge trust={trust} /></p>
+            <ul class="small">
+              <li>{if interval > 0, do: "Wait #{interval} s between posts", else: "No wait between posts"}</li>
+              <li>Start up to {Moderation.daily_thread_limit(trust)} threads a day</li>
+              <li>{if trust >= 1, do: "You can flag posts, send messages and create polls", else: "Flags, messages and polls unlock at 3 posts"}</li>
+              <li>{if trust >= 2, do: "You can down-vote", else: "Down-votes unlock at 15 posts and 50 reputation"}</li>
+              <li>{if trust >= 3, do: "Your flags hide a post at once", else: "Regulars (50 posts, 250 rep) hide posts with one flag"}</li>
+            </ul>
+          </section>
+        </div>
+      </div>
+    </div>
+  end
+end

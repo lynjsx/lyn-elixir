@@ -1,0 +1,32 @@
+defmodule Kanban.Ui.Components.JobProgressBar do
+  alias Lyn.Queue
+
+  def JobProgressBar(jobId, label \\ "Background Job") do
+    job = live("job:#{jobId}", Queue.progress(jobId) || %{})
+    status = to_string(Map.get(job || %{}, "status", "queued"))
+    pct = Map.get(job || %{}, "progress", 0)
+    step = to_string(Map.get(job || %{}, "message") || "Waiting for worker...")
+    err = to_string(Map.get(job || %{}, "error") || "")
+    res = Map.get(job || %{}, "result") || %{}
+    summary = to_string(Map.get(res, "summary") || "")
+    download_url = to_string(Map.get(res, "downloadUrl") || "")
+
+    <div class={["job-box", "job-" <> status]}>
+      <div class="row-between">
+        <strong>{label} · #{jobId}</strong>
+        <span class={["pill", "pill-" <> status]}>{String.upcase(status)} · {pct}%</span>
+      </div>
+      <div class="progress-track">
+        <div class="progress-fill" style={%{"width" => to_string(pct) <> "%"}}></div>
+      </div>
+      <div class="small muted">{step}</div>
+      {if summary != "", do: <div class="small ok-text">{summary}</div>, else: nil}
+      {if err != "", do: <div class="alert alert-danger">{err}</div>, else: nil}
+      {if download_url != "" and status == "completed" do
+        <a class="btn btn-primary btn-sm" href={download_url} data-reload>⤓ Download Export CSV</a>
+      else
+        nil
+      end}
+    </div>
+  end
+end

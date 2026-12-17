@@ -1,0 +1,22 @@
+defmodule Coop.Ui.Pages.Loans do
+  alias Coop.Ui.Actions.Auth
+  alias Coop.Ui.Data.Store
+  alias Lyn.Page
+
+  def Loans do
+    m = Auth.page_member()
+    data = Store.get_loan_page_data(m["id"]) || Page.redirect("/login")
+    first_cfg = List.first(data["configs"] || [])
+    quote_data = Store.preview_loan_quote(if(first_cfg, do: first_cfg["id"], else: 1), 20000, 12, 0)
+
+    <Shell
+      title="Loans & Co-Makers"
+      subtitle="Configurable loan calculator, co-maker guarantees, approvals & repayments"
+      active_path="/loans"
+      member={data["member"]}
+      badges={Auth.member_badges(m["id"])}
+    >
+      <LoansPortal initial={data} initial_quote={quote_data} />
+    </Shell>
+  end
+end

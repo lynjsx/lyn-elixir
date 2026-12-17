@@ -1,0 +1,62 @@
+defmodule Forum.Ui.Pages.Leaderboard do
+  alias Lyn.Page
+  alias Forum.App.{Format, Users}
+
+  def Leaderboard(period :: string \\ "week") do
+    period = if period in ["week", "month", "all"], do: period, else: "week"
+    rows = Users.leaderboard(period, 50)
+    Page.title("Leaderboard · Agora")
+    podium = Enum.take(rows, 3)
+    medals = {"🥇", "🥈", "🥉"}
+
+    <div class="content-narrow">
+      <div class="page-head">
+        <h1>Leaderboard</h1>
+        <nav class="tabs small" aria-label="Period">
+          {Enum.map([{"week", "This week"}, {"month", "This month"}, {"all", "All time"}], fn {pk, plabel} ->
+            <a class={["tab", if(period == pk, do: "on")]} href={"/leaderboard?period=" <> pk}>{plabel}</a>
+          end)}
+        </nav>
+      </div>
+      <div class="podium">
+        {Enum.map(Enum.with_index(podium), fn {u, i} ->
+          <a class={"podium-step step-" <> Integer.to_string(i + 1)} href={"/u/" <> String.downcase(u["username"])}>
+            <span class="podium-medal">{elem(medals, i)}</span>
+            <Avatar name={u["name"]} hue={u["hue"]} size="lg" />
+            <strong>{u["name"]}</strong>
+            <span class="gain">+{Format.short_num(u["gained"])}</span>
+          </a>
+        end)}
+      </div>
+      <table class="table board">
+        <thead>
+          <tr>
+            <th class="num">#</th>
+            <th>Member</th>
+            <th>Trust</th>
+            <th class="num">{if period == "all", do: "Reputation", else: "Gained"}</th>
+            <th class="num">Posts</th>
+            <th class="num">Solutions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {Enum.map(Enum.with_index(rows), fn {u, i} ->
+            <tr>
+              <td class="num">{i + 1}</td>
+              <td>
+                <a class="user-link" href={"/u/" <> String.downcase(u["username"])}>
+                  <Avatar name={u["name"]} hue={u["hue"]} size="sm" /> {u["name"]}
+                </a>{" "}
+                <RoleBadge role={u["role"]} />
+              </td>
+              <td><TrustBadge trust={u["trust"]} /></td>
+              <td class="num pos">+{Format.short_num(u["gained"])}</td>
+              <td class="num">{u["postCount"]}</td>
+              <td class="num">{u["solutionCount"]}</td>
+            </tr>
+          end)}
+        </tbody>
+      </table>
+    </div>
+  end
+end

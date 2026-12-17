@@ -1,0 +1,102 @@
+defmodule Forum.Ui.Pages.Mod.Index do
+  alias Lyn.Page
+  alias Forum.App.{Auth, Db, Format, Moderation, Users}
+
+  def Index(tab :: string \\ "queue", q :: string \\ "") do
+    user = Auth.page_user()
+
+    if not Users.staff?(user) do
+      Page.not_found()
+    end
+
+    counts = Moderation.mod_dashboard_counts()
+    tab = if tab in ["queue", "resolved", "users", "log"], do: tab, else: "queue"
+    Page.title("Moderation · Agora")
+
+    tabs = [
+      {"queue", "Flag queue (#{counts["openFlags"]})"},
+      {"resolved", "Resolved"},
+      {"users", "Members"},
+      {"log", "Audit log"}
+    ]
+
+    <div class="content-wide">
+      <div class="page-head">
+        <h1>Moderation</h1>
+        <span class="muted">Signed in as {user["role"]}</span>
+      </div>
+      <div class="mod-overview">
+        <div class="stat-row">
+          <Stat label="open flags" value={Integer.to_string(counts["openFlags"])} />
+          <Stat label="hidden posts" value={Integer.to_string(counts["hiddenPosts"])} />
+          <Stat label="suspended" value={Integer.to_string(counts["suspended"])} />
+          <Stat label="new members, 7 days" value={Integer.to_string(counts["newUsers"])} />
+          <Stat label="staff actions, 7 days" value={Integer.to_string(counts["actions7d"])} />
+        </div>
+        <section class="card">
+          <Bars values={Moderation.post_volume(30)} label="Posts per day, last 30 days" />
+        </section>
+      </div>
+      <nav class="tabs" aria-label="Moderation sections">
+        {Enum.map(tabs, fn {tk, tlabel} ->
+          <a class={["tab", if(tab == tk, do: "on")]} href={"/mod?tab=" <> tk}>{tlabel}</a>
+        end)}
+      </nav>
+      {case tab do
+        "users" ->
+          <MemberAdmin
+            initial={Moderation.admin_user_list(q)}
+            initial_query={q}
+            is_admin={user["role"] == "admin"}
+            viewer_id={Format.to_int(user["id"])}
+            now={Db.now()}
+          />
+
+        "log" ->
+          <AuditLog entries={Moderation.mod_log_list()} />
+
+        "resolved" ->
+          <ResolvedList items={Moderation.report_queue("dismissed")} actioned={Moderation.report_queue("actioned")} />
+
+        _ ->
+          <FlagQueue initial={Moderation.report_queue("open")} now={Db.now()} />
+      end}
+    </div>
+  end
+
+  def AuditLog(entries) do
+    <table class="table">
+      <thead><tr><th>When</th><th>Who</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead>
+      <tbody>
+        {Enum.map(entries, fn e ->
+          <tr>
+            <td><When ts={e["createdAt"]} /></td>
+            <td>{e["actor"]}</td>
+            <td><span class="chip">{e["action"]}</span></td>
+            <td><a href={e["href"]}>{e["targetLabel"]}</a></td>
+            <td class="muted">{e["detail"]}</td>
+          </tr>
+        end)}
+      </tbody>
+    </table>
+  end
+
+  def ResolvedList(items, actioned) do
+    all = Enum.sort_by(actioned ++ items, &(-&1["resolvedAt"]))
+
+    <table class="table">
+      <thead><tr><th>Post</th><th>Flags</th><th>Resolution</th><th>By</th><th>When</th></tr></thead>
+      <tbody>
+        {Enum.map(all, fn r ->
+          <tr>
+            <td><a href={"/p/" <> Integer.to_string(r["postId"])}>{r["title"]}</a></td>
+            <td>{r["count"]} · {Enum.join(r["reasons"], ", ")}</td>
+            <td>{r["resolution"]}</td>
+            <td>{r["resolver"]}</td>
+            <td>{if r["resolvedAt"] > 0, do: <When ts={r["resolvedAt"]} />, else: "—"}</td>
+          </tr>
+        end)}
+      </tbody>
+    </table>
+  end
+end

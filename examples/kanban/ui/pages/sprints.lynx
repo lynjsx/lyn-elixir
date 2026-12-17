@@ -1,0 +1,319 @@
+defmodule Kanban.Ui.Pages.Sprints do
+  alias Kanban.Ui.Actions.KanbanActions, as: Actions
+  alias Lyn.Page
+  alias Lyn.Ui.ZIndex
+
+  def Sprints(project \\ "SFL") do
+    user = Actions.current_user()
+    if user == nil, do: Page.redirect("/login")
+    is_lead = is_map(user) and to_string(user["role"] || "") in ["admin", "lead"]
+
+    data = live(Actions.load_sprints_overview(project))
+    toast = context("toast", "")
+    proj = data["project"] || %{}
+    proj_id = Map.get(proj, "id", 1)
+    proj_code = to_string(Map.get(proj, "code", "SFL"))
+    active_sprint_id = Map.get(data, "activeSprintId", 0)
+
+    Page.title("Sprints & Backlog · " <> proj_code <> " — SprintFlow")
+
+    {bal_job, bal_status, bal_err, bal_load, run_balance, _bal_prog} =
+      call(
+        fn ->
+          d = Actions.dispatch_auto_balance(proj_id)
+          Actions.process_kanban_jobs(3)
+          d
+        end,
+        lazy: true
+      )
+
+    drag_task_id = state(0)
+    drop_sprint_id = state(-1)
+
+    modal_open = state(false)
+    modal_z = state(ZIndex.layer("modal"))
+    s_name = state("")
+    s_goal = state("")
+    s_start = state(Date.utc_today() |> Date.to_iso8601())
+    s_end = state(Date.utc_today() |> Date.add(14) |> Date.to_iso8601())
+    s_err = state("")
+
+    move_to_sprint = fn task_id, target_sprint_id ->
+      drag_task_id = 0
+      drop_sprint_id = -1
+
+      if task_id > 0 do
+        try do
+          Actions.assign_task_sprint(task_id, target_sprint_id)
+          data = Actions.load_sprints_overview(proj_code)
+          toast = if target_sprint_id > 0, do: "Task moved to sprint.", else: "Task returned to backlog."
+        rescue
+          err -> toast = Exception.message(err)
+        end
+      end
+    end
+
+    change_sprint_status = fn sprint_id, status ->
+      try do
+        r = Actions.transition_sprint(sprint_id, status)
+        data = Actions.load_sprints_overview(proj_code)
+
+        toast =
+          if r["rolledOver"] > 0 do
+            "Sprint completed — " <> to_string(r["rolledOver"]) <> " unfinished task(s) rolled over."
+          else
+            "Sprint marked " <> status <> "."
+          end
+      rescue
+        err -> toast = Exception.message(err)
+      end
+    end
+
+    open_new_sprint = fn ->
+      s_name = ""
+      s_goal = ""
+      s_err = ""
+      modal_z = ZIndex.next("modal")
+      modal_open = true
+    end
+
+    close_modal = fn ->
+      ZIndex.release("modal", modal_z)
+      modal_open = false
+    end
+
+    submit_sprint = fn e ->
+      e.preventDefault()
+      s_err = ""
+
+      try do
+        Actions.create_sprint(proj_id, s_name, s_goal, s_start, s_end)
+        data = Actions.load_sprints_overview(proj_code)
+        toast = "Created sprint '" <> s_name <> "'."
+        close_modal.()
+      rescue
+        err -> s_err = Exception.message(err)
+      end
+    end
+
+    do_balance = fn ->
+      run_balance.()
+      toast = "Running durable Queue capacity auto-balancer..."
+    end
+
+    <div class="page">
+      <header class="page-head">
+        <div>
+          <div class="row-gap">
+            <span class="proj-key-badge" style={%{"background" => Map.get(proj, "color", "#6366f1")}}>{proj_code}</span>
+            <h1>Sprints &amp; Backlog</h1>
+          </div>
+          <p class="muted">Drag tasks between sprints and backlog, start/complete cycles, or auto-balance capacity</p>
+        </div>
+
+        <div class="head-actions">
+          {Enum.map(data["projects"] || [], fn p ->
+            <a key={p["id"]} href={"/sprints?project=" <> URI.encode_www_form(p["code"])} class={["chip", if(p["code"] == proj_code, do: "active")]}>
+              {p["code"]}
+            </a>
+          end)}
+          {if is_lead do
+            <>
+              <button type="button" class="btn btn-ghost" onClick={do_balance} disabled={bal_load}>
+                {if bal_load, do: "⚡ Balancing...", else: "⚡ Auto-Balance Unassigned"}
+              </button>
+              <button type="button" class="btn btn-primary" onClick={open_new_sprint}>+ New Sprint</button>
+            </>
+          else
+            nil
+          end}
+        </div>
+      </header>
+
+      {if bal_status == "success" and bal_job != nil and bal_job["jobId"] != nil do
+        <div class="alert alert-ok row-between">
+          <span>Auto-balance job <strong>#{bal_job["jobId"]}</strong> finished!</span>
+          <div class="row-gap">
+            <button type="button" class="btn btn-sm btn-ghost" onClick={fn -> data = Actions.load_sprints_overview(proj_code) end}>↻ Refresh</button>
+            <a href={"/jobs/" <> to_string(bal_job["jobId"])} class="btn btn-sm btn-primary">View Job Report →</a>
+          </div>
+        </div>
+      else
+        nil
+      end}
+      {if bal_err != nil, do: <div class="alert alert-danger">{bal_err}</div>, else: nil}
+
+      <div class="sprint-stack">
+        {Enum.map(data["sprints"] || [], fn s ->
+          <section
+            key={s["id"]}
+            class={["panel", if(drop_sprint_id == s["id"] and drag_task_id > 0, do: "drop-target")]}
+            onDragOver={fn e ->
+              e.preventDefault()
+              if drop_sprint_id != s["id"], do: drop_sprint_id = s["id"]
+            end}
+            onDrop={fn e ->
+              e.preventDefault()
+              tid = if drag_task_id > 0, do: drag_task_id, else: (if e.dataTransfer, do: String.to_integer(e.dataTransfer.getData("text/plain")), else: 0)
+              move_to_sprint.(tid, s["id"])
+            end}
+          >
+            <div class="row-between">
+              <div>
+                <div class="row-gap">
+                  <h2>{s["name"]}</h2>
+                  <span class={["pill", "pill-" <> s["status"]]}>{String.upcase(s["status"])}</span>
+                </div>
+                <p class="small muted">{s["start_date"]} → {s["end_date"]} · {s["goal"]}</p>
+              </div>
+              <div class="row-gap">
+                <span class="small"><strong>{s["done_pts"]}/{s["total_pts"]} pts</strong> ({s["pct"]}%)</span>
+                {if is_lead and s["status"] == "planned" do
+                  <button type="button" class="btn btn-sm btn-primary" onClick={fn -> change_sprint_status.(s["id"], "active") end}>
+                    Start Sprint
+                  </button>
+                else
+                  nil
+                end}
+                {if is_lead and s["status"] == "active" do
+                  <button type="button" class="btn btn-sm btn-ghost" onClick={fn -> change_sprint_status.(s["id"], "completed") end}>
+                    Complete Sprint
+                  </button>
+                else
+                  nil
+                end}
+              </div>
+            </div>
+
+            <div class="progress-track">
+              <div class="progress-fill" style={%{"width" => to_string(s["pct"]) <> "%"}}></div>
+            </div>
+
+            <div class="sprint-rows">
+              {if length(s["tasks"]) == 0, do: <div class="small muted">Drop tasks here to schedule into this sprint.</div>, else: nil}
+              {Enum.map(s["tasks"], fn t ->
+                <div
+                  key={t["id"]}
+                  draggable="true"
+                  class={["sprint-row", if(t["is_done"], do: "row-done")]}
+                  onDragStart={fn e ->
+                    drag_task_id = t["id"]
+                    if e.dataTransfer, do: e.dataTransfer.setData("text/plain", to_string(t["id"]))
+                  end}
+                  onDragEnd={fn ->
+                    drag_task_id = 0
+                    drop_sprint_id = -1
+                  end}
+                >
+                  <div class="row-gap">
+                    <span class={["prio-dot", "prio-" <> t["priority"]]}></span>
+                    <span class="task-code">{t["code"]}</span>
+                    <span>{t["title"]}</span>
+                  </div>
+                  <div class="row-gap">
+                    <span class="pts-pill">{t["story_points"]}pt</span>
+                    <span class="small muted">{t["assignee_name"]}</span>
+                    <button type="button" class="btn btn-sm btn-ghost" onClick={fn -> move_to_sprint.(t["id"], 0) end}>
+                      → Backlog
+                    </button>
+                  </div>
+                </div>
+              end)}
+            </div>
+          </section>
+        end)}
+
+        <section
+          class={["panel", if(drop_sprint_id == 0 and drag_task_id > 0, do: "drop-target")]}
+          onDragOver={fn e ->
+            e.preventDefault()
+            if drop_sprint_id != 0, do: drop_sprint_id = 0
+          end}
+          onDrop={fn e ->
+            e.preventDefault()
+            tid = if drag_task_id > 0, do: drag_task_id, else: (if e.dataTransfer, do: String.to_integer(e.dataTransfer.getData("text/plain")), else: 0)
+            move_to_sprint.(tid, 0)
+          end}
+        >
+          <div class="row-between">
+            <h2>Product Backlog ({length(data["backlog"] || [])})</h2>
+            <span class="small muted">Drag into any sprint above or click + Active Sprint</span>
+          </div>
+          <div class="sprint-rows">
+            {if length(data["backlog"] || []) == 0, do: <div class="small muted">Backlog is empty!</div>, else: nil}
+            {Enum.map(data["backlog"] || [], fn t ->
+              <div
+                key={t["id"]}
+                draggable="true"
+                class="sprint-row"
+                onDragStart={fn e ->
+                  drag_task_id = t["id"]
+                  if e.dataTransfer, do: e.dataTransfer.setData("text/plain", to_string(t["id"]))
+                end}
+                onDragEnd={fn ->
+                  drag_task_id = 0
+                  drop_sprint_id = -1
+                end}
+              >
+                <div class="row-gap">
+                  <span class={["prio-dot", "prio-" <> t["priority"]]}></span>
+                  <span class="task-code">{t["code"]}</span>
+                  <span>{t["title"]}</span>
+                </div>
+                <div class="row-gap">
+                  <span class="pts-pill">{t["story_points"]}pt</span>
+                  <span class="small muted">{t["assignee_name"]}</span>
+                  {if active_sprint_id > 0 do
+                    <button type="button" class="btn btn-sm btn-primary" onClick={fn -> move_to_sprint.(t["id"], active_sprint_id) end}>
+                      + Active Sprint
+                    </button>
+                  else
+                    nil
+                  end}
+                </div>
+              </div>
+            end)}
+          </div>
+        </section>
+      </div>
+
+      {if modal_open do
+        <div class="modal-backdrop" style={%{"z-index" => modal_z}} onClick={close_modal}>
+          <div class="modal-card" role="dialog" aria-modal="true" onClick={fn e -> e.stopPropagation() end}>
+            <div class="modal-head">
+              <h2>Plan New Sprint</h2>
+              <button type="button" class="icon-btn" onClick={close_modal}>×</button>
+            </div>
+            <form class="stack" onSubmit={submit_sprint}>
+              <label class="field">
+                <span>Sprint Name</span>
+                <input type="text" value={s_name} onInput={fn e -> s_name = e.target.value end} placeholder="Sprint 16 · Mobile Push" required />
+              </label>
+              <label class="field">
+                <span>Sprint Goal</span>
+                <input type="text" value={s_goal} onInput={fn e -> s_goal = e.target.value end} placeholder="Ship key milestone..." />
+              </label>
+              <div class="form-grid-2">
+                <label class="field">
+                  <span>Start Date</span>
+                  <input type="date" value={s_start} onInput={fn e -> s_start = e.target.value end} required />
+                </label>
+                <label class="field">
+                  <span>End Date</span>
+                  <input type="date" value={s_end} onInput={fn e -> s_end = e.target.value end} required />
+                </label>
+              </div>
+              {if s_err != "", do: <div class="alert alert-danger">{s_err}</div>, else: nil}
+              <div class="row-between">
+                <button type="button" class="btn btn-ghost" onClick={close_modal}>Cancel</button>
+                <button type="submit" class="btn btn-primary">Create Sprint</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      else
+        nil
+      end}
+    </div>
+  end
+end

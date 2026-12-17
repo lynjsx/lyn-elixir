@@ -1,0 +1,173 @@
+defmodule Roster.Ui.Api.Endpoints do
+  alias Lyn.{Auth, Db, Queue}
+  alias Lyn.Db.Query
+  alias Lyn.Http.Response
+  alias Roster.App.Scheduler
+
+  @route "/api/health"
+  def health do
+    Response.json(%{
+      "ok" => true,
+      "app" => "ShiftGrid",
+      "employees" => Db.table("employees") |> Query.count(),
+      "shifts" => Db.table("shifts") |> Query.count()
+    })
+  end
+
+  @route "/api/holidays"
+  def holidays(year \\ 0, country \\ "US") do
+    y_int = to_int(year)
+    y = if y_int > 2000 and y_int < 2100, do: y_int, else: Date.utc_today().year
+    Response.json(Scheduler.holidays_for(y, to_string(country || "US")))
+  end
+
+  @route "/api/roster/forecast"
+  def roster_forecast(week \\ "") do
+    monday = Scheduler.monday_of(to_string(week || ""))
+    sunday = monday |> Date.from_iso8601!() |> Date.add(6) |> Date.to_iso8601()
+    days = Scheduler.week_days(monday)
+
+    depts = Db.table("departments") |> Query.order_by("id", "ASC") |> Query.get()
+
+    emps =
+      Db.table("employees")
+      |> Query.get()
+      |> Map.new(&{to_int(&1["id"]), &1})
+
+    shifts =
+      Db.table("shifts")
+      |> Query.where("work_date", ">=", monday)
+      |> Query.where("work_date", "<=", sunday)
+      |> Query.get()
+
+    {total_target_per_day, total_budget} =
+      Enum.reduce(depts, {0, 0.0}, fn d, {t_acc, b_acc} ->
+        {t_acc + to_int(d["min_daily_staff"]), b_acc + to_float(d["weekly_budget"])}
+      end)
+
+    init_by_day =
+      Map.new(days, fn d ->
+        {d["date"], %{"date" => d["date"], "dow" => d["dow"], "assigned" => 0, "open" => 0, "target" => total_target_per_day}}
+      end)
+
+    agg =
+      Enum.reduce(
+        shifts,
+        %{by_day: init_by_day, emp_hours: %{}, open_count: 0, draft_count: 0, published_count: 0},
+        fn s, acc ->
+          wd = to_string(s["work_date"])
+
+          acc =
+            case s["status"] do
+              "draft" -> %{acc | draft_count: acc.draft_count + 1}
+              "published" -> %{acc | published_count: acc.published_count + 1}
+              _ -> acc
+            end
+
+          if is_nil(s["employee_id"]) do
+            by_day2 =
+              if Map.has_key?(acc.by_day, wd) do
+                Map.update!(acc.by_day, wd, &Map.update!(&1, "open", fn n -> n + 1 end))
+              else
+                acc.by_day
+              end
+
+            %{acc | open_count: acc.open_count + 1, by_day: by_day2}
+          else
+            by_day2 =
+              if Map.has_key?(acc.by_day, wd) do
+                Map.update!(acc.by_day, wd, &Map.update!(&1, "assigned", fn n -> n + 1 end))
+              else
+                acc.by_day
+              end
+
+            eid = to_int(s["employee_id"])
+            hrs = Scheduler.paid_hours(to_string(s["start_time"]), to_string(s["end_time"]), to_int(s["break_mins"]))
+            %{acc | by_day: by_day2, emp_hours: Map.update(acc.emp_hours, eid, hrs, &(&1 + hrs))}
+          end
+        end
+      )
+
+    {projected_cost, overtime_hours, overtime_employees} =
+      Enum.reduce(agg.emp_hours, {0.0, 0.0, 0}, fn {eid, hrs}, {cost_acc, ot_h_acc, ot_e_acc} ->
+        case Map.get(emps, eid) do
+          nil ->
+            {cost_acc, ot_h_acc, ot_e_acc}
+
+          emp ->
+            cap = to_float(emp["max_hours_week"])
+            rate = to_float(emp["hourly_rate"])
+            reg = min(hrs, cap)
+            ot = max(0.0, hrs - cap)
+            cost = reg * rate + ot * rate * Scheduler.overtime_multiplier()
+
+            if ot > 0.0 do
+              {cost_acc + cost, ot_h_acc + ot, ot_e_acc + 1}
+            else
+              {cost_acc + cost, ot_h_acc, ot_e_acc}
+            end
+        end
+      end)
+
+    daily = Enum.map(days, fn d -> Map.fetch!(agg.by_day, d["date"]) end)
+    understaffed_days = Enum.count(daily, fn ds -> ds["assigned"] < ds["target"] end)
+    budget_pct = if total_budget > 0, do: round(projected_cost / total_budget * 100), else: 0
+
+    Response.json(%{
+      "week" => monday,
+      "weekLabel" => Scheduler.week_range_label(monday),
+      "totalBudget" => Float.round(total_budget, 2),
+      "projectedCost" => Float.round(projected_cost, 2),
+      "budgetPct" => budget_pct,
+      "overtimeHours" => Float.round(overtime_hours, 1),
+      "overtimeEmployees" => overtime_employees,
+      "openCount" => agg.open_count,
+      "draftCount" => agg.draft_count,
+      "publishedCount" => agg.published_count,
+      "understaffedDays" => understaffed_days,
+      "daily" => daily
+    })
+  end
+
+  @route "/api/payroll/{jobId}/download"
+  def download_payroll(jobId :: integer) do
+    jid = to_int(jobId)
+    file = Path.join(Scheduler.export_dir(), "payroll-#{jid}.csv")
+    me = case Auth.user() do %{"id" => id} -> id; _ -> nil end
+
+    if is_nil(me) or not Queue.is_owner?(jid, me) or not File.regular?(file) do
+      Response.text("Payroll export ##{jid} not found.\n", 404)
+    else
+      Response.make(
+        File.read!(file),
+        "text/csv; charset=utf-8",
+        200,
+        %{"Content-Disposition" => "attachment; filename=\"shiftgrid-payroll-#{jid}.csv\""}
+      )
+    end
+  end
+
+  defp to_int(v) when is_integer(v), do: v
+  defp to_int(v) when is_float(v), do: trunc(v)
+
+  defp to_int(v) when is_binary(v) do
+    case Integer.parse(String.trim(v)) do
+      {n, _} -> n
+      :error -> 0
+    end
+  end
+
+  defp to_int(_), do: 0
+
+  defp to_float(v) when is_float(v), do: v
+  defp to_float(v) when is_integer(v), do: v * 1.0
+
+  defp to_float(v) when is_binary(v) do
+    case Float.parse(String.trim(v)) do
+      {f, _} -> f
+      :error -> 0.0
+    end
+  end
+
+  defp to_float(_), do: 0.0
+end

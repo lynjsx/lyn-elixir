@@ -1,0 +1,655 @@
+defmodule Forum.Ui.Components.Post do
+  alias Forum.App.{Format, Markdown}
+  alias Forum.Ui.Actions.Posts, warn: false
+
+  @flair %{"great-answer" => {"🏆", "Great Answer"}, "solver" => {"✅", "Solver"}, "regular" => {"⭐", "Regular"}}
+
+  def PostCard(post, thread, viewer, reaction_choices, flag_reasons, first_unread \\ false) do
+    a = post["author"]
+    staff = viewer != nil and to_string(viewer["role"]) in ["admin", "moderator"]
+    flairs = Enum.filter(a["flair"] || [], &Map.has_key?(@flair, &1))
+
+    quote_src =
+      if post["body"] != "" do
+        post["body"]
+      else
+        Markdown.strip_tags(post["html"])
+      end
+      |> String.slice(0, 1200)
+
+    can_accept =
+      viewer != nil and thread["qa"] and not post["isFirst"] and not post["deleted"] and (thread["isAuthor"] or staff)
+
+    <>
+      {if first_unread, do: <div class="unread-divider" id="unread"><span>New since your last visit</span></div>, else: nil}
+      <article
+        class={[
+          "post",
+          if(post["isSolution"], do: "is-solution"),
+          if(post["isFirst"], do: "is-first"),
+          if(post["hiddenReason"] != nil, do: "is-hidden"),
+          if(post["deleted"], do: "is-deleted")
+        ]}
+        id={"p" <> Integer.to_string(post["number"])}
+        aria-labelledby={"p" <> Integer.to_string(post["number"]) <> "-by"}
+      >
+        <aside class="post-author">
+          <Avatar name={a["name"]} hue={a["hue"]} size="lg" username={a["username"]} />
+          <div class="post-author-meta">
+            <a class="post-author-name" id={"p" <> Integer.to_string(post["number"]) <> "-by"} href={"/u/" <> String.downcase(a["username"])}>
+              {a["name"]}
+            </a>
+            <div class="post-author-badges">
+              <RoleBadge role={a["role"]} />
+              {if a["isOp"] and not post["isFirst"], do: <span class="op-badge" title="Started this thread">OP</span>, else: nil}
+              {Enum.map(flairs, fn f ->
+                {icon, title} = Map.fetch!(@flair, f)
+                <span class="flair" title={title}>{icon}</span>
+              end)}
+            </div>
+            <div class="post-author-stats">
+              <span title="Reputation">{Format.short_num(a["reputation"])} rep</span>
+              <span title={"Trust level #{a["trust"]}"}>{Format.trust_name(a["trust"])}</span>
+            </div>
+            {if a["suspended"], do: <span class="suspended-tag">suspended</span>, else: nil}
+          </div>
+        </aside>
+        <div class="post-main">
+          <header class="post-head">
+            <span class="post-head-who">
+              <Avatar name={a["name"]} hue={a["hue"]} size="xs" />
+              <strong>{a["name"]}</strong>
+              <span class="muted">@{a["username"]}</span>
+            </span>
+            {if post["replyTo"] != nil do
+              <a class="reply-to" href={"#p" <> Integer.to_string(post["replyTo"]["number"])} title="In reply to">
+                ↩ @{post["replyTo"]["username"]} #{post["replyTo"]["number"]}
+              </a>
+            else
+              nil
+            end}
+            <span class="post-head-right">
+              <When ts={post["createdAt"]} />
+              <a class="post-number" href={"/p/" <> Integer.to_string(post["id"])} title="Link to this post">#{post["number"]}</a>
+            </span>
+          </header>
+
+          {if post["isSolution"], do: <div class="solution-banner">✓ Accepted solution</div>, else: nil}
+          {if post["deleted"] do
+            <div class="notice notice-danger">
+              This post was deleted{if staff, do: ". Only staff can see it.", else: "."}
+            </div>
+          else
+            nil
+          end}
+          {if post["hiddenReason"] != nil and not post["deleted"] do
+            <div class="notice notice-warn">
+              {post["hiddenReason"]}.{if staff or post["own"], do: " Others can't see this post right now.", else: ""}
+            </div>
+          else
+            nil
+          end}
+
+          {if post["html"] != "" do
+            <div class="post-body md" id={"post-body-" <> Integer.to_string(post["id"])}>{raw_html(post["html"])}</div>
+          else
+            <div class="post-body muted">(content hidden)</div>
+          end}
+
+          {if post["replyChildren"] > 0 do
+            <div class="post-replies-hint muted">
+              {post["replyChildren"]} {if post["replyChildren"] == 1, do: "reply", else: "replies"} to this post
+            </div>
+          else
+            nil
+          end}
+
+          <PostActions
+            post_id={post["id"]}
+            number={post["number"]}
+            author={a["username"]}
+            initial_score={post["score"]}
+            initial_vote={post["myVote"]}
+            initial_reactions={post["reactions"]}
+            initial_bookmarked={post["bookmarked"]}
+            edit_count={post["editCount"]}
+            body={post["body"]}
+            quote_text={quote_src}
+            signed_in={viewer != nil}
+            own={post["own"]}
+            staff={staff}
+            can_accept={can_accept}
+            is_solution={post["isSolution"]}
+            is_first={post["isFirst"]}
+            locked={thread["locked"]}
+            hidden={post["hiddenReason"] != nil}
+            deleted={post["deleted"]}
+            reaction_choices={reaction_choices}
+            flag_reasons={flag_reasons}
+          />
+        </div>
+      </article>
+    </>
+  end
+
+  def PostActions(
+        post_id,
+        number,
+        author,
+        initial_score,
+        initial_vote,
+        initial_reactions,
+        initial_bookmarked,
+        edit_count,
+        body,
+        quote_text,
+        signed_in,
+        own,
+        staff,
+        can_accept,
+        is_solution,
+        is_first,
+        locked,
+        hidden,
+        deleted,
+        reaction_choices,
+        flag_reasons
+      ) do
+    score = state(initial_score)
+    my_vote = state(initial_vote)
+    reactions = state(initial_reactions)
+    bookmarked = state(initial_bookmarked)
+    edits = state(edit_count)
+    panel = state("")
+    msg = state("")
+    tone = state("info")
+    busy = state(false)
+    edit_body = state(body)
+    edit_reason = state("")
+    history = state([])
+    flag_reason = state("spam")
+    flag_detail = state("")
+    is_hidden = state(hidden)
+    is_deleted = state(deleted)
+    draft = context("draft", "")
+    reply_to = context("replyTo", %{"id" => 0, "number" => 0, "username" => ""})
+    can_edit = (own and not locked) or staff
+
+    <div class="post-actions">
+      <div class="post-bar">
+        <div class="vote" role="group" aria-label="Vote">
+          <button
+            type="button"
+            class={["vote-btn up", if(my_vote == 1, do: "on")]}
+            aria-pressed={if my_vote == 1, do: "true", else: "false"}
+            title="This is useful"
+            disabled={not signed_in or own or is_deleted}
+            onClick={fn ->
+              prev_score = score
+              prev_vote = my_vote
+              next_v = if my_vote == 1, do: 0, else: 1
+              score = score + next_v - my_vote
+              my_vote = next_v
+
+              try do
+                r = Posts.cast_vote(post_id, next_v)
+                score = r["score"]
+                my_vote = r["myVote"]
+              rescue
+                ex ->
+                  score = prev_score
+                  my_vote = prev_vote
+                  tone = "danger"
+                  msg = Exception.message(ex)
+              end
+            end}
+          >
+            ▲
+          </button>
+          <span class={["score", if(score > 0, do: "pos", else: if(score < 0, do: "neg"))]} aria-live="polite">{score}</span>
+          <button
+            type="button"
+            class={["vote-btn down", if(my_vote == -1, do: "on")]}
+            aria-pressed={if my_vote == -1, do: "true", else: "false"}
+            title="This is not useful"
+            disabled={not signed_in or own or is_deleted}
+            onClick={fn ->
+              prev_score = score
+              prev_vote = my_vote
+              next_v = if my_vote == -1, do: 0, else: -1
+              score = score + next_v - my_vote
+              my_vote = next_v
+
+              try do
+                r = Posts.cast_vote(post_id, next_v)
+                score = r["score"]
+                my_vote = r["myVote"]
+              rescue
+                ex ->
+                  score = prev_score
+                  my_vote = prev_vote
+                  tone = "danger"
+                  msg = Exception.message(ex)
+              end
+            end}
+          >
+            ▼
+          </button>
+        </div>
+
+        <div class="reactions">
+          {Enum.map(reactions, fn r ->
+            <button
+              key={r["emoji"]}
+              type="button"
+              class={["reaction", if(r["mine"], do: "mine")]}
+              title={r["who"]}
+              disabled={not signed_in}
+              onClick={fn ->
+                try do
+                  reactions = Posts.react(post_id, r["emoji"])
+                rescue
+                  ex ->
+                    tone = "danger"
+                    msg = Exception.message(ex)
+                end
+              end}
+            >
+              {r["emoji"]} <span>{r["n"]}</span>
+            </button>
+          end)}
+          {if signed_in do
+            <button
+              type="button"
+              class="reaction add"
+              aria-label="Add a reaction"
+              aria-expanded={if panel == "react", do: "true", else: "false"}
+              onClick={fn -> panel = if panel == "react", do: "", else: "react" end}
+            >
+              ☺+
+            </button>
+          else
+            nil
+          end}
+        </div>
+
+        <div class="post-tools">
+          {if edits > 0 do
+            <button
+              type="button"
+              class="tool"
+              title="See what changed"
+              onClick={fn ->
+                if panel == "history" do
+                  panel = ""
+                else
+                  busy = true
+
+                  try do
+                    history = Posts.revisions_of(post_id)
+                    panel = "history"
+                  rescue
+                    ex ->
+                      tone = "danger"
+                      msg = Exception.message(ex)
+                  end
+
+                  busy = false
+                end
+              end}
+            >
+              ✎ edited{if edits > 1, do: " ×" <> to_string(edits), else: ""}
+            </button>
+          else
+            nil
+          end}
+          {if signed_in and not locked and not is_deleted do
+            <button
+              type="button"
+              class="tool"
+              onClick={fn ->
+                sel_obj = window.getSelection.call(window)
+                sel = if sel_obj, do: String.trim(to_string(sel_obj.toString())), else: ""
+                txt = if sel != "", do: sel, else: quote_text
+                draft = draft <> if(draft != "", do: "\n\n", else: "") <> "[quote=" <> author <> "#" <> to_string(post_id) <> "]\n" <> txt <> "\n[/quote]\n\n"
+                reply_to = %{"id" => post_id, "number" => number, "username" => author}
+                cb = document.getElementById("composer-body")
+                if cb, do: cb.focus()
+              end}
+            >
+              ❝ Quote
+            </button>
+          else
+            nil
+          end}
+          {if signed_in and not locked and not is_deleted do
+            <button
+              type="button"
+              class="tool"
+              onClick={fn ->
+                reply_to = %{"id" => post_id, "number" => number, "username" => author}
+                cb = document.getElementById("composer-body")
+                if cb, do: cb.focus()
+              end}
+            >
+              ↩ Reply
+            </button>
+          else
+            nil
+          end}
+          <button
+            type="button"
+            class="tool"
+            title="Copy a link to this post"
+            onClick={fn ->
+              navigator.clipboard.writeText(location.origin <> "/p/" <> to_string(post_id))
+              tone = "success"
+              msg = "Link copied."
+              setTimeout(fn -> msg = "" end, 1800)
+            end}
+          >
+            🔗
+          </button>
+          {if signed_in do
+            <button
+              type="button"
+              class={["tool", if(bookmarked, do: "on")]}
+              aria-pressed={if bookmarked, do: "true", else: "false"}
+              title={if bookmarked, do: "Remove bookmark", else: "Bookmark"}
+              onClick={fn ->
+                bookmarked = not bookmarked
+                bookmarked = Posts.bookmark(post_id)
+              end}
+            >
+              {if bookmarked, do: "★", else: "☆"}
+            </button>
+          else
+            nil
+          end}
+          {if can_accept do
+            <button
+              type="button"
+              class={["tool accept", if(is_solution, do: "on")]}
+              disabled={busy}
+              onClick={fn ->
+                busy = true
+
+                try do
+                  navigate(Posts.accept_answer(post_id))
+                rescue
+                  ex ->
+                    tone = "danger"
+                    msg = Exception.message(ex)
+                end
+
+                busy = false
+              end}
+            >
+              {if is_solution, do: "✓ Solution", else: "✓ Accept"}
+            </button>
+          else
+            nil
+          end}
+          {if signed_in do
+            <button
+              type="button"
+              class="tool"
+              aria-label="More actions"
+              aria-expanded={if panel == "more", do: "true", else: "false"}
+              onClick={fn -> panel = if panel == "more", do: "", else: "more" end}
+            >
+              ⋯
+            </button>
+          else
+            nil
+          end}
+        </div>
+      </div>
+
+      {if msg != "", do: <div class={"flash flash-" <> tone} role="status">{msg}</div>, else: nil}
+
+      {if panel == "react" do
+        <div class="panel react-panel" role="group" aria-label="Reactions">
+          {Enum.map(reaction_choices, fn em ->
+            <button
+              key={em}
+              type="button"
+              class="react-choice"
+              onClick={fn ->
+                try do
+                  reactions = Posts.react(post_id, em)
+                  panel = ""
+                rescue
+                  ex ->
+                    tone = "danger"
+                    msg = Exception.message(ex)
+                end
+              end}
+            >
+              {em}
+            </button>
+          end)}
+        </div>
+      else
+        nil
+      end}
+
+      {if panel == "more" do
+        <div class="panel more-panel">
+          {if can_edit and not is_deleted do
+            <button
+              type="button"
+              class="btn btn-sm"
+              onClick={fn ->
+                edit_body = body
+                panel = "edit"
+              end}
+            >
+              Edit
+            </button>
+          else
+            nil
+          end}
+          {if not own do
+            <button type="button" class="btn btn-sm" onClick={fn -> panel = "flag" end}>⚑ Flag</button>
+          else
+            nil
+          end}
+          {if (own or staff) and not is_deleted do
+            <button
+              type="button"
+              class="btn btn-sm btn-danger"
+              onClick={fn ->
+                if confirm(if is_first, do: "Delete this whole thread?", else: "Delete this post?") do
+                  try do
+                    r = Posts.remove_post(post_id, "")
+
+                    if r["redirect"] != "" do
+                      navigate(r["redirect"])
+                    else
+                      is_deleted = true
+                      panel = ""
+                      tone = "info"
+                      msg = "Post deleted."
+                      el = document.getElementById("p" <> to_string(number))
+                      if el, do: el.classList.add("is-deleted")
+                    end
+                  rescue
+                    ex ->
+                      tone = "danger"
+                      msg = Exception.message(ex)
+                  end
+                end
+              end}
+            >
+              Delete
+            </button>
+          else
+            nil
+          end}
+          {if staff and is_deleted do
+            <button
+              type="button"
+              class="btn btn-sm"
+              onClick={fn ->
+                is_deleted = not Posts.undelete_post(post_id)
+                msg = "Restored. Reload to see it in place."
+                tone = "success"
+              end}
+            >
+              Restore
+            </button>
+          else
+            nil
+          end}
+          {if staff and not is_deleted do
+            <button
+              type="button"
+              class="btn btn-sm"
+              onClick={fn ->
+                is_hidden = Posts.set_hidden(post_id, not is_hidden, "Hidden by a moderator")
+                tone = "info"
+                msg = if is_hidden, do: "Hidden from members.", else: "Visible again."
+              end}
+            >
+              {if is_hidden, do: "Unhide", else: "Hide"}
+            </button>
+          else
+            nil
+          end}
+        </div>
+      else
+        nil
+      end}
+
+      {if panel == "edit" do
+        <form
+          class="panel edit-panel"
+          onSubmit={fn e ->
+            e.preventDefault()
+            busy = true
+
+            try do
+              r = Posts.save_edit(post_id, edit_body, edit_reason)
+              el = document.getElementById("post-body-" <> to_string(post_id))
+              if el, do: el.innerHTML = r["html"]
+              edits = r["editCount"]
+              panel = ""
+              edit_reason = ""
+              tone = "success"
+              msg = "Saved."
+            rescue
+              ex ->
+                tone = "danger"
+                msg = Exception.message(ex)
+            end
+
+            busy = false
+          end}
+        >
+          <label class="sr-only" for={"edit-" <> to_string(post_id)}>Edit post</label>
+          <textarea id={"edit-" <> to_string(post_id)} class="editor-textarea" rows="8" value={edit_body} onInput={fn e -> edit_body = e.target.value end}></textarea>
+          <div class="edit-row">
+            <input type="text" class="input" placeholder="Reason for the edit (optional, shown in the history)" value={edit_reason} onInput={fn e -> edit_reason = e.target.value end} />
+            <button type="button" class="btn btn-ghost btn-sm" onClick={fn -> panel = "" end}>Cancel</button>
+            <button type="submit" class="btn btn-primary btn-sm" disabled={busy or String.trim(edit_body) == ""}>
+              {if busy, do: "Saving…", else: "Save edit"}
+            </button>
+          </div>
+          <div class="hint">Edits in the first 5 minutes don’t create a revision.</div>
+        </form>
+      else
+        nil
+      end}
+
+      {if panel == "flag" do
+        <form
+          class="panel flag-panel"
+          onSubmit={fn e ->
+            e.preventDefault()
+            busy = true
+
+            try do
+              r = Posts.flag(post_id, flag_reason, flag_detail)
+              panel = ""
+              tone = "success"
+
+              msg =
+                if r["hidden"] do
+                  "Thanks. Enough members flagged this post that it is now hidden until a moderator reviews it."
+                else
+                  "Thanks. A moderator will take a look."
+                end
+
+              flag_detail = ""
+            rescue
+              ex ->
+                tone = "danger"
+                msg = Exception.message(ex)
+            end
+
+            busy = false
+          end}
+        >
+          <fieldset>
+            <legend>Why should moderators look at this post?</legend>
+            {Enum.map(flag_reasons, fn fr ->
+              <label key={fr["key"]} class="radio">
+                <input
+                  type="radio"
+                  name={"flag-" <> to_string(post_id)}
+                  value={fr["key"]}
+                  checked={flag_reason == fr["key"]}
+                  onChange={fn -> flag_reason = fr["key"] end}
+                />
+                {fr["label"]}
+              </label>
+            end)}
+          </fieldset>
+          <textarea
+            class="input"
+            rows="2"
+            placeholder={if flag_reason == "other", do: "Tell the moderators what is wrong (required)", else: "Anything the moderators should know (optional)"}
+            value={flag_detail}
+            onInput={fn e -> flag_detail = e.target.value end}
+          ></textarea>
+          <div class="edit-row">
+            <button type="button" class="btn btn-ghost btn-sm" onClick={fn -> panel = "" end}>Cancel</button>
+            <button type="submit" class="btn btn-danger btn-sm" disabled={busy}>Send flag</button>
+          </div>
+        </form>
+      else
+        nil
+      end}
+
+      {if panel == "history" do
+        <div class="panel history-panel">
+          <div class="panel-head">
+            <strong>Edit history</strong>
+            <button type="button" class="link-btn" onClick={fn -> panel = "" end}>Close</button>
+          </div>
+          {Enum.map(Enum.with_index(history), fn pair ->
+            rev = elem(pair, 0)
+            idx = elem(pair, 1)
+
+            <div key={idx} class="revision">
+              <div class="revision-meta">
+                <strong>{rev["editor"]}</strong> edited · {rev["when"]}{if rev["reason"] != "", do: " · “" <> rev["reason"] <> "”", else: ""}
+              </div>
+              <pre class="diff">
+                {Enum.map(Enum.with_index(rev["ops"] || []), fn op_pair ->
+                  op = elem(op_pair, 0)
+                  oi = elem(op_pair, 1)
+                  cls = if op["t"] == "+", do: "diff-add", else: if(op["t"] == "-", do: "diff-del", else: "")
+                  <span key={oi} class={cls}>{op["s"]}</span>
+                end)}
+              </pre>
+            </div>
+          end)}
+        </div>
+      else
+        nil
+      end}
+    </div>
+  end
+end

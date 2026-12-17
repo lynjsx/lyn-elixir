@@ -1,0 +1,31 @@
+/_build/
+/deps/
+/doc/
+/erl_crash.dump
+/priv/lyn_sqlite_port
+/dist/
+.lyn-cache/
+.DS_Store
+/node_modules/
+
+# Secrets and local data: never committed
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.db
+/storage/
+
+# Coverage output
+/cover/
+/coverage/
+*.coverage
+coverage.xml
+clover.xml

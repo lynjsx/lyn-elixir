@@ -1,0 +1,48 @@
+def CrudPanel(title, columns, initial_rows \\ [], per_page \\ 10) do
+  rows = state(initial_rows)
+  search = state("")
+  draft = state("")
+  page = state(1)
+
+  first_key = hd(columns)["key"]
+  needle = search |> String.trim() |> String.downcase()
+  filtered = Enum.filter(rows, fn r ->
+    needle == "" or String.contains?(String.downcase(to_string(r[first_key] || "")), needle)
+  end)
+
+  total = Enum.count(filtered)
+  last_page = max(1, div(total + per_page - 1, per_page))
+  slice = Enum.slice(filtered, (page - 1) * per_page, per_page)
+
+  <section class="lyn-crud-panel">
+    <h2>{title} ({total})</h2>
+    <div style="display:flex;gap:8px;margin-bottom:12px">
+      <input value={search} placeholder="Search..." onInput={fn e -> search = e.target.value; page = 1 end} />
+      <input value={draft} placeholder="Add item..." onInput={fn e -> draft = e.target.value end} />
+      <button onClick={fn ->
+        if String.trim(draft) != "" do
+          next_id = Enum.count(rows) + 1
+          rows = rows ++ [Map.put(%{"id" => next_id}, first_key, String.trim(draft))]
+          draft = ""
+        end
+      end}>Create</button>
+    </div>
+    <table style="width:100%;border-collapse:collapse">
+      <thead>
+        <tr>
+          {Enum.map(columns, fn c -> <th key={c["key"]}>{c["label"]}</th> end)}
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {Enum.map(slice, fn r ->
+          <tr key={r["id"]}>
+            {Enum.map(columns, fn c -> <td key={c["key"]}>{r[c["key"]]}</td> end)}
+            <td><button onClick={fn -> rows = Enum.reject(rows, fn x -> x["id"] == r["id"] end) end}>Delete</button></td>
+          </tr>
+        end)}
+      </tbody>
+    </table>
+    <div style="margin-top:8px">Page {page} / {last_page}</div>
+  </section>
+end

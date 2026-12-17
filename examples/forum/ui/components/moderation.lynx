@@ -1,0 +1,291 @@
+defmodule Forum.Ui.Components.Moderation do
+  alias Forum.Ui.Actions.Account, warn: false
+
+  def FlagQueue(initial, now) do
+    queue = state(initial)
+    notes = state(%{})
+    busy = state(0)
+    msg = state("")
+    clock = state(now)
+
+    <div class="report-queue">
+      {if msg != "", do: <div class="flash flash-success" role="status">{msg}</div>, else: nil}
+      {if length(queue) == 0 do
+        <div class="empty">
+          <div class="empty-title">🎉 The queue is empty.</div>
+          <p>Nothing flagged right now.</p>
+        </div>
+      else
+        nil
+      end}
+      {Enum.map(queue, fn r ->
+        pid_key = to_string(r["postId"])
+        note_val = Map.get(notes, pid_key, "")
+        ap = Enum.reject(String.split(String.trim(r["author"]["name"]), " "), fn w -> w == "" end)
+        ainit = String.upcase(String.slice(Enum.at(ap, 0) || "", 0, 1) <> if(length(ap) > 1, do: String.slice(Enum.at(ap, length(ap) - 1) || "", 0, 1), else: ""))
+        diff = max(0, clock - r["firstAt"])
+
+        ago_s =
+          cond do
+            diff < 45 -> "just now"
+            diff < 3600 -> to_string(div(diff + 30, 60)) <> "m ago"
+            diff < 86_400 -> to_string(div(diff, 3600)) <> "h ago"
+            diff < 86_400 * 30 -> to_string(div(diff, 86_400)) <> "d ago"
+            diff < 86_400 * 365 -> to_string(div(diff, 86_400 * 30)) <> "mo ago"
+            true -> to_string(div(diff, 86_400 * 365)) <> "y ago"
+          end
+
+        <article key={r["postId"]} class={["report", if(r["hidden"], do: "is-hidden")]}>
+          <header class="report-head">
+            <span class="report-count" title="Flags">{r["count"]} ⚑</span>
+            <a class="report-title" href={"/p/" <> to_string(r["postId"])}>
+              {r["title"]}{if r["number"] > 1, do: " · #" <> to_string(r["number"]), else: ""}
+            </a>
+            {if r["hidden"], do: <span class="chip warn">hidden</span>, else: nil}
+            <span class="muted">first flagged {ago_s}</span>
+          </header>
+          <div class="report-body">
+            <blockquote class="report-excerpt">{r["excerpt"]}</blockquote>
+            <div class="report-facts">
+              <div>
+                <span class="avatar avatar-xs" style={%{"--h" => r["author"]["hue"]}}>{ainit}</span>{" "}
+                <a href={"/u/" <> String.downcase(r["author"]["username"])}>{r["author"]["name"]}</a> · TL{r["author"]["trust"]} · {r["author"]["strikes"]} past actioned flags{if r["author"]["suspended"], do: " · suspended", else: ""}
+              </div>
+              <div><strong>Reasons:</strong> {Enum.join(r["reasons"] || [], ", ")}</div>
+              <div><strong>Flagged by:</strong> {r["reporters"]}</div>
+              {if r["details"] != "", do: <div><strong>Notes:</strong> {r["details"]}</div>, else: nil}
+            </div>
+          </div>
+          <div class="report-actions">
+            <input
+              class="input input-sm"
+              placeholder="Note for the log / the author"
+              value={note_val}
+              onInput={fn e -> notes = Map.put(notes, pid_key, e.target.value) end}
+            />
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={busy == r["postId"]}
+              onClick={fn ->
+                busy = r["postId"]
+                queue = Account.resolve_report(r["postId"], "dismiss", Map.get(notes, pid_key, ""))
+                msg = "Flags dismissed; the post is visible again."
+                busy = 0
+              end}
+            >
+              Dismiss: post is fine
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={busy == r["postId"]}
+              onClick={fn ->
+                busy = r["postId"]
+                queue = Account.resolve_report(r["postId"], "hide", Map.get(notes, pid_key, ""))
+                msg = "Post kept hidden and the author notified."
+                busy = 0
+              end}
+            >
+              Keep hidden
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-danger"
+              disabled={busy == r["postId"]}
+              onClick={fn ->
+                if confirm("Delete this post?") do
+                  busy = r["postId"]
+                  queue = Account.resolve_report(r["postId"], "delete", Map.get(notes, pid_key, ""))
+                  msg = "Post deleted."
+                  busy = 0
+                end
+              end}
+            >
+              Delete post
+            </button>
+            <a class="btn btn-sm btn-ghost" href={"/mod?tab=users&q=" <> r["author"]["username"]}>Member…</a>
+          </div>
+        </article>
+      end)}
+    </div>
+  end
+
+  def MemberAdmin(initial, initial_query, is_admin, viewer_id, now) do
+    members = state(initial)
+    q = state(initial_query)
+    sort = state("recent")
+    timer = state(0)
+    open = state(0)
+    days = state(3)
+    reason = state("")
+    error = state("")
+    clock = state(now)
+
+    {_, _, _, _, run_find, _} =
+      call(
+        fn term ->
+          members = Account.find_members(term, sort)
+        end,
+        lazy: true
+      )
+
+    <div class="member-admin">
+      <div class="nc-bar">
+        <input
+          class="input"
+          type="search"
+          placeholder="Search name, username or email"
+          value={q}
+          onInput={fn e ->
+            q = e.target.value
+            clearTimeout(timer)
+            term = q
+            timer = setTimeout(run_find, 200, term)
+          end}
+        />
+        <select
+          class="input input-sm"
+          value={sort}
+          onChange={fn e ->
+            sort = e.target.value
+            members = Account.find_members(q, sort)
+          end}
+        >
+          <option value="recent">Newest</option>
+          <option value="reputation">Reputation</option>
+          <option value="posts">Posts</option>
+          <option value="flags">Most flagged</option>
+        </select>
+      </div>
+      {if error != "", do: <div class="flash flash-danger">{error}</div>, else: nil}
+      <table class="table">
+        <thead>
+          <tr>
+            <th>Member</th>
+            <th>Role</th>
+            <th class="num">Rep</th>
+            <th class="num">Posts</th>
+            <th class="num">Flags</th>
+            <th>Joined</th>
+            <th>Status</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          {Enum.map(members, fn m ->
+            mp = Enum.reject(String.split(String.trim(m["name"]), " "), fn w -> w == "" end)
+            minit = String.upcase(String.slice(Enum.at(mp, 0) || "", 0, 1) <> if(length(mp) > 1, do: String.slice(Enum.at(mp, length(mp) - 1) || "", 0, 1), else: ""))
+            is_susp = m["suspendedUntil"] > clock
+            diff = max(0, clock - m["createdAt"])
+
+            ago_s =
+              cond do
+                diff < 45 -> "just now"
+                diff < 3600 -> to_string(div(diff + 30, 60)) <> "m ago"
+                diff < 86_400 -> to_string(div(diff, 3600)) <> "h ago"
+                diff < 86_400 * 30 -> to_string(div(diff, 86_400)) <> "d ago"
+                diff < 86_400 * 365 -> to_string(div(diff, 86_400 * 30)) <> "mo ago"
+                true -> to_string(div(diff, 86_400 * 365)) <> "y ago"
+              end
+
+            <tr key={m["id"]} class={if is_susp, do: "row-warn", else: ""}>
+              <td>
+                <a class="user-link" href={"/u/" <> String.downcase(m["username"])}>
+                  <span class="avatar avatar-xs" style={%{"--h" => m["hue"]}}>{minit}</span> {m["name"]}
+                </a>
+                <div class="muted small">@{m["username"]} · {m["email"]}</div>
+              </td>
+              <td>
+                {if is_admin and m["id"] != viewer_id do
+                  <select
+                    class="input input-sm"
+                    value={m["role"]}
+                    onChange={fn e ->
+                      try do
+                        members = Account.change_role(m["id"], e.target.value)
+                        error = ""
+                      rescue
+                        ex -> error = Exception.message(ex)
+                      end
+                    end}
+                  >
+                    <option value="member">member</option>
+                    <option value="moderator">moderator</option>
+                    <option value="admin">admin</option>
+                  </select>
+                else
+                  m["role"]
+                end}
+              </td>
+              <td class="num">{m["reputation"]}</td>
+              <td class="num">{m["postCount"]}</td>
+              <td class={if m["flags"] > 0, do: "num neg", else: "num"}>{m["flags"]}</td>
+              <td>{ago_s}</td>
+              <td>{if is_susp, do: "suspended: " <> m["suspendReason"], else: "active"}</td>
+              <td>
+                {if m["id"] == viewer_id do
+                  nil
+                else
+                  if is_susp do
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      onClick={fn ->
+                        try do
+                          members = Account.suspend_member(m["id"], 0, "")
+                        rescue
+                          ex -> error = Exception.message(ex)
+                        end
+                      end}
+                    >
+                      Lift suspension
+                    </button>
+                  else
+                    <button type="button" class="btn btn-sm btn-danger" onClick={fn -> open = if open == m["id"], do: 0, else: m["id"] end}>
+                      Suspend…
+                    </button>
+                  end
+                end}
+              </td>
+            </tr>
+          end)}
+        </tbody>
+      </table>
+      {if open > 0 do
+        <form
+          class="panel suspend-panel"
+          onSubmit={fn e ->
+            e.preventDefault()
+
+            try do
+              members = Account.suspend_member(open, days, reason)
+              open = 0
+              reason = ""
+              error = ""
+            rescue
+              ex -> error = Exception.message(ex)
+            end
+          end}
+        >
+          <strong>Suspend member #{open}</strong>
+          <label>
+            For{" "}
+            <select class="input input-sm" value={to_string(days)} onChange={fn e -> days = String.to_integer(e.target.value) end}>
+              <option value="1">1 day</option>
+              <option value="3">3 days</option>
+              <option value="7">1 week</option>
+              <option value="30">30 days</option>
+              <option value="365">1 year</option>
+            </select>
+          </label>
+          <input class="input" placeholder="Reason (the member sees this)" value={reason} onInput={fn e -> reason = e.target.value end} />
+          <button type="button" class="btn btn-ghost btn-sm" onClick={fn -> open = 0 end}>Cancel</button>
+          <button type="submit" class="btn btn-danger btn-sm" disabled={String.trim(reason) == ""}>Suspend</button>
+        </form>
+      else
+        nil
+      end}
+    </div>
+  end
+end

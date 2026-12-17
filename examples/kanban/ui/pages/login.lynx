@@ -1,0 +1,71 @@
+defmodule Kanban.Ui.Pages.Login do
+  alias Kanban.Ui.Actions.KanbanActions, as: Actions
+  alias Lyn.Page
+
+  def Login do
+    Page.title("Sign In — SprintFlow")
+    accounts = Actions.demo_users()
+    email = state("maya@sprintflow.io")
+    password = state("demo1234")
+    error = state("")
+    busy = state(false)
+
+    submit = fn e ->
+      e.preventDefault()
+      busy = true
+      error = ""
+
+      try do
+        Actions.sign_in_user(email, password)
+        navigate("/", reload: true)
+      rescue
+        err -> error = Exception.message(err)
+      end
+
+      busy = false
+    end
+
+    <div class="login-card">
+      <div class="brand" style="margin-bottom: 18px">
+        <span class="brand-mark">SF</span>
+        <div>
+          <div class="brand-name">SprintFlow</div>
+          <div class="brand-sub">Zero-JS Drag-and-Drop Kanban</div>
+        </div>
+      </div>
+
+      <form class="stack" onSubmit={submit}>
+        <label class="field">
+          <span>Email</span>
+          <input type="email" value={email} onInput={fn e -> email = e.target.value end} required />
+        </label>
+        <label class="field">
+          <span>Password (demo1234)</span>
+          <input type="password" value={password} onInput={fn e -> password = e.target.value end} required />
+        </label>
+        {if error != "", do: <div class="alert alert-danger">{error}</div>, else: nil}
+        <button type="submit" class="btn btn-primary btn-block" disabled={busy}>
+          {if busy, do: "Signing in...", else: "Sign In"}
+        </button>
+      </form>
+
+      <div class="divider">Or instant demo persona</div>
+      <div class="demo-grid">
+        {Enum.map(accounts, fn u ->
+          <button
+            key={u["id"]}
+            type="button"
+            class="demo-btn"
+            onClick={fn ->
+              Actions.switch_user(u["id"])
+              navigate("/", reload: true)
+            end}
+          >
+            <strong>{u["name"]}</strong>
+            <span class="small muted">{String.upcase(u["role"])} · {u["title"]}</span>
+          </button>
+        end)}
+      </div>
+    </div>
+  end
+end

@@ -1,0 +1,15 @@
+defmodule Kanban.Ui.Pages.NotFound do
+  alias Lyn.Page
+
+  def NotFound do
+    Page.title("404 Not Found — SprintFlow")
+
+    <div class="page">
+      <div class="panel" style="text-align:center; padding: 48px 24px">
+        <h1>404 · Board Not Found</h1>
+        <p class="muted" style="margin: 12px 0 20px">That project route does not exist in SprintFlow.</p>
+        <a href="/" class="btn btn-primary">Return to Kanban Board</a>
+      </div>
+    </div>
+  end
+end

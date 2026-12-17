@@ -1,0 +1,38 @@
+defmodule Roster.Ui.Pages.Jobs do
+  alias Lyn.Page
+  alias Roster.Ui.Actions.RosterActions, as: Actions
+
+  @route "/jobs/{jobId}"
+  def Jobs(jobId :: integer) do
+    # Another user's job (or one that doesn't exist) is not found: its messages and results are theirs
+    if not Actions.owns_job(jobId) do
+      Page.not_found()
+    end
+
+    Page.title("Job #" <> to_string(jobId) <> " — ShiftGrid")
+
+    # Automatically drain pending job in dev mode via call() (zero async/await, atomic with queue:work)
+    {_work_res, _work_status, work_err, working, run_worker, _work_prog} =
+      call(fn -> Actions.process_queued_jobs(3) end)
+
+    <div class="page">
+      <header class="page-head">
+        <div>
+          <h1>Background Job Monitor</h1>
+          <p class="muted">Live progress pushed over Lyn Queue + <code>live("job:{jobId}")</code>.</p>
+        </div>
+        <div class="head-actions">
+          <button type="button" class="btn btn-ghost" onClick={run_worker} disabled={working}>
+            {if working, do: "Running Worker...", else: "↻ Run Queue Worker"}
+          </button>
+          <a href="/" class="btn btn-ghost">← Back to Roster</a>
+          <a href="/analytics" class="btn btn-primary">Budget &amp; Payroll</a>
+        </div>
+      </header>
+
+      {if work_err != nil, do: <div class="alert alert-danger">{work_err}</div>, else: nil}
+
+      <JobProgressBar jobId={jobId} label="ShiftGrid Job" />
+    </div>
+  end
+end

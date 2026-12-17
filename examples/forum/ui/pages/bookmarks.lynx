@@ -1,0 +1,36 @@
+defmodule Forum.Ui.Pages.Bookmarks do
+  alias Lyn.Page
+  alias Forum.App.{Auth, Format, Forum}
+
+  def Bookmarks do
+    user = Auth.page_user()
+    list = Forum.user_bookmarks(Format.to_int(user["id"]))
+    Page.title("Bookmarks · Agora")
+
+    <div class="content-narrow">
+      <div class="page-head"><h1>Bookmarks</h1><span class="muted">{length(list)} saved posts</span></div>
+      {if list == [] do
+        <EmptyState title="No bookmarks yet" text="Use the ☆ under any post to save it here." />
+      else
+        <ol class="post-list">
+          {Enum.map(list, fn b ->
+            <li class="post-list-item">
+              <Avatar name={b["author"]["name"]} hue={b["author"]["hue"]} size="sm" />
+              <div>
+                <a class="post-list-title" href={"/p/" <> Integer.to_string(b["postId"])}>
+                  {b["title"]}{if b["number"] > 1, do: " · #" <> Integer.to_string(b["number"]), else: ""}
+                </a>
+                <p class="muted">{b["excerpt"]}</p>
+                <div class="thread-meta">
+                  <span>{b["author"]["name"]}</span>{" "}
+                  <When ts={b["postedAt"]} prefix="posted " />{" "}
+                  <When ts={b["createdAt"]} prefix="saved " />
+                </div>
+              </div>
+            </li>
+          end)}
+        </ol>
+      end}
+    </div>
+  end
+end

@@ -1,0 +1,355 @@
+defmodule Coop.Ui.Components.RafflesPortal do
+  alias Coop.Ui.Actions.Auth
+  alias Coop.Ui.Data.Store
+  alias Lyn.Runtime.RpcError
+
+  def submit_new_raffle_campaign(title :: string, description :: string, draw_date :: string, prizes_text :: string) do
+    case Auth.require_active_member() do
+      nil ->
+        %{"ok" => false, "error" => "Sign in required."}
+
+      m ->
+        Store.create_raffle_campaign(m["id"], %{
+          "title" => title,
+          "description" => description,
+          "drawDate" => draw_date,
+          "prizesText" => prizes_text
+        })
+    end
+  end
+
+  def submit_raffle_tickets(campaign_id :: integer, target_member_id :: integer, count :: float, reason :: string) do
+    case Auth.require_active_member() do
+      nil -> %{"ok" => false, "error" => "Sign in required."}
+      m -> Store.issue_raffle_tickets(m["id"], campaign_id, target_member_id, count, reason)
+    end
+  end
+
+  def submit_raffle_bulk_tickets(campaign_id :: integer, amount_per_ticket :: float) do
+    case Auth.require_active_member() do
+      nil -> %{"ok" => false, "error" => "Sign in required."}
+      m -> Store.bulk_issue_savings_tickets(m["id"], campaign_id, amount_per_ticket)
+    end
+  end
+
+  def submit_raffle_draw(campaign_id :: integer, prize_index :: integer) do
+    case Auth.require_active_member() do
+      nil -> %{"ok" => false, "error" => "Sign in required."}
+      m -> Store.draw_raffle_prize(m["id"], campaign_id, prize_index)
+    end
+  end
+
+  def fetch_raffles_refresh do
+    case Auth.require_active_member() do
+      nil -> raise RpcError.new("Unauthorized", 401)
+      m -> Store.get_raffles_data(m["id"])
+    end
+  end
+
+  def RafflesPortal(initial) do
+    first_raf = List.first(initial["raffles"] || [])
+    first_mem = List.first(initial["activeMembers"] || [])
+    data = state(initial)
+    selected_campaign_id = state(if first_raf, do: first_raf["id"], else: 1)
+    target_member_id = state(if first_mem, do: first_mem["id"], else: 1)
+    ticket_count = state("2")
+    ticket_reason = state("Store Promo Bonus")
+    new_title = state("")
+    new_date = state("2026-12-30")
+    new_desc = state("")
+    new_prizes = state("Grand Prize: Smart Inverter TV\n2nd Prize: ₱10,000 Savings Credit\n3rd Prize: Rice Cooker & Grocery Pack")
+    drawing_label = state("")
+    busy = state(false)
+    feedback = state("")
+    feedback_tone = state("info")
+
+    bulk_threshold = 10000
+    actor_id = initial["actor"]["id"]
+    can_manage = initial["actor"]["isEmployee"] or initial["actor"]["isDirector"]
+    campaign = Enum.find(data["raffles"] || [], fn raf -> raf["id"] == selected_campaign_id end) || List.first(data["raffles"] || [])
+    my_tickets = if campaign != nil, do: Enum.filter(campaign["tickets"] || [], fn tkt -> tkt["memberId"] == actor_id end), else: []
+
+    <div style={%{"display" => "flex", "flex-direction" => "column", "gap" => "20px"}}>
+      {if drawing_label != "" do
+        <div class="alert alert-info"><strong>{drawing_label}</strong></div>
+      else
+        nil
+      end}
+      {if feedback != "" do
+        <div class={["alert", "alert-" <> feedback_tone]}>{feedback}</div>
+      else
+        nil
+      end}
+
+      <div class="tabs">
+        {Enum.map(data["raffles"], fn raf ->
+          <button
+            key={raf["id"]}
+            type="button"
+            class={["tab-btn", if(campaign != nil and campaign["id"] == raf["id"], do: "active")]}
+            onClick={fn -> selected_campaign_id = raf["id"] end}
+          >
+            {raf["title"]} ({raf["status"]})
+          </button>
+        end)}
+      </div>
+
+      {if campaign != nil do
+        <div style={%{"display" => "flex", "flex-direction" => "column", "gap" => "20px"}}>
+          <div class="grid grid-3">
+            <div class="stat-card">
+              <span class="stat-label">Draw Date</span>
+              <span class="stat-value" style={%{"font-size" => "1.25rem"}}>{campaign["drawDate"]}</span>
+              <span class="stat-note">{campaign["description"]}</span>
+            </div>
+            <div class="stat-card">
+              <span class="stat-label">Total Drum Entries</span>
+              <span class="stat-value">{length(campaign["tickets"])}</span>
+              <span class="stat-note">Unique verified raffle stubs</span>
+            </div>
+            <div class="stat-card">
+              <span class="stat-label">Your Active Stubs</span>
+              <span class="stat-value">{length(my_tickets)}</span>
+              <span class="stat-note">
+                {if length(my_tickets) > 0, do: my_tickets |> Enum.map(fn tkt -> tkt["ticketNo"] end) |> Enum.join(", "), else: "No stubs yet"}
+              </span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Prize Tiers &amp; Live Raffle Draw</h2>
+                <div class="card-sub">Cryptographically random selection using server-side CSPRNG</div>
+              </div>
+              <span class={["badge", if(campaign["status"] == "completed", do: "badge-success", else: "badge-info")]}>{campaign["status"]}</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Tier</th>
+                    <th>Prize</th>
+                    <th>Winning Ticket</th>
+                    <th>Winner</th>
+                    <th>Draw</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {Enum.map(Enum.with_index(campaign["prizes"]), fn entry ->
+                    prize = elem(entry, 0)
+                    idx = elem(entry, 1)
+                    has_winner = prize["winnerTicketNo"] != nil and prize["winnerTicketNo"] != ""
+
+                    <tr key={idx}>
+                      <td><strong>{prize["tier"]}</strong></td>
+                      <td>{prize["prizeName"]}</td>
+                      <td class="mono">{if has_winner, do: prize["winnerTicketNo"], else: "—"}</td>
+                      <td>
+                        {if prize["winnerName"] != nil and prize["winnerName"] != "" do
+                          <strong>{prize["winnerName"]}</strong>
+                        else
+                          <span class="muted">Awaiting draw</span>
+                        end}
+                      </td>
+                      <td>
+                        {cond do
+                          can_manage and not has_winner ->
+                            <button
+                              type="button"
+                              class="btn btn-primary btn-sm"
+                              disabled={busy}
+                              onClick={fn ->
+                                busy = true
+                                drawing_label = "Spinning the raffle drum for " <> to_string(prize["tier"]) <> "..."
+                                res = submit_raffle_draw(campaign["id"], idx)
+                                busy = false
+                                drawing_label = ""
+
+                                if not res["ok"] do
+                                  feedback_tone = "danger"
+                                  feedback = res["error"] || "Draw failed."
+                                else
+                                  winner = res["winner"] || %{}
+                                  feedback_tone = "success"
+                                  feedback = "Winner Drawn! Ticket " <> to_string(winner["winnerTicketNo"] || "") <> " — " <> to_string(winner["winnerName"] || "") <> " won " <> to_string(winner["prizeName"] || "") <> "!"
+                                  data = fetch_raffles_refresh()
+                                end
+                              end}
+                            >
+                              Draw Winner
+                            </button>
+
+                          has_winner ->
+                            <span class="badge badge-success">Awarded</span>
+
+                          true ->
+                            nil
+                        end}
+                      </td>
+                    </tr>
+                  end)}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {if can_manage and campaign["status"] == "open" do
+            <div class="grid grid-2">
+              <div class="card">
+                <div class="card-header">
+                  <h2 class="card-title">Issue Raffle Tickets</h2>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={busy}
+                    onClick={fn ->
+                      busy = true
+                      res = submit_raffle_bulk_tickets(campaign["id"], bulk_threshold)
+                      busy = false
+
+                      if not res["ok"] do
+                        feedback_tone = "danger"
+                        feedback = res["error"] || "Bulk issue failed."
+                      else
+                        feedback_tone = "success"
+                        feedback = "Bulk-issued " <> to_string(res["totalIssued"] || 0) <> " tickets based on member savings!"
+                        data = fetch_raffles_refresh()
+                      end
+                    end}
+                  >
+                    Bulk Issue (1 per ₱{case number_format(bulk_threshold, 3) do
+                      fv ->
+                        cond do
+                          String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                          String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                          String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                          true -> fv
+                        end
+                    end})
+                  </button>
+                </div>
+                <form
+                  class="form-grid"
+                  onSubmit={fn evt ->
+                    evt.preventDefault()
+                    busy = true
+                    res = submit_raffle_tickets(campaign["id"], target_member_id, parseFloat(ticket_count) || 1, ticket_reason)
+                    busy = false
+
+                    if not res["ok"] do
+                      feedback_tone = "danger"
+                      feedback = res["error"] || "Could not issue tickets."
+                    else
+                      feedback_tone = "success"
+                      feedback = "Issued " <> to_string(res["issued"] || 0) <> " ticket(s)!"
+                      data = fetch_raffles_refresh()
+                    end
+                  end}
+                >
+                  <div class="field">
+                    <label for="rf-mem">Member</label>
+                    <select id="rf-mem" value={to_string(target_member_id)} onChange={fn evt -> target_member_id = parseInt(evt.target.value, 10) || 1 end}>
+                      {Enum.map(data["activeMembers"], fn am ->
+                        <option key={am["id"]} value={to_string(am["id"])}>{am["name"]} ({am["memberCode"]})</option>
+                      end)}
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="rf-qty">Ticket Count</label>
+                    <input id="rf-qty" type="number" min="1" max="25" value={ticket_count} onInput={fn evt -> ticket_count = evt.target.value end} />
+                  </div>
+                  <div class="field full">
+                    <label for="rf-rsn">Reason</label>
+                    <input id="rf-rsn" value={ticket_reason} onInput={fn evt -> ticket_reason = evt.target.value end} />
+                  </div>
+                  <div class="field full">
+                    <button class="btn btn-primary" type="submit" disabled={busy}>Issue Tickets</button>
+                  </div>
+                </form>
+              </div>
+
+              <div class="card">
+                <div class="card-header">
+                  <h2 class="card-title">Create New Raffle Campaign</h2>
+                </div>
+                <form
+                  class="form-grid"
+                  onSubmit={fn evt ->
+                    evt.preventDefault()
+                    busy = true
+                    res = submit_new_raffle_campaign(new_title, new_desc, new_date, new_prizes)
+                    busy = false
+
+                    if not res["ok"] do
+                      feedback_tone = "danger"
+                      feedback = res["error"] || "Could not create campaign."
+                    else
+                      new_title = ""
+                      new_desc = ""
+                      feedback_tone = "success"
+                      feedback = "New raffle campaign created!"
+                      data = fetch_raffles_refresh()
+                    end
+                  end}
+                >
+                  <div class="field">
+                    <label for="nc-title">Campaign Title</label>
+                    <input id="nc-title" value={new_title} onInput={fn evt -> new_title = evt.target.value end} required placeholder="Q1 Coop Bonanza" />
+                  </div>
+                  <div class="field">
+                    <label for="nc-date">Draw Date</label>
+                    <input id="nc-date" type="date" value={new_date} onInput={fn evt -> new_date = evt.target.value end} required />
+                  </div>
+                  <div class="field full">
+                    <label for="nc-desc">Eligibility Rule</label>
+                    <input id="nc-desc" value={new_desc} onInput={fn evt -> new_desc = evt.target.value end} placeholder="1 ticket per ₱5,000 savings deposit" />
+                  </div>
+                  <div class="field full">
+                    <label for="nc-pr">Prizes (One per line)</label>
+                    <textarea id="nc-pr" rows="3" value={new_prizes} onInput={fn evt -> new_prizes = evt.target.value end}></textarea>
+                  </div>
+                  <div class="field full">
+                    <button class="btn btn-primary" type="submit" disabled={busy}>Launch Campaign</button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          else
+            nil
+          end}
+
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Issued Ticket Drum ({length(campaign["tickets"])})</h2>
+            </div>
+            <div class="table-wrap" style={%{"max-height" => "260px", "overflow-y" => "auto"}}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Ticket #</th>
+                    <th>Member</th>
+                    <th>Qualification</th>
+                    <th>Issued</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {Enum.map(campaign["tickets"], fn tkt ->
+                    <tr key={tkt["id"]}>
+                      <td class="mono"><strong>{tkt["ticketNo"]}</strong></td>
+                      <td>{tkt["memberName"]}</td>
+                      <td>{tkt["reason"]}</td>
+                      <td class="mono">{String.slice(to_string(tkt["issuedAt"] || ""), 0, 10)}</td>
+                    </tr>
+                  end)}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      else
+        nil
+      end}
+    </div>
+  end
+end

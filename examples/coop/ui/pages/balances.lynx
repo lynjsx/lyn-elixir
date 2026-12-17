@@ -1,0 +1,262 @@
+defmodule Coop.Ui.Pages.Balances do
+  alias Coop.Ui.Actions.Auth
+  alias Coop.Ui.Data.Store
+  alias Coop.Ui.Lib.Format
+  alias Lyn.Http.Response
+  alias Lyn.Page
+
+  def StatementFilter(txns) do
+    account_filter = state("all")
+    search = state("")
+
+    q = search |> String.trim() |> String.downcase()
+
+    filtered =
+      Enum.filter(txns || [], fn txn ->
+        (account_filter == "all" or txn["accountType"] == account_filter) and
+          (q == "" or
+             String.contains?(String.downcase(to_string(txn["note"] || "")), q) or
+             String.contains?(String.downcase(to_string(txn["reference"] || "")), q) or
+             String.contains?(String.downcase(to_string(txn["txnType"] || "")), q))
+      end)
+
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Personal Statement of Account</h2>
+          <div class="card-sub">Filterable ledger across Share Capital, Regular Savings, Time Deposit, Loans, and Store</div>
+        </div>
+        <a class="btn btn-sm" href="/export/ledger.csv" data-reload>Download CSV</a>
+      </div>
+
+      <div class="form-grid" style={%{"margin-bottom" => "14px"}}>
+        <div class="field">
+          <label for="bal-acct">Account Filter</label>
+          <select id="bal-acct" value={account_filter} onChange={fn evt -> account_filter = evt.target.value end}>
+            <option value="all">All Accounts</option>
+            <option value="share_capital">Share Capital (CBU)</option>
+            <option value="regular_savings">Regular Savings</option>
+            <option value="time_deposit">Time Deposit</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="bal-search">Search Reference / Note</label>
+          <input id="bal-search" value={search} onInput={fn evt -> search = evt.target.value end} placeholder="Filter by reference, loan #, or note..." />
+        </div>
+      </div>
+
+      {if length(filtered) == 0 do
+        <div class="empty-state">No matching ledger entries found.</div>
+      else
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Reference</th>
+                <th>Account</th>
+                <th>Type</th>
+                <th>Details</th>
+                <th class="num">Amount</th>
+                <th class="num">Balance After</th>
+              </tr>
+            </thead>
+            <tbody>
+              {Enum.map(filtered, fn txn ->
+                <tr key={txn["id"]}>
+                  <td class="mono">{String.slice(to_string(txn["createdAt"] || ""), 0, 10)}</td>
+                  <td class="mono">{txn["reference"]}</td>
+                  <td><span class="badge">{txn["accountType"]}</span></td>
+                  <td>{txn["txnType"]}</td>
+                  <td>{txn["note"]}</td>
+                  <td class="num">
+                    ₱{case number_format(txn["amount"], 3) do
+                      fv ->
+                        cond do
+                          String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                          String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                          String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                          true -> fv
+                        end
+                    end}
+                  </td>
+                  <td class="num">
+                    <strong>
+                      ₱{case number_format(txn["balanceAfter"], 3) do
+                        fv ->
+                          cond do
+                            String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                            String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                            String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                            true -> fv
+                          end
+                      end}
+                    </strong>
+                  </td>
+                </tr>
+              end)}
+            </tbody>
+          </table>
+        </div>
+      end}
+    </div>
+  end
+
+  def Balances do
+    m = Auth.page_member()
+    view = Store.get_member_balance_view(m["id"]) || Page.redirect("/login")
+    member = view["member"]
+    sheet = Store.get_coop_balance_sheet()
+    can_see_coop_sheet = m["isEmployee"] or m["isDirector"]
+
+    <Shell
+      title="Balance View"
+      subtitle="Member Equity, Loan Obligations, Co-Maker Liability & Cooperative Balance Sheet"
+      active_path="/balances"
+      member={member}
+      badges={Auth.member_badges(m["id"])}
+    >
+      <div class="grid grid-4">
+        <div class="stat-card">
+          <span class="stat-label">Share Capital (CBU)</span>
+          <span class="stat-value">₱{Format.fmt(member["shareCapital"])}</span>
+          <span class="stat-note">Minimum ₱1,000 locked equity</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Regular + Time Savings</span>
+          <span class="stat-value">₱{Format.fmt(member["regularSavings"] + member["timeDeposit"])}</span>
+          <span class="stat-note">Reg ₱{Format.fmt(member["regularSavings"])} · TD ₱{Format.fmt(member["timeDeposit"])}</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Outstanding Loans</span>
+          <span class="stat-value">₱{Format.fmt(view["totalLoanBalance"])}</span>
+          <span class="stat-note">{length(view["activeLoans"])} active/approved loan(s)</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Net Equity Position</span>
+          <span class="stat-value">₱{Format.fmt(view["netEquity"])}</span>
+          <span class="stat-note">Co-maker contingent: ₱{Format.fmt(view["coMakerLiability"])}</span>
+        </div>
+      </div>
+
+      {if length(view["activeLoans"]) > 0 do
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Active Loan Obligations</h2>
+            <a class="btn btn-sm" href="/loans">Manage Repayments</a>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Loan #</th>
+                  <th>Product</th>
+                  <th>Status</th>
+                  <th class="num">Principal</th>
+                  <th class="num">Monthly Due</th>
+                  <th class="num">Remaining Payable</th>
+                </tr>
+              </thead>
+              <tbody>
+                {Enum.map(view["activeLoans"], fn loan ->
+                  <tr key={loan["id"]}>
+                    <td class="mono">{loan["loanNumber"]}</td>
+                    <td>{loan["configName"]}</td>
+                    <td><span class="badge badge-info">{loan["status"]}</span></td>
+                    <td class="num">₱{Format.fmt(loan["principal"])}</td>
+                    <td class="num">₱{Format.fmt(loan["monthlyPayment"])}</td>
+                    <td class="num"><strong>₱{Format.fmt(loan["remainingBalance"])}</strong></td>
+                  </tr>
+                end)}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      else
+        nil
+      end}
+
+      <StatementFilter txns={view["transactions"]} />
+
+      {if can_see_coop_sheet do
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Cooperative Balance Sheet &amp; Treasury View</h2>
+              <div class="card-sub">
+                Visible to Employees and Board of Directors ({sheet["activeMemberCount"]} active members, {sheet["activeLoanCount"]} active loans)
+              </div>
+            </div>
+            <span class="badge badge-primary">Net Surplus: ₱{Format.fmt(sheet["netSurplus"])}</span>
+          </div>
+          <div class="grid grid-3">
+            <div class="card" style={%{"background" => "var(--surface-alt)"}}>
+              <h3 class="card-title" style={%{"margin-bottom" => "10px"}}>Assets</h3>
+              <table>
+                <tbody>
+                  <tr><td>Treasury Cash on Hand</td><td class="num">₱{Format.fmt(sheet["cashOnHand"])}</td></tr>
+                  <tr><td>Petty Cash Fund</td><td class="num">₱{Format.fmt(sheet["pettyCashBalance"])}</td></tr>
+                  <tr><td>Loans Receivable</td><td class="num">₱{Format.fmt(sheet["loansReceivable"])}</td></tr>
+                  <tr><td>Coop Mart Inventory</td><td class="num">₱{Format.fmt(sheet["storeInventoryValue"])}</td></tr>
+                  <tr><td><strong>Total Assets</strong></td><td class="num"><strong>₱{Format.fmt(sheet["totalAssets"])}</strong></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="card" style={%{"background" => "var(--surface-alt)"}}>
+              <h3 class="card-title" style={%{"margin-bottom" => "10px"}}>Member Liabilities &amp; Capital</h3>
+              <table>
+                <tbody>
+                  <tr><td>Member Share Capital</td><td class="num">₱{Format.fmt(sheet["memberShareCapital"])}</td></tr>
+                  <tr><td>Regular Savings Deposits</td><td class="num">₱{Format.fmt(sheet["memberRegularSavings"])}</td></tr>
+                  <tr><td>Time Deposits</td><td class="num">₱{Format.fmt(sheet["memberTimeDeposits"])}</td></tr>
+                  <tr><td><strong>Total Member Equity/Liab.</strong></td><td class="num"><strong>₱{Format.fmt(sheet["totalLiabilities"])}</strong></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="card" style={%{"background" => "var(--surface-alt)"}}>
+              <h3 class="card-title" style={%{"margin-bottom" => "10px"}}>Income &amp; Expenses</h3>
+              <table>
+                <tbody>
+                  <tr><td>Loan Interest Earned</td><td class="num">₱{Format.fmt(sheet["interestEarned"])}</td></tr>
+                  <tr><td>Processing Fees</td><td class="num">₱{Format.fmt(sheet["feesEarned"])}</td></tr>
+                  <tr><td>Coop Mart Revenue</td><td class="num">₱{Format.fmt(sheet["storeRevenue"])}</td></tr>
+                  <tr><td>Petty Cash Disbursed</td><td class="num">-₱{Format.fmt(sheet["pettyCashSpent"])}</td></tr>
+                  <tr><td>Dividends &amp; Interest Paid</td><td class="num">-₱{Format.fmt(sheet["dividendsPaid"])}</td></tr>
+                  <tr><td><strong>Net Operating Surplus</strong></td><td class="num"><strong>₱{Format.fmt(sheet["netSurplus"])}</strong></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      else
+        nil
+      end}
+    </Shell>
+  end
+
+  @route "/export/ledger.csv"
+  def export_ledger_csv do
+    case Auth.current_member() do
+      nil ->
+        Response.new(302, %{"Location" => "/login"}, "")
+
+      m ->
+        header = "id,date,reference,account,type,amount,balance_after,note\n"
+
+        rows =
+          Store.get_member_ledger_rows(m["id"])
+          |> Enum.map_join("", fn r ->
+            note = String.replace(to_string(r["note"] || ""), "\"", "\"\"")
+            "#{r["id"]},#{r["createdAt"]},#{r["reference"]},#{r["accountType"]},#{r["txnType"]},#{ledger_csv_number(r["amount"])},#{ledger_csv_number(r["balanceAfter"])},\"#{note}\"\n"
+          end)
+
+        Response.new(200, %{"Content-Type" => "text/csv; charset=utf-8", "Cache-Control" => "no-store"}, header <> rows)
+    end
+  end
+
+  defp ledger_csv_number(n) when is_float(n) do
+    if Float.floor(n) == n and abs(n) < 1.0e15, do: Integer.to_string(trunc(n)), else: Float.to_string(n)
+  end
+
+  defp ledger_csv_number(n), do: to_string(n)
+end

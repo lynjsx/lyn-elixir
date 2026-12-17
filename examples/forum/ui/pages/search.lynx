@@ -1,0 +1,101 @@
+defmodule Forum.Ui.Pages.Search do
+  alias Lyn.Page
+  alias Forum.App.{Auth, Forum, Search}
+
+  def Search(q :: string \\ "", sort :: string \\ "relevance", page :: integer \\ 1, category :: string \\ "") do
+    viewer = Auth.current_user()
+    q = String.trim(to_string(q))
+    cat = String.trim(to_string(category))
+    sort = if sort in ["relevance", "new", "top"], do: sort, else: "relevance"
+    page = max(1, page)
+
+    res =
+      if q == "" and cat == "" do
+        nil
+      else
+        Search.search_forum(q, Forum.visible_category_ids(viewer), sort, page, 15, cat)
+      end
+
+    cats = Forum.category_tree(viewer)
+    Page.title(if(q != "", do: "“#{q}” · ", else: "") <> "Search · Agora")
+    base = "/search?q=" <> URI.encode_www_form(q) <> if(cat != "", do: "&category=" <> URI.encode_www_form(cat), else: "")
+    p = if res != nil, do: res["parsed"], else: nil
+
+    <div class="content-narrow search-page">
+      <form class="search-hero" action="/search" method="get">
+        <label class="sr-only" for="q">Search</label>
+        <input id="q" class="input input-lg" name="q" value={q} placeholder="Search threads and posts" autofocus />
+        <select class="input" name="category" aria-label="Category" value={cat}>
+          <option value="">All categories</option>
+          {Enum.map(cats, fn c ->
+            <option value={c["slug"]} selected={cat == c["slug"]}>{c["name"]}</option>
+          end)}
+        </select>
+        <button class="btn btn-primary" type="submit">Search</button>
+      </form>
+      <details class="search-help">
+        <summary>Search tips</summary>
+        <table class="help-table">
+          <tbody>
+            <tr><td><code>sqlite index</code></td><td>posts with both words (stemmed: “indexes” matches)</td></tr>
+            <tr><td><code>"partial index"</code></td><td>the exact phrase</td></tr>
+            <tr><td><code>docker -compose</code></td><td>without a word</td></tr>
+            <tr><td><code>postgr*</code></td><td>words starting with</td></tr>
+            <tr><td><code>author:tomas</code> <code>tag:css</code> <code>in:frontend</code></td><td>by person, tag, category</td></tr>
+            <tr><td><code>is:solved</code> <code>is:unsolved</code> <code>is:unanswered</code> <code>is:thread</code></td><td>by state; is:thread searches opening posts only</td></tr>
+            <tr><td><code>after:2026-11-01</code></td><td>posted since a date</td></tr>
+          </tbody>
+        </table>
+      </details>
+
+      {if res != nil do
+        <>
+          <div class="search-summary">
+            <span>
+              <strong>{res["total"]}</strong> {if res["total"] == 1, do: "result", else: "results"}{" "}
+              <span class="muted">in {res["tookMs"]} ms</span>
+            </span>
+            {if p["author"] != "", do: <span class="chip">by @{p["author"]}</span>, else: nil}
+            {if p["tag"] != "", do: <span class="chip">#{p["tag"]}</span>, else: nil}
+            {if p["category"] != "", do: <span class="chip">in {p["category"]}</span>, else: nil}
+            {Enum.map(p["is"], fn i -> <span class="chip">is:{i}</span> end)}
+            <nav class="tabs small" aria-label="Sort results">
+              {Enum.map([{"relevance", "Best match"}, {"new", "Newest"}, {"top", "Top"}], fn {sk, slabel} ->
+                <a class={["tab", if(sort == sk, do: "on")]} href={base <> "&sort=" <> sk}>{slabel}</a>
+              end)}
+            </nav>
+          </div>
+          {if res["results"] == [] do
+            <EmptyState title="Nothing found" text="Try fewer words, a prefix like cach*, or remove a filter." />
+          else
+            <ol class="results">
+              {Enum.map(res["results"], fn r ->
+                <li class="result">
+                  <a class="result-title" href={"/p/" <> Integer.to_string(r["postId"])}>
+                    {raw_html(r["titleHtml"])}
+                    {if r["number"] > 1, do: <span class="muted"> · reply #{r["number"]}</span>, else: nil}
+                  </a>
+                  <p class="result-snippet">{raw_html(r["snippetHtml"])}</p>
+                  <div class="result-meta">
+                    <CategoryChip category={r["category"]} />
+                    <span><Avatar name={r["author"]["name"]} hue={r["author"]["hue"]} size="xs" /> {r["author"]["name"]}</span>
+                    <When ts={r["createdAt"]} />
+                    <span>{r["score"]} votes</span>
+                    {cond do
+                      r["isSolution"] -> <span class="solved-badge">✓ accepted answer</span>
+                      r["solved"] -> <span class="muted">thread solved</span>
+                      true -> nil
+                    end}
+                  </div>
+                </li>
+              end)}
+            </ol>
+          end}
+          <Pagination page={page} pages={max(1, ceil(res["total"] / 15))} base={base <> "&sort=" <> sort} />
+        </>
+      else
+        <EmptyState title="Search Agora" text="Type a few words. Operators like author:, tag:, is:solved narrow it down." />
+      end}
+    </div>
+  end
+end

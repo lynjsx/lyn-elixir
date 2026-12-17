@@ -1,0 +1,596 @@
+defmodule Lyn.Auth do
+  @moduledoc """
+  Full-stack authentication facade (H-03, H-11, H-13, H-15, H-16, H-17):
+  - PBKDF2-HMAC-SHA256 (600,000 iterations) via native Erlang `:crypto.pbkdf2_hmac/5`,
+    bounded iteration verification, constant-time compare, timing-safe dummy hash on unknown users,
+    and transparent rehash-on-login.
+  - Session auth + impersonation + custom gates delegating to `Lyn.Permissions`.
+  - Compact 2-part HMAC-SHA256 stateless tokens with `typ`, `aud`, `exp`, `nbf`, `iat`, `iatu`, `jti`,
+    30s clock leeway, and per-token / per-user revocation store.
+  """
+
+  alias Lyn.Auth.{FileTokenRevocations, Session}
+  alias Lyn.Config.Env
+  alias Lyn.Db
+  alias Lyn.Db.Query
+  alias Lyn.Runtime.RpcError
+  alias Lyn.State
+
+  @ns :auth
+  @token_generic "token"
+  @token_access "access"
+  @token_service "service"
+  @clock_leeway 30
+
+  @pbkdf2_iterations 600_000
+  @pbkdf2_min_iter 100_000
+  @pbkdf2_max_iter 2_000_000
+  @pbkdf2_key_len 32
+
+  def token_generic, do: @token_generic
+  def token_access, do: @token_access
+  def token_service, do: @token_service
+  def clock_leeway, do: @clock_leeway
+
+  def configure(opts \\ []) do
+    Enum.each(opts, fn {k, v} ->
+      State.put_global(@ns, k, v)
+    end)
+
+    :ok
+  end
+
+  def table_name, do: State.get_global(@ns, :table, "users")
+  def id_column, do: State.get_global(@ns, :id_column, "id")
+  def password_column, do: State.get_global(@ns, :password_column, "password")
+  def login_redirect, do: State.get_global(@ns, :login_redirect, "/login")
+
+  # --- Password Hashing (H-15, H-16)
+  @doc "Hashes a password with PBKDF2-HMAC-SHA256 (600,000 iterations, 16-byte CSPRNG salt)."
+  def hash(password, opts \\ []) when is_binary(password) do
+    iters = Keyword.get(opts, :iterations, State.get_global(@ns, :pbkdf2_iterations, @pbkdf2_iterations))
+    salt = :crypto.strong_rand_bytes(16)
+    dk = :crypto.pbkdf2_hmac(:sha256, password, salt, iters, @pbkdf2_key_len)
+    "$lyn-pbkdf2-sha256$#{iters}$#{Base.url_encode64(salt, padding: false)}$#{Base.url_encode64(dk, padding: false)}"
+  end
+
+  @doc "Verifies a password against a stored PBKDF2 hash in constant time with bounded iteration check."
+  def verify(password, stored_hash) when is_binary(password) and is_binary(stored_hash) do
+    case String.split(stored_hash, "$", trim: true) do
+      ["lyn-pbkdf2-sha256", iter_str, salt_b64, dk_b64] ->
+        with {iters, ""} <- Integer.parse(iter_str),
+             true <- iters >= @pbkdf2_min_iter and iters <= @pbkdf2_max_iter,
+             {:ok, salt} <- Base.url_decode64(salt_b64, padding: false),
+             {:ok, expected} <- Base.url_decode64(dk_b64, padding: false),
+             true <- byte_size(expected) == @pbkdf2_key_len do
+          computed = :crypto.pbkdf2_hmac(:sha256, password, salt, iters, @pbkdf2_key_len)
+          :crypto.hash_equals(computed, expected)
+        else
+          _ -> false
+        end
+
+      _ ->
+        false
+    end
+  end
+
+  def verify(_, _), do: false
+
+  def needs_rehash?(stored_hash) when is_binary(stored_hash) do
+    target = State.get_global(@ns, :pbkdf2_iterations, @pbkdf2_iterations)
+
+    case String.split(stored_hash, "$", trim: true) do
+      ["lyn-pbkdf2-sha256", iter_str, _, _] ->
+        case Integer.parse(iter_str) do
+          {^target, ""} -> false
+          _ -> true
+        end
+
+      _ ->
+        true
+    end
+  end
+
+  def needs_rehash?(_), do: true
+
+  defp dummy_hash do
+    case State.get_global(@ns, :dummy_hash) do
+      nil ->
+        h = hash(:crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower))
+        State.put_global(@ns, :dummy_hash, h)
+        h
+
+      h ->
+        h
+    end
+  end
+
+  @doc """
+  Attempts credential login against the configured `users` table with timing-safe dummy hash
+  for unknown accounts and transparent rehash-on-login.
+  """
+  def attempt(credentials) when is_map(credentials) do
+    pw_col = password_column()
+    creds = Map.new(credentials, fn {k, v} -> {to_string(k), v} end)
+    password = Map.get(creds, pw_col)
+    criteria = Map.delete(creds, pw_col)
+
+    if not is_binary(password) or password == "" or map_size(criteria) == 0 do
+      false
+    else
+      q =
+        Enum.reduce(criteria, Db.table(table_name()), fn {k, v}, acc ->
+          Query.where(acc, k, v)
+        end)
+
+      row = Query.first(q)
+
+      case row do
+        %{^pw_col => stored} when is_binary(stored) and stored != "" ->
+          if verify(password, stored) do
+            if needs_rehash?(stored) do
+              try do
+                Db.table(table_name())
+                |> Query.where(id_column(), Map.get(row, id_column()))
+                |> Query.update(%{pw_col => hash(password)})
+              rescue
+                _ -> :ok
+              end
+            end
+
+            login(row)
+            true
+          else
+            false
+          end
+
+        _ ->
+          _ = verify(password, dummy_hash())
+          false
+      end
+    end
+  end
+
+  def login(user) when is_map(user) do
+    clean = strip_password(user)
+    uid = Map.get(clean, id_column()) || Map.get(clean, "id")
+    Session.regenerate()
+    Session.put("_lyn_auth_id", uid)
+    State.pput(:lyn_auth_user, clean)
+    State.pput(:lyn_auth_user_loaded, true)
+    if Code.ensure_loaded?(Lyn.Permissions), do: Lyn.Permissions.clear_cache()
+    clean
+  end
+
+  def logout do
+    if jti = State.pget(:lyn_auth_stateless_jti) do
+      {id_val, exp} = jti
+      revoke_token(id_val, exp)
+      State.pdelete(:lyn_auth_stateless_jti)
+    end
+
+    if cookie_name = State.pget(:lyn_auth_stateless_cookie) do
+      Session.queue_cookie(
+        Session.format_cookie(cookie_name, "", max_age: 0, http_only: true, same_site: "Lax", secure: Session.is_secure?())
+      )
+
+      State.pdelete(:lyn_auth_stateless_cookie)
+    end
+
+    State.pdelete(:lyn_auth_user)
+    State.pdelete(:lyn_auth_user_loaded)
+    State.pdelete(:lyn_auth_propagated)
+    Session.invalidate()
+    if Code.ensure_loaded?(Lyn.Permissions), do: Lyn.Permissions.clear_cache()
+    :ok
+  end
+
+  def set_propagated_user(user) do
+    if is_nil(user) do
+      State.pdelete(:lyn_auth_propagated)
+    else
+      State.pput(:lyn_auth_propagated, strip_password(user))
+    end
+
+    :ok
+  end
+
+  def user do
+    cond do
+      prop = State.pget(:lyn_auth_propagated) ->
+        prop
+
+      State.pget(:lyn_auth_user_loaded, false) ->
+        State.pget(:lyn_auth_user)
+
+      true ->
+        resolved = resolve_current_user()
+        clean = if is_map(resolved), do: strip_password(resolved), else: nil
+        State.pput(:lyn_auth_user, clean)
+        State.pput(:lyn_auth_user_loaded, true)
+        clean
+    end
+  end
+
+  defp resolve_current_user do
+    cond do
+      resolver = State.get_global(@ns, :current_user_resolver) ->
+        resolver.()
+
+      uid = Session.get("_lyn_auth_id") ->
+        cond do
+          user_res = State.get_global(@ns, :user_resolver) ->
+            user_res.(uid)
+
+          Db.has_connection?() ->
+            try do
+              Db.table(table_name()) |> Query.find(uid, id_column())
+            rescue
+              _ -> %{id_column() => uid}
+            end
+
+          true ->
+            %{id_column() => uid}
+        end
+
+      true ->
+        nil
+    end
+  end
+
+  def check?, do: user() != nil
+  def guest?, do: not check?()
+
+  def id do
+    case user() do
+      %{} = u -> Map.get(u, id_column()) || Map.get(u, "id") || Map.get(u, "sub")
+      _ -> nil
+    end
+  end
+
+  def clear_cache do
+    State.pdelete(:lyn_auth_user)
+    State.pdelete(:lyn_auth_user_loaded)
+    :ok
+  end
+
+  # --- Gates & Authorization (H-13)
+  def define_gate(ability, callback) when is_function(callback) do
+    gates = State.get_global(@ns, :gates, %{})
+    State.put_global(@ns, :gates, Map.put(gates, to_string(ability), callback))
+  end
+
+  def can?(ability, args \\ []) do
+    case user() do
+      nil ->
+        false
+
+      u ->
+        ab = to_string(ability)
+        gates = State.get_global(@ns, :gates, %{})
+
+        case Map.get(gates, ab) do
+          cb when is_function(cb) ->
+            res =
+              case :erlang.fun_info(cb, :arity) do
+                {:arity, 1} -> cb.(u)
+                {:arity, 2} -> cb.(u, List.first(args))
+                _ -> apply(cb, [u | args])
+              end
+
+            res === true
+
+          nil ->
+            if args == [] and Code.ensure_loaded?(Lyn.Permissions) do
+              Lyn.Permissions.allowed?(ab, u)
+            else
+              false
+            end
+        end
+    end
+  end
+
+  def authorize!(ability \\ nil, args \\ []) do
+    if guest?() do
+      raise RpcError.new("Unauthenticated", 401)
+    end
+
+    if ability != nil and not can?(ability, args) do
+      raise RpcError.new("Forbidden", 403)
+    end
+
+    :ok
+  end
+
+  # --- Stateless HMAC-SHA256 Tokens (H-03, H-16, H-17)
+  def issue_token(payload, opts \\ []) when is_map(payload) do
+    ttl = max(1, Keyword.get(opts, :ttl, 3600))
+    secret = resolve_secret!(Keyword.get(opts, :secret))
+    type = Keyword.get(opts, :type, @token_generic) |> to_string()
+    audience = Keyword.get(opts, :audience)
+
+    now_sec = System.system_time(:second)
+    now_us = System.system_time(:microsecond)
+
+    str_payload = Map.new(payload, fn {k, v} -> {to_string(k), v} end)
+    iat = Map.get(str_payload, "iat", now_sec)
+
+    iatu =
+      cond do
+        Map.has_key?(str_payload, "iatu") -> str_payload["iatu"]
+        Map.has_key?(str_payload, "iat") -> iat * 1_000_000
+        true -> now_us
+      end
+
+    claims =
+      str_payload
+      |> Map.put_new("iat", iat)
+      |> Map.put("iatu", iatu)
+      |> Map.put_new("exp", iat + ttl)
+      |> Map.put_new("jti", :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower))
+      |> Map.put("typ", type)
+
+    claims =
+      if audience != nil do
+        Map.put(claims, "aud", to_string(audience))
+      else
+        Map.delete(claims, "aud")
+      end
+
+    b64_payload = JSON.encode!(claims) |> Base.url_encode64(padding: false)
+    sig = :crypto.mac(:hmac, :sha256, secret, b64_payload) |> Base.url_encode64(padding: false)
+    "#{b64_payload}.#{sig}"
+  end
+
+  def verify_token(token, opts \\ [])
+
+  def verify_token(token, opts) when is_binary(token) do
+    secret = resolve_secret!(Keyword.get(opts, :secret))
+    expected_type = Keyword.get(opts, :type, @token_generic) |> to_string()
+    expected_aud = Keyword.get(opts, :audience)
+    leeway = Keyword.get(opts, :leeway, @clock_leeway)
+    check_revoked = Keyword.get(opts, :check_revoked, true)
+
+    with [b64_payload, b64_sig] <- String.split(token, "."),
+         {:ok, sig_bytes} <- Base.url_decode64(b64_sig, padding: false),
+         expected_sig = :crypto.mac(:hmac, :sha256, secret, b64_payload),
+         true <- byte_size(sig_bytes) == byte_size(expected_sig) and :crypto.hash_equals(sig_bytes, expected_sig),
+         {:ok, json_bytes} <- Base.url_decode64(b64_payload, padding: false),
+         {:ok, data} when is_map(data) <- JSON.decode(json_bytes),
+         true <- claims_valid?(data, expected_type, expected_aud, leeway),
+         false <- check_revoked and revoked?(data, secret) do
+      data
+    else
+      _ -> nil
+    end
+  end
+
+  def verify_token(_, _), do: nil
+
+  defp claims_valid?(data, expected_type, expected_aud, leeway) do
+    now = System.system_time(:second)
+    exp = Map.get(data, "exp")
+    nbf = Map.get(data, "nbf")
+    iat = Map.get(data, "iat")
+
+    typ_ok? = Map.get(data, "typ") === expected_type
+
+    aud_ok? =
+      case expected_aud do
+        nil -> not Map.has_key?(data, "aud")
+        aud -> Map.get(data, "aud") === to_string(aud)
+      end
+
+    exp_ok? = is_integer(exp) and exp + leeway >= now
+    nbf_ok? = is_nil(nbf) or (is_integer(nbf) and nbf - leeway <= now)
+    iat_ok? = is_nil(iat) or (is_integer(iat) and iat - leeway <= now)
+
+    typ_ok? and aud_ok? and exp_ok? and nbf_ok? and iat_ok?
+  end
+
+  def use_stateless_token(opts \\ []) do
+    cookie_name = Keyword.get(opts, :cookie_name, "lyn_token")
+    secret = Keyword.get(opts, :secret)
+
+    State.put_global(@ns, :current_user_resolver, fn ->
+      req = State.pget(:lyn_req_current)
+
+      token =
+        cond do
+          req && is_binary(Map.get(req.cookies, cookie_name)) ->
+            State.pput(:lyn_auth_stateless_cookie, cookie_name)
+            Map.get(req.cookies, cookie_name)
+
+          req ->
+            Lyn.Http.Request.bearer_token(req)
+
+          true ->
+            nil
+        end
+
+      case token do
+        nil ->
+          nil
+
+        tok ->
+          case verify_token(tok, secret: secret, type: @token_access, check_revoked: true) do
+            nil ->
+              nil
+
+            claims ->
+              if jti = claims["jti"] do
+                State.pput(:lyn_auth_stateless_jti, {jti, claims["exp"] || System.system_time(:second) + 60})
+              end
+
+              claims
+          end
+      end
+    end)
+
+    :ok
+  end
+
+  # --- Token Revocations
+  def use_revocation_store(store) do
+    State.put_global(@ns, :revocation_store, store)
+    :ok
+  end
+
+  def revoke_token(jti, expires_at, secret \\ nil) when is_binary(jti) and is_integer(expires_at) do
+    now = System.system_time(:second)
+    until_ts = expires_at + @clock_leeway
+
+    if until_ts >= now do
+      store_revocation(resolve_revocation_store(secret), "jti:#{jti}", 1, until_ts)
+    end
+
+    :ok
+  end
+
+  def revoke_user_tokens(user_id, longest_ttl \\ 7 * 86_400, secret \\ nil) do
+    now_s = System.system_time(:second)
+    now_us = System.system_time(:microsecond)
+    until_ts = now_s + max(1, trunc(longest_ttl)) + @clock_leeway
+    store_revocation(resolve_revocation_store(secret), "sub:#{user_id}", now_us, until_ts)
+    :ok
+  end
+
+  defp revoked?(claims, secret) do
+    store = resolve_revocation_store(secret)
+    jti = Map.get(claims, "jti")
+    sub = Map.get(claims, "sub") || Map.get(claims, id_column())
+
+    jti_revoked? = is_binary(jti) and get_revocation(store, "jti:#{jti}") != nil
+
+    sub_revoked? =
+      if sub != nil do
+        case get_revocation(store, "sub:#{sub}") do
+          nil ->
+            false
+
+          cutoff_us when is_integer(cutoff_us) ->
+            issued_us =
+              cond do
+                is_integer(claims["iatu"]) -> claims["iatu"]
+                is_integer(claims["iat"]) -> claims["iat"] * 1_000_000
+                true -> nil
+              end
+
+            is_nil(issued_us) or cutoff_us > issued_us
+        end
+      else
+        false
+      end
+
+    jti_revoked? or sub_revoked?
+  end
+
+  defp resolve_revocation_store(secret) do
+    case State.get_global(@ns, :revocation_store) do
+      nil ->
+        sec = secret || State.get_global(@ns, :secret) || Env.raw("APP_KEY") || "default"
+        sub = :crypto.hash(:sha256, sec) |> Base.encode16(case: :lower) |> binary_part(0, 16)
+        dir = Path.join([System.tmp_dir!(), "lyn-token-revocations", sub])
+        FileTokenRevocations.new(dir)
+
+      store ->
+        store
+    end
+  end
+
+  defp store_revocation(%FileTokenRevocations{} = s, k, v, until_ts), do: FileTokenRevocations.put(s, k, v, until_ts)
+  defp store_revocation(:memory, k, v, until_ts), do: :ets.insert(State.revocations_table(), {k, v, until_ts})
+  defp store_revocation(mod, k, v, until_ts) when is_atom(mod), do: mod.put(k, v, until_ts)
+
+  defp get_revocation(%FileTokenRevocations{} = s, k), do: FileTokenRevocations.get(s, k)
+  defp get_revocation(:memory, k) do
+    now = System.system_time(:second)
+    case :ets.lookup(State.revocations_table(), k) do
+      [{^k, v, until_ts}] when until_ts >= now -> v
+      [{^k, _, _}] -> :ets.delete(State.revocations_table(), k); nil
+      [] -> nil
+    end
+  end
+  defp get_revocation(mod, k) when is_atom(mod), do: mod.get(k)
+
+  # --- Impersonation (Studio Dev Tool)
+  def impersonate(target_user) when is_map(target_user) do
+    if not impersonating?() do
+      orig = id()
+      Session.put("_lyn_impersonator_id", orig)
+      Session.put("_lyn_impersonating", true)
+    end
+
+    login(target_user)
+  end
+
+  def stop_impersonating do
+    if impersonating?() do
+      orig = Session.get("_lyn_impersonator_id")
+      Session.forget("_lyn_impersonator_id")
+      Session.forget("_lyn_impersonating")
+
+      if orig != nil do
+        user_row =
+          if Db.has_connection?() do
+            try do
+              Db.table(table_name()) |> Query.find(orig, id_column())
+            rescue
+              _ -> %{id_column() => orig}
+            end
+          else
+            %{id_column() => orig}
+          end
+
+        login(user_row || %{id_column() => orig})
+      else
+        logout()
+      end
+    end
+
+    :ok
+  end
+
+  def impersonating?, do: Session.get("_lyn_impersonating") === true
+  def impersonator_id, do: Session.get("_lyn_impersonator_id")
+
+  def impersonatable_accounts(limit \\ 50) do
+    case State.get_global(@ns, :impersonatable_accounts) do
+      fun when is_function(fun, 1) ->
+        fun.(limit) |> Enum.map(&strip_password/1)
+
+      _ ->
+        if Db.has_connection?() and Lyn.Db.Schema.has_table?(table_name()) do
+          Db.table(table_name())
+          |> Query.limit(limit)
+          |> Query.get()
+          |> Enum.map(&strip_password/1)
+        else
+          []
+        end
+    end
+  end
+
+  def strip_password(user) when is_map(user) do
+    pw_col = password_column()
+
+    user
+    |> Map.new(fn {k, v} -> {to_string(k), v} end)
+    |> Map.drop([pw_col, "password", "password_hash", "passwd"])
+  end
+
+  defp resolve_secret!(override) do
+    sec = override || State.get_global(@ns, :secret) || Env.raw("APP_KEY")
+    Env.check_secret!(sec || "", "The token signing secret (APP_KEY)")
+  end
+
+  def reset do
+    State.clear_global(@ns)
+    State.pdelete(:lyn_auth_user)
+    State.pdelete(:lyn_auth_user_loaded)
+    State.pdelete(:lyn_auth_propagated)
+    State.pdelete(:lyn_auth_stateless_jti)
+    State.pdelete(:lyn_auth_stateless_cookie)
+    :ok
+  end
+end

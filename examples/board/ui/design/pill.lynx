@@ -1,0 +1,3 @@
+def Pill(text :: string, tone :: string \\ "plain") do
+  <span class={"pill #{tone}"}>{text}</span>
+end

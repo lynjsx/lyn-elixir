@@ -1,0 +1,167 @@
+defmodule Forum.Ui.Pages.Profile do
+  alias Lyn.Page
+  alias Forum.App.{Auth, Db, Format, Forum, Users}
+
+  @route "/u/{username}"
+  def Profile(username :: string, tab :: string \\ "activity") do
+    viewer = Auth.current_user()
+    row = Users.user_by_name(username) || Page.not_found()
+    u = Users.public_user(row)
+    is_me = viewer != nil and Format.to_int(viewer["id"]) == u["id"]
+    tab = if tab in ["activity", "threads", "top", "badges", "reputation"], do: tab, else: "activity"
+    badges = Users.user_badges(u["id"])
+    series = Users.reputation_series(u["id"], 60)
+    Page.title("#{u["name"]} (@#{u["username"]}) · Agora")
+
+    tabs = [
+      {"activity", "Activity"},
+      {"threads", "Threads"},
+      {"top", "Top posts"},
+      {"badges", "Badges (#{length(badges)})"},
+      {"reputation", "Reputation"}
+    ]
+
+    base = "/u/" <> String.downcase(u["username"])
+
+    <div class="content-wide profile">
+      <header class="profile-head" style={%{"--h" => u["hue"]}}>
+        <Avatar name={u["name"]} hue={u["hue"]} size="xl" />
+        <div class="profile-id">
+          <h1>{u["name"]} <RoleBadge role={u["role"]} /></h1>
+          <div class="muted">
+            @{u["username"]}{if u["location"] != "", do: " · " <> u["location"], else: ""} · joined <When ts={u["createdAt"]} /> · seen <When ts={u["lastSeenAt"]} />
+          </div>
+          {if u["bio"] != "", do: <p class="profile-bio">{u["bio"]}</p>, else: nil}
+          <div class="profile-tags">
+            <TrustBadge trust={u["trust"]} />
+            {if u["suspendedUntil"] > Db.now(), do: <span class="suspended-tag">suspended</span>, else: nil}
+          </div>
+        </div>
+        <div class="profile-actions">
+          {if is_me, do: <a class="btn" href="/settings">Edit profile</a>, else: nil}
+          {if not is_me and viewer != nil, do: <a class="btn btn-primary" href={"/messages/new?to=" <> u["username"]}>✉ Message</a>, else: nil}
+          {if Users.staff?(viewer) and not is_me, do: <a class="btn" href={"/mod?tab=users&q=" <> u["username"]}>Moderate</a>, else: nil}
+        </div>
+      </header>
+
+      <div class="stat-row">
+        <Stat label="reputation" value={Format.short_num(u["reputation"])} />
+        <Stat label="posts" value={Format.short_num(u["postCount"])} />
+        <Stat label="threads" value={Format.short_num(u["threadCount"])} />
+        <Stat label="solutions" value={Format.short_num(u["solutionCount"])} />
+        <Stat label="badges" value={Integer.to_string(length(badges))} />
+      </div>
+
+      <div class="profile-grid">
+        <div>
+          <nav class="tabs" aria-label="Profile sections">
+            {Enum.map(tabs, fn {tk, tlabel} ->
+              <a class={["tab", if(tab == tk, do: "on")]} href={"#{base}?tab=#{tk}"}>{tlabel}</a>
+            end)}
+          </nav>
+          {case tab do
+            "threads" ->
+              <ThreadList threads={Forum.thread_feed(viewer, %{authorId: u["id"], sort: "new", pinFirst: false, perPage: 30})["threads"]} empty="No threads yet." />
+
+            "badges" ->
+              <BadgeList badges={badges} />
+
+            "reputation" ->
+              <RepHistory events={Users.reputation_history(u["id"], 40)} />
+
+            _ ->
+              <PostList posts={Forum.user_posts(u["id"], viewer, if(tab == "top", do: "top", else: "new"), 25)} />
+          end}
+        </div>
+        <aside class="sidebar">
+          <section class="side-card">
+            <h2>Reputation, last 60 days</h2>
+            <Sparkline values={series} width={320} height={90} label="reputation" />
+          </section>
+          <section class="side-card">
+            <h2>When they post <span class="muted">(UTC)</span></h2>
+            <ActivityGrid grid={Forum.posting_grid(u["id"])} />
+          </section>
+          <section class="side-card">
+            <h2>Top tags</h2>
+            <ul class="top-tags">
+              {Enum.map(Forum.user_top_tags(u["id"]), fn t ->
+                <li>
+                  <a class="tag" href={"/tag/" <> t["name"]}>#{t["name"]}</a>{" "}
+                  <span class="muted">{t["score"]} score · {t["posts"]} posts</span>
+                </li>
+              end)}
+            </ul>
+          </section>
+        </aside>
+      </div>
+    </div>
+  end
+
+  def PostList(posts) do
+    if posts == [] do
+      <EmptyState title="No posts yet" />
+    else
+      <ol class="post-list">
+        {Enum.map(posts, fn p ->
+          <li class="post-list-item">
+            <div class={["mini-score", if(p["score"] > 0, do: "pos")]}>{p["score"]}</div>
+            <div>
+              <a class="post-list-title" href={"/p/" <> Integer.to_string(p["id"])}>
+                {p["title"]}{if p["number"] > 1, do: " · #" <> Integer.to_string(p["number"]), else: ""}
+              </a>
+              {if p["isSolution"], do: <span class="solved-badge">✓ accepted</span>, else: nil}
+              <p class="muted">{p["excerpt"]}</p>
+              <div class="thread-meta"><CategoryChip category={p["category"]} /> <When ts={p["createdAt"]} /></div>
+            </div>
+          </li>
+        end)}
+      </ol>
+    end
+  end
+
+  def BadgeList(badges) do
+    <div class="badge-grid">
+      {Enum.map(badges, fn b ->
+        <div class={"badge-card tier-" <> b["tier"]}>
+          <span class="badge-icon" aria-hidden="true">{b["icon"]}</span>
+          <div>
+            <strong>{b["name"]}</strong>
+            <div class="muted small">{b["description"]}</div>
+            <div class="muted small">earned <When ts={b["awardedAt"]} /></div>
+          </div>
+        </div>
+      end)}
+    </div>
+  end
+
+  def RepHistory(events) do
+    <table class="table rep-table">
+      <thead><tr><th class="num">Change</th><th>Why</th><th>Where</th><th>When</th></tr></thead>
+      <tbody>
+        {Enum.map(events, fn e ->
+          cls = cond do
+            e["delta"] > 0 -> "num pos"
+            e["delta"] < 0 -> "num neg"
+            true -> "num muted"
+          end
+
+          cap = if e["delta"] == 0 and String.starts_with?(e["reason"], "upvote"), do: " (daily cap)", else: ""
+
+          <tr>
+            <td class={cls}>{if e["delta"] > 0, do: "+", else: ""}{e["delta"]}{cap}</td>
+            <td>{e["reason"]}</td>
+            <td>
+              {if e["postId"] != nil do
+                <a href={"/p/" <> Integer.to_string(e["postId"])}>{e["title"] || "post"}</a>
+              else
+                "—"
+              end}
+            </td>
+            <td><When ts={e["createdAt"]} /></td>
+          </tr>
+        end)}
+      </tbody>
+    </table>
+  end
+end

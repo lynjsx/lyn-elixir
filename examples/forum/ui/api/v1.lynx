@@ -1,0 +1,171 @@
+defmodule Forum.Ui.Api.V1 do
+  alias Lyn.Http.{Request, Response}
+  alias Lyn.Runtime.RpcError
+  alias Forum.App.{Auth, Format, Forum, Markdown, Search, Users}
+
+  @site_url "http://127.0.0.1:8080"
+
+  @route "/api/v1/threads"
+  def api_threads(sort :: string \\ "hot", category :: string \\ "", tag :: string \\ "", page :: integer \\ 1, perPage :: integer \\ 20) do
+    viewer = Auth.current_user()
+
+    ids =
+      if category != "" do
+        found =
+          Enum.reduce(Forum.category_tree(viewer), [], fn c, acc ->
+            cond do
+              c["slug"] == category ->
+                [c["id"] | Enum.map(c["children"], & &1["id"])]
+
+              ch = Enum.find(c["children"], &(&1["slug"] == category)) ->
+                [ch["id"]]
+
+              true ->
+                acc
+            end
+          end)
+
+        if found == [], do: raise(RpcError.new("Unknown category", 404)), else: found
+      else
+        []
+      end
+
+    p = max(1, page)
+    pp = max(1, min(100, perPage))
+    feed = Forum.thread_feed(viewer, %{sort: sort, categoryIds: ids, tag: tag, page: p, perPage: pp})
+
+    threads =
+      Enum.map(feed["threads"], fn t ->
+        t
+        |> Map.drop(["unread", "lastRead"])
+        |> Map.put("url", "/t/#{t["id"]}")
+      end)
+
+    %{
+      "threads" => threads,
+      "page" => p,
+      "pages" => feed["pages"],
+      "total" => feed["total"]
+    }
+  end
+
+  @route "/api/v1/threads/{id}"
+  def api_thread(id :: integer, page :: integer \\ 1) do
+    viewer = Auth.current_user()
+    t = Forum.thread_view(id, viewer) || raise RpcError.new("Thread not found", 404)
+    p = max(1, page)
+    posts = Forum.thread_posts(t, p, viewer)
+
+    clean_posts =
+      posts
+      |> Enum.filter(fn post -> not post["deleted"] and is_nil(post["hiddenReason"]) end)
+      |> Enum.map(fn post ->
+        %{
+          "id" => post["id"],
+          "number" => post["number"],
+          "author" => %{
+            "username" => post["author"]["username"],
+            "name" => post["author"]["name"],
+            "reputation" => post["author"]["reputation"]
+          },
+          "html" => post["html"],
+          "score" => post["score"],
+          "reactions" => Enum.map(post["reactions"], fn r -> %{"emoji" => r["emoji"], "count" => r["n"]} end),
+          "isSolution" => post["isSolution"],
+          "createdAt" => Format.format_iso8601(post["createdAt"]),
+          "editedAt" => if(post["editedAt"] != nil, do: Format.format_iso8601(post["editedAt"]), else: nil),
+          "replyTo" => if(post["replyTo"] != nil, do: post["replyTo"]["id"], else: nil)
+        }
+      end)
+
+    %{
+      "thread" => Map.drop(t, ["subscription", "lastRead", "canModerate", "isAuthor", "authorId"]),
+      "posts" => clean_posts,
+      "page" => p
+    }
+  end
+
+  @route "/api/v1/search"
+  def api_search(q :: string \\ "", sort :: string \\ "relevance", page :: integer \\ 1) do
+    res = Search.search_forum(q, Forum.visible_category_ids(Auth.current_user()), sort, max(1, page))
+
+    results =
+      Enum.map(res["results"], fn r ->
+        %{
+          "postId" => r["postId"],
+          "threadId" => r["threadId"],
+          "title" => r["titleHtml"] |> Markdown.strip_tags() |> Markdown.decode_entities(),
+          "snippet" => r["snippetHtml"] |> Markdown.strip_tags() |> Markdown.decode_entities(),
+          "url" => "/p/#{r["postId"]}",
+          "score" => r["score"],
+          "isSolution" => r["isSolution"]
+        }
+      end)
+
+    %{
+      "query" => q,
+      "total" => res["total"],
+      "tookMs" => res["tookMs"],
+      "results" => results
+    }
+  end
+
+  @route "/api/v1/users/{username}"
+  def api_user(username :: string) do
+    u = Users.user_by_name(username) || raise RpcError.new("User not found", 404)
+    badges = Users.user_badges(u["id"]) |> Enum.map(& &1["name"])
+    Users.public_user(u) |> Map.put("badges", badges)
+  end
+
+  @route "/api/v1/categories"
+  def api_categories do
+    Forum.category_tree(Auth.current_user())
+  end
+
+  @route "/api/v1/leaderboard"
+  def api_leaderboard(period :: string \\ "week") do
+    p = if period in ["week", "month", "all"], do: period, else: "week"
+    Users.leaderboard(p, 25)
+  end
+
+  @route "/feed.xml"
+  def rss_feed(tag :: string \\ "", request :: Request) do
+    feed = Forum.thread_feed(nil, %{sort: "new", tag: tag, perPage: 30, pinFirst: false})
+
+    base =
+      case Request.header(request, "host") do
+        h when is_binary(h) and h != "" -> "http://" <> h
+        _ -> @site_url
+      end
+
+    items =
+      Enum.map_join(feed["threads"], "", fn t ->
+        "<item>" <>
+          "<title>" <> Markdown.e_xml(t["title"]) <> "</title>" <>
+          "<link>" <> base <> "/t/" <> Integer.to_string(t["id"]) <> "</link>" <>
+          "<guid isPermaLink=\"true\">" <> base <> "/t/" <> Integer.to_string(t["id"]) <> "</guid>" <>
+          "<description>" <> Markdown.e_xml(Markdown.excerpt(t["excerpt"], 300)) <> "</description>" <>
+          "<category>" <> Markdown.e_xml(t["category"]["name"]) <> "</category>" <>
+          "<dc:creator>" <> Markdown.e_xml(t["author"]["name"]) <> "</dc:creator>" <>
+          "<pubDate>" <> Format.format_rss_date(t["createdAt"]) <> "</pubDate>" <>
+          "</item>"
+      end)
+
+    title_suffix = if tag != "", do: " #" <> Markdown.e_xml(tag), else: ""
+
+    xml =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" <>
+        "<rss version=\"2.0\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><channel>" <>
+        "<title>Agora" <> title_suffix <> "</title><link>" <> base <> "/</link>" <>
+        "<description>Newest threads on Agora</description>" <> items <> "</channel></rss>"
+
+    Response.new(
+      200,
+      %{
+        "Content-Type" => "application/rss+xml; charset=utf-8",
+        "Cache-Control" => "public, max-age=300"
+      },
+      xml
+    )
+  end
+end

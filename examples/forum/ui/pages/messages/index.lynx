@@ -1,0 +1,72 @@
+defmodule Forum.Ui.Pages.Messages.Index do
+  alias Lyn.Page
+  alias Forum.App.{Auth, Db, Format, Messages}
+
+  def Index do
+    user = Auth.page_user()
+    list = Messages.conversation_list(Format.to_int(user["id"]))
+    Page.title("Messages · Agora")
+
+    <div class="content-narrow">
+      <div class="page-head">
+        <h1>Messages</h1>
+        <a class="btn btn-primary btn-sm" href="/messages/new">+ New message</a>
+      </div>
+      {if list == [] do
+        <EmptyState title="No conversations yet" text="Start one from someone’s profile, or with New message." />
+      else
+        <ol class="conv-list">
+          {Enum.map(list, fn c ->
+            <li class={["conv-row", if(c["unread"] > 0, do: "unread")]}>
+              <div class="conv-avatars">
+                {Enum.map(Enum.take(c["members"], 3), fn m ->
+                  <Avatar name={m["name"]} hue={m["hue"]} size="sm" />
+                end)}
+              </div>
+              <a class="conv-main" href={"/messages/" <> Integer.to_string(c["id"])}>
+                <strong>{c["subject"]}</strong>
+                <span class="muted">with {Enum.map_join(c["members"], ", ", & &1["name"])}</span>
+                <span class="conv-preview">{c["lastAuthor"]}: {c["preview"]}</span>
+              </a>
+              <div class="conv-side">
+                <When ts={c["lastMessageAt"]} />
+                {if c["unread"] > 0, do: <span class="count-pill static">{c["unread"]}</span>, else: nil}
+              </div>
+            </li>
+          end)}
+        </ol>
+      end}
+    </div>
+  end
+
+  @route "/messages/new"
+  def NewMessage(to :: string \\ "") do
+    _ = Auth.page_user()
+    Page.title("New message · Agora")
+
+    <div class="content-narrow">
+      <div class="page-head"><h1>New message</h1></div>
+      <section class="card"><NewConversationForm to={to} /></section>
+    </div>
+  end
+
+  @route "/messages/{id}"
+  def Conversation(id :: integer) do
+    user = Auth.page_user()
+    uid = Format.to_int(user["id"])
+    c = Messages.conversation_view(id, uid) || Page.not_found()
+    Messages.mark_conversation_read(id, uid)
+    Page.title("#{c["subject"]} · Messages · Agora")
+    last_id = if c["messages"] != [], do: List.last(c["messages"])["id"], else: 0
+
+    <div class="content-narrow">
+      <nav class="crumbs"><a href="/messages">Messages</a> ›</nav>
+      <div class="page-head">
+        <h1>{c["subject"]}</h1>
+        <span class="muted">with {Enum.map_join(c["members"], ", ", & &1["name"])}</span>
+      </div>
+      <MessageHistory messages={c["messages"]} viewer_id={uid} last_read_id={c["lastReadId"]} />
+      <ChatThread conversation_id={id} last_id={last_id} viewer_id={uid} now={Db.now()} />
+    </div>
+  end
+end

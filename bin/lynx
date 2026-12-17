@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+CALLER_CWD="$(pwd)"
+
+# Ensure compiled beams and sqlite port binary exist
+if [ ! -d "$ROOT_DIR/_build/dev/lib/lyn/ebin" ] || [ ! -x "$ROOT_DIR/priv/lyn_sqlite_port" ]; then
+  (cd "$ROOT_DIR" && mix compile >/dev/null)
+fi
+
+export LYN_CALLER_CWD="$CALLER_CWD"
+export LYN_PACKAGE_ROOT="$ROOT_DIR"
+
+exec elixir \
+  -pa "$ROOT_DIR/_build/dev/lib/lyn/ebin" \
+  -e 'Application.ensure_all_started(:lyn); Lyn.Cli.Application.main(System.argv())' \
+  -- "$@"

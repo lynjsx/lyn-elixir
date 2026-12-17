@@ -1,0 +1,28 @@
+alias Site.Ui.CatalogLynx, as: Catalog
+
+@route "/products/{sku}"
+def Product(sku :: string) do
+  if sku == "tea", do: Page.redirect("/products/green-tea")
+  product = Map.get(Catalog.catalog(), sku) || Page.not_found()
+  Page.title(product["name"])
+  price_str = Catalog.money(product["price"])
+  qty = state(1)
+  cart = context("cart", %{})
+  in_cart = cart[sku] || 0
+
+  <article>
+    <h1>{product["name"]}</h1>
+    <p>{product["about"]}</p>
+    <p>
+      <button onClick={fn -> qty = max(1, qty - 1) end}>-</button>
+      {qty}
+      <button onClick={fn -> qty = qty + 1 end}>+</button>
+      {" "}
+      {price_str} each
+      {" "}
+      <button class="add" onClick={fn -> cart = Map.put(cart, sku, (cart[sku] || 0) + qty) end}>Add to cart</button>
+    </p>
+    <p class="in-cart">{if in_cart > 0, do: "#{in_cart} in your cart", else: ""}</p>
+    <p><a href="/products">Back to products</a></p>
+  </article>
+end

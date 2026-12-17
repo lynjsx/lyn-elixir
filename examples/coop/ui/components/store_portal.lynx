@@ -1,0 +1,550 @@
+defmodule Coop.Ui.Components.StorePortal do
+  alias Coop.Ui.Actions.Auth
+  alias Coop.Ui.Data.Store
+  alias Lyn.Runtime.RpcError
+
+  def submit_store_order(items :: list, payment_method :: string, fulfillment_type :: string, delivery_address :: string, loan_term_months :: float, down_payment :: float, co_maker_ids :: list) do
+    case Auth.require_active_member() do
+      nil ->
+        %{"ok" => false, "error" => "Sign in required."}
+
+      m ->
+        Store.place_store_order(m["id"], %{
+          "items" => items,
+          "paymentMethod" => payment_method,
+          "fulfillmentType" => fulfillment_type,
+          "deliveryAddress" => delivery_address,
+          "loanTermMonths" => loan_term_months,
+          "downPayment" => down_payment,
+          "coMakerIds" => co_maker_ids
+        })
+    end
+  end
+
+  def submit_store_order_status(order_id :: integer, status :: string) do
+    case Auth.require_active_member() do
+      nil -> %{"ok" => false, "error" => "Sign in required."}
+      m -> Store.update_order_status(m["id"], order_id, status)
+    end
+  end
+
+  def fetch_store_refresh do
+    case Auth.require_active_member() do
+      nil -> raise RpcError.new("Unauthorized", 401)
+      m -> Store.get_store_data(m["id"])
+    end
+  end
+
+  def StorePortal(initial) do
+    data = state(initial)
+    tab = state("shop")
+    category = state("All")
+    search = state("")
+    cart = state([])
+    payment_method = state("savings_deduct")
+    fulfillment_type = state("pickup")
+    delivery_address = state(initial["member"]["address"])
+    loan_term_months = state("12")
+    down_payment = state("2000")
+    selected_co_makers = state([])
+    busy = state(false)
+    feedback = state("")
+    feedback_tone = state("info")
+
+    can_manage = initial["member"]["isEmployee"] or initial["member"]["isDirector"]
+    q = search |> String.trim() |> String.downcase()
+
+    filtered_products =
+      Enum.filter(data["products"] || [], fn prod ->
+        (category == "All" or prod["category"] == category) and
+          (q == "" or
+             String.contains?(String.downcase(prod["name"]), q) or
+             String.contains?(String.downcase(prod["sku"]), q) or
+             String.contains?(String.downcase(prod["category"]), q))
+      end)
+
+    cart_total = cart |> Enum.map(fn item -> item["unitPrice"] * item["qty"] end) |> Enum.sum()
+    first_cart_item = List.first(cart)
+    can_use_appliance_loan = length(cart) == 1 and first_cart_item != nil and first_cart_item["qty"] == 1 and first_cart_item["applianceEligible"]
+
+    <div style={%{"display" => "flex", "flex-direction" => "column", "gap" => "20px"}}>
+      {if feedback != "" do
+        <div class={["alert", "alert-" <> feedback_tone]}>{feedback}</div>
+      else
+        nil
+      end}
+
+      <div class="tabs">
+        <button type="button" class={["tab-btn", if(tab == "shop", do: "active")]} onClick={fn -> tab = "shop" end}>
+          Catalog &amp; Cart ({length(cart)})
+        </button>
+        <button type="button" class={["tab-btn", if(tab == "orders", do: "active")]} onClick={fn -> tab = "orders" end}>
+          My Orders ({length(data["orders"])})
+        </button>
+        {if can_manage do
+          <button type="button" class={["tab-btn", if(tab == "fulfillment", do: "active")]} onClick={fn -> tab = "fulfillment" end}>
+            Staff Fulfillment ({length(data["allOrders"])})
+          </button>
+        else
+          nil
+        end}
+      </div>
+
+      {cond do
+        tab == "shop" ->
+          <div class="grid grid-3" style={%{"align-items" => "start"}}>
+            <div style={%{"grid-column" => "span 2", "display" => "flex", "flex-direction" => "column", "gap" => "14px"}}>
+              <div class="card">
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="st-cat">Category</label>
+                    <select id="st-cat" value={category} onChange={fn evt -> category = evt.target.value end}>
+                      <option value="All">All Categories</option>
+                      <option value="Appliances">Appliances</option>
+                      <option value="Tech & Work">Tech &amp; Work</option>
+                      <option value="Groceries">Groceries</option>
+                      <option value="Home & Living">Home &amp; Living</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="st-q">Search Products</label>
+                    <input id="st-q" value={search} onInput={fn evt -> search = evt.target.value end} placeholder="Rice, Refrigerator, Laptop..." />
+                  </div>
+                </div>
+              </div>
+
+              <div class="grid grid-2">
+                {Enum.map(filtered_products, fn prod ->
+                  <div key={prod["id"]} class="card" style={%{"display" => "flex", "flex-direction" => "column", "justify-content" => "space-between", "gap" => "12px"}}>
+                    <div>
+                      <div class="card-header" style={%{"margin-bottom" => "6px"}}>
+                        <span class="badge">{prod["category"]}</span>
+                        {if prod["applianceEligible"] do
+                          <span class="badge badge-info">Appliance Loan Eligible</span>
+                        else
+                          nil
+                        end}
+                      </div>
+                      <h3 class="card-title">{prod["name"]}</h3>
+                      <div class="card-sub mono">{prod["sku"]} · Stock: {prod["stock"]}</div>
+                      <p style={%{"font-size" => "0.86rem", "margin" => "8px 0 0"}} class="muted">{prod["description"]}</p>
+                    </div>
+                    <div style={%{"display" => "flex", "align-items" => "center", "justify-content" => "space-between", "border-top" => "1px solid var(--border)", "padding-top" => "10px"}}>
+                      <div>
+                        <div style={%{"font-size" => "1.15rem", "font-weight" => "800"}}>
+                          ₱{case number_format(prod["memberPrice"], 3) do
+                            fv ->
+                              cond do
+                                String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                                String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                                String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                                true -> fv
+                              end
+                          end}
+                        </div>
+                        <div class="card-sub" style={%{"text-decoration" => "line-through"}}>
+                          Retail ₱{case number_format(prod["retailPrice"], 3) do
+                            fv ->
+                              cond do
+                                String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                                String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                                String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                                true -> fv
+                              end
+                          end}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        class="btn btn-primary btn-sm"
+                        disabled={prod["stock"] <= 0}
+                        onClick={fn ->
+                          if prod["stock"] > 0 do
+                            existing = Enum.find(cart, fn ci -> ci["productId"] == prod["id"] end)
+
+                            if existing != nil do
+                              if existing["qty"] < prod["stock"] do
+                                cart = Enum.map(cart, fn ci -> if ci["productId"] == prod["id"], do: Map.put(ci, "qty", ci["qty"] + 1), else: ci end)
+                              end
+                            else
+                              cart =
+                                cart ++
+                                  [
+                                    %{
+                                      "productId" => prod["id"],
+                                      "name" => prod["name"],
+                                      "unitPrice" => prod["memberPrice"],
+                                      "qty" => 1,
+                                      "applianceEligible" => prod["applianceEligible"]
+                                    }
+                                  ]
+                            end
+                          end
+                        end}
+                      >
+                        {if prod["stock"] > 0, do: "Add to Cart", else: "Out of Stock"}
+                      </button>
+                    </div>
+                  </div>
+                end)}
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Shopping Cart</h2>
+                  <div class="card-sub">
+                    Savings balance: ₱{case number_format(data["member"]["regularSavings"], 3) do
+                      fv ->
+                        cond do
+                          String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                          String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                          String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                          true -> fv
+                        end
+                    end}
+                  </div>
+                </div>
+              </div>
+
+              {if length(cart) == 0 do
+                <div class="empty-state">Add items from Coop Mart to check out.</div>
+              else
+                <form
+                  style={%{"display" => "flex", "flex-direction" => "column", "gap" => "12px"}}
+                  onSubmit={fn evt ->
+                    evt.preventDefault()
+
+                    if length(cart) > 0 do
+                      busy = true
+                      order_items = Enum.map(cart, fn ci -> %{"productId" => ci["productId"], "qty" => ci["qty"]} end)
+                      res = submit_store_order(order_items, payment_method, fulfillment_type, delivery_address, parseFloat(loan_term_months) || 12, parseFloat(down_payment) || 0, selected_co_makers)
+                      busy = false
+
+                      if not res["ok"] do
+                        feedback_tone = "danger"
+                        feedback = res["error"] || "Checkout failed."
+                      else
+                        cart = []
+                        selected_co_makers = []
+                        feedback_tone = "success"
+
+                        feedback =
+                          if res["loanNumber"] != nil and res["loanNumber"] != "" do
+                            "Order " <> to_string(res["orderNumber"] || "") <> " placed with Appliance Loan " <> to_string(res["loanNumber"]) <> "!"
+                          else
+                            "Order " <> to_string(res["orderNumber"] || "") <> " placed successfully!"
+                          end
+
+                        tab = "orders"
+                        data = fetch_store_refresh()
+                      end
+                    end
+                  end}
+                >
+                  {Enum.map(cart, fn item ->
+                    <div key={item["productId"]} style={%{"display" => "flex", "justify-content" => "space-between", "align-items" => "center", "border-bottom" => "1px solid var(--border)", "padding-bottom" => "8px"}}>
+                      <div>
+                        <div style={%{"font-weight" => "600", "font-size" => "0.88rem"}}>{item["name"]}</div>
+                        <div class="card-sub">
+                          ₱{case number_format(item["unitPrice"], 3) do
+                            fv ->
+                              cond do
+                                String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                                String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                                String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                                true -> fv
+                              end
+                          end} × {item["qty"]}
+                        </div>
+                      </div>
+                      <div class="row-actions">
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          onClick={fn ->
+                            cart =
+                              cart
+                              |> Enum.map(fn ci -> if ci["productId"] == item["productId"], do: Map.put(ci, "qty", ci["qty"] - 1), else: ci end)
+                              |> Enum.filter(fn ci -> ci["qty"] > 0 end)
+                          end}
+                        >
+                          -
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          onClick={fn ->
+                            cart =
+                              cart
+                              |> Enum.map(fn ci -> if ci["productId"] == item["productId"], do: Map.put(ci, "qty", ci["qty"] + 1), else: ci end)
+                              |> Enum.filter(fn ci -> ci["qty"] > 0 end)
+                          end}
+                        >
+                          +
+                        </button>
+                      </div>
+                    </div>
+                  end)}
+
+                  <div style={%{"display" => "flex", "justify-content" => "space-between", "font-size" => "1.05rem", "font-weight" => "800"}}>
+                    <span>Total</span>
+                    <span>
+                      ₱{case number_format(cart_total, 3) do
+                        fv ->
+                          cond do
+                            String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                            String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                            String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                            true -> fv
+                          end
+                      end}
+                    </span>
+                  </div>
+
+                  <div class="field">
+                    <label for="co-pay">Payment Method</label>
+                    <select id="co-pay" value={payment_method} onChange={fn evt -> payment_method = evt.target.value end}>
+                      <option value="savings_deduct">Deduct from Regular Savings</option>
+                      <option value="cash_pickup">Cash on Pickup / Delivery</option>
+                      {if can_use_appliance_loan do
+                        <option value="appliance_loan">Finance via Appliance Loan</option>
+                      else
+                        nil
+                      end}
+                    </select>
+                  </div>
+
+                  {if payment_method == "appliance_loan" and can_use_appliance_loan do
+                    <div style={%{"display" => "flex", "flex-direction" => "column", "gap" => "10px", "background" => "var(--surface-alt)", "padding" => "10px", "border-radius" => "8px", "border" => "1px solid var(--border)"}}>
+                      <div class="field">
+                        <label for="co-dp">Down Payment (₱)</label>
+                        <input id="co-dp" type="number" min="0" value={down_payment} onInput={fn evt -> down_payment = evt.target.value end} />
+                      </div>
+                      <div class="field">
+                        <label for="co-term">Term ({data["applianceConfig"]["minTermMonths"]}–{data["applianceConfig"]["maxTermMonths"]} mos)</label>
+                        <input
+                          id="co-term"
+                          type="number"
+                          min={data["applianceConfig"]["minTermMonths"]}
+                          max={data["applianceConfig"]["maxTermMonths"]}
+                          value={loan_term_months}
+                          onInput={fn evt -> loan_term_months = evt.target.value end}
+                        />
+                      </div>
+                      <div class="field">
+                        <label>Co-Makers (need {data["applianceConfig"]["requiredCoMakers"]})</label>
+                        <div style={%{"display" => "flex", "flex-wrap" => "wrap", "gap" => "6px"}}>
+                          {Enum.map(data["peers"], fn peer ->
+                            <button
+                              key={peer["id"]}
+                              type="button"
+                              class={["btn btn-sm", if(Enum.member?(selected_co_makers, peer["id"]), do: "btn-primary")]}
+                              onClick={fn ->
+                                selected_co_makers =
+                                  if Enum.member?(selected_co_makers, peer["id"]) do
+                                    Enum.filter(selected_co_makers, fn cid -> cid != peer["id"] end)
+                                  else
+                                    selected_co_makers ++ [peer["id"]]
+                                  end
+                              end}
+                            >
+                              {if Enum.member?(selected_co_makers, peer["id"]), do: "✓ ", else: "+ "}{peer["name"]}
+                            </button>
+                          end)}
+                        </div>
+                      </div>
+                    </div>
+                  else
+                    nil
+                  end}
+
+                  <div class="field">
+                    <label for="co-ful">Fulfillment</label>
+                    <select id="co-ful" value={fulfillment_type} onChange={fn evt -> fulfillment_type = evt.target.value end}>
+                      <option value="pickup">Coop Mart Counter Pickup</option>
+                      <option value="delivery">Home Delivery</option>
+                    </select>
+                  </div>
+
+                  {if fulfillment_type == "delivery" do
+                    <div class="field">
+                      <label for="co-addr">Delivery Address</label>
+                      <input id="co-addr" value={delivery_address} onInput={fn evt -> delivery_address = evt.target.value end} required />
+                    </div>
+                  else
+                    nil
+                  end}
+
+                  <button class="btn btn-primary" type="submit" disabled={busy}>Place Order</button>
+                </form>
+              end}
+            </div>
+          </div>
+
+        tab == "orders" ->
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">My Store Orders</h2>
+            </div>
+            {if length(data["orders"]) == 0 do
+              <div class="empty-state">No store orders yet.</div>
+            else
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Order #</th>
+                      <th>Items</th>
+                      <th>Payment</th>
+                      <th>Fulfillment</th>
+                      <th class="num">Total</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {Enum.map(data["orders"], fn ord ->
+                      ord_badge =
+                        cond do
+                          ord["status"] == "completed" -> "badge-success"
+                          ord["status"] == "cancelled" -> "badge-danger"
+                          true -> "badge-warning"
+                        end
+
+                      items_text =
+                        ord["items"]
+                        |> Enum.map(fn oi -> to_string(oi["qty"]) <> "× " <> to_string(oi["name"]) end)
+                        |> Enum.join(", ")
+
+                      <tr key={ord["id"]}>
+                        <td class="mono">{ord["orderNumber"]}</td>
+                        <td>{items_text}</td>
+                        <td><span class="badge">{ord["paymentMethod"]}</span></td>
+                        <td>{ord["fulfillmentType"]}</td>
+                        <td class="num">
+                          ₱{case number_format(ord["totalAmount"], 3) do
+                            fv ->
+                              cond do
+                                String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                                String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                                String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                                true -> fv
+                              end
+                          end}
+                        </td>
+                        <td><span class={["badge", ord_badge]}>{ord["status"]}</span></td>
+                      </tr>
+                    end)}
+                  </tbody>
+                </table>
+              </div>
+            end}
+          </div>
+
+        true ->
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Store Order Fulfillment Queue (Staff)</h2>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Order #</th>
+                    <th>Member</th>
+                    <th>Items</th>
+                    <th>Payment</th>
+                    <th class="num">Total</th>
+                    <th>Status</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {Enum.map(data["allOrders"], fn ord ->
+                    items_text =
+                      ord["items"]
+                      |> Enum.map(fn oi -> to_string(oi["qty"]) <> "× " <> to_string(oi["name"]) end)
+                      |> Enum.join(", ")
+
+                    <tr key={ord["id"]}>
+                      <td class="mono">{ord["orderNumber"]}</td>
+                      <td>{ord["memberName"]}</td>
+                      <td>{items_text}</td>
+                      <td>{ord["paymentMethod"]}</td>
+                      <td class="num">
+                        ₱{case number_format(ord["totalAmount"], 3) do
+                          fv ->
+                            cond do
+                              String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                              String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                              String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                              true -> fv
+                            end
+                        end}
+                      </td>
+                      <td><span class="badge">{ord["status"]}</span></td>
+                      <td>
+                        <div class="row-actions">
+                          {if ord["status"] == "pending_fulfillment" do
+                            <button
+                              type="button"
+                              class="btn btn-sm"
+                              disabled={busy}
+                              onClick={fn ->
+                                busy = true
+                                res = submit_store_order_status(ord["id"], "ready_for_release")
+                                busy = false
+
+                                if not res["ok"] do
+                                  feedback_tone = "danger"
+                                  feedback = res["error"] || "Failed to update order."
+                                else
+                                  feedback_tone = "success"
+                                  feedback = "Order status updated to ready_for_release."
+                                  data = fetch_store_refresh()
+                                end
+                              end}
+                            >
+                              Mark Ready
+                            </button>
+                          else
+                            nil
+                          end}
+                          {if ord["status"] == "pending_fulfillment" or ord["status"] == "ready_for_release" do
+                            <button
+                              type="button"
+                              class="btn btn-primary btn-sm"
+                              disabled={busy}
+                              onClick={fn ->
+                                busy = true
+                                res = submit_store_order_status(ord["id"], "completed")
+                                busy = false
+
+                                if not res["ok"] do
+                                  feedback_tone = "danger"
+                                  feedback = res["error"] || "Failed to update order."
+                                else
+                                  feedback_tone = "success"
+                                  feedback = "Order status updated to completed."
+                                  data = fetch_store_refresh()
+                                end
+                              end}
+                            >
+                              Complete
+                            </button>
+                          else
+                            nil
+                          end}
+                        </div>
+                      </td>
+                    </tr>
+                  end)}
+                </tbody>
+              </table>
+            </div>
+          </div>
+      end}
+    </div>
+  end
+end

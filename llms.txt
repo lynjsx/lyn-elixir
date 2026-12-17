@@ -1,0 +1,23 @@
+# Lyn Elixir (.lynx · v0.8.1)
+
+> Version: v0.8.1 · Extension: `.lynx` · Zero Hex dependencies (Elixir 1.18+ / OTP 27+ + system libsqlite3).
+> Full-stack Elixir + JSX framework with server-rendered HTML, reactive islands, direct server RPCs, realtime `live()`, durable queues, cron scheduler, Local & S3 SigV4 storage, Mailer, OAuth 2.0 PKCE, ActiveRecord ORM, Granular RBAC, Microservices `--split`, LSP 3.17, Lyn Studio (`/_lyn/studio`), and Application Admin Console (`/_lyn/admin`).
+
+## CLI Quickstart
+
+```bash
+./bin/lynx new my-app           # presets: default, --minimal, --api, --saas
+./bin/lynx check                # file:line:column diagnostics
+./bin/lynx list                 # list pages, endpoints, components, RPCs
+./bin/lynx serve --port=8080    # native BEAM HTTP + SSE HMR + Studio + Admin
+./bin/lynx lsp                  # LSP 3.17 stdio language server
+```
+
+## `.lynx` Component & Server Function Rules
+
+- PascalCase `def Name(...)` or `defcomponent Name(...)` (or `@component def ...`) defines a **Component**, rendered as `<Name prop={...} />`.
+- Lowercase `def fn_name(arg :: type)` defines a **Server Function** (callable directly from event handlers with auto-`async`/`await` RPC) or a JSON/multipart endpoint when annotated with `@route "/api/..."`.
+- Declarative attributes: `@route`, `@auth`, `@rate_limit`, `@middleware`, `@permission`, `@admin`, `@service`.
+- Reactivity primitives: `state(init)`, `context("key", default)`, `live(init)` / `live("ch", init)`, `{data, status, error, loading, run, progress} = call(url_or_fn, opts)`.
+- Browser-compiled Elixir stdlib: `String.*`, `Enum.*`, `List.*`, `Map.*`, `Integer.to_string`, `Float.round`, `|>`, `"#{...}"`, `if`/`unless`/`case`/`cond`/`try`, `navigate()`, `Page.*`, `is_allowed()`, `z_index*()`.
+- Security baseline H-01..H-35 is enforced by default: see `feedback/hardening-baseline.md`.

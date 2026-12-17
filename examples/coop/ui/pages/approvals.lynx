@@ -1,0 +1,586 @@
+defmodule Coop.Ui.Pages.Approvals do
+  alias Coop.Ui.Actions.Auth
+  alias Coop.Ui.Data.Store
+
+  defp approvals_result(m, res) do
+    if res["ok"], do: %{"ok" => true, "data" => Store.get_approvals_data(m["id"])}, else: res
+  end
+
+  def submit_member_decision(target_id :: integer, decision :: string) do
+    case Auth.require_active_member() do
+      nil -> %{"ok" => false, "error" => "Sign in required."}
+      m -> approvals_result(m, Store.approve_member_signup(m["id"], target_id, decision))
+    end
+  end
+
+  def submit_staff_loan_decision(loan_id :: integer, decision :: string, note :: string) do
+    case Auth.require_active_member() do
+      nil -> %{"ok" => false, "error" => "Sign in required."}
+      m -> approvals_result(m, Store.review_loan_staff(m["id"], loan_id, decision, note))
+    end
+  end
+
+  def submit_board_loan_decision(loan_id :: integer, vote :: string, note :: string) do
+    case Auth.require_active_member() do
+      nil -> %{"ok" => false, "error" => "Sign in required."}
+      m -> approvals_result(m, Store.review_loan_board(m["id"], loan_id, vote, note))
+    end
+  end
+
+  def submit_disburse_loan(loan_id :: integer) do
+    case Auth.require_active_member() do
+      nil -> %{"ok" => false, "error" => "Sign in required."}
+      m -> approvals_result(m, Store.disburse_loan(m["id"], loan_id))
+    end
+  end
+
+  def submit_petty_cash_action(voucher_id :: integer, action :: string) do
+    case Auth.require_active_member() do
+      nil -> %{"ok" => false, "error" => "Sign in required."}
+      m -> approvals_result(m, Store.action_petty_cash_voucher(m["id"], voucher_id, action, %{}))
+    end
+  end
+
+  def ApprovalsPortal(initial) do
+    data = state(initial)
+    review_note = state("")
+    busy = state(false)
+    feedback = state("")
+    feedback_tone = state("info")
+
+    can_staff = initial["actor"]["isEmployee"] or initial["actor"]["isDirector"]
+    can_board = initial["actor"]["isDirector"]
+
+    <div style={%{"display" => "flex", "flex-direction" => "column", "gap" => "20px"}}>
+      {if not can_staff do
+        <div class="alert alert-warning">
+          You are viewing the Approvals Queue in read-only mode. Switch to an Employee (Marco / Sofia / David) or Board Director (Elena / Ramon) to approve items.
+        </div>
+      else
+        nil
+      end}
+
+      {if feedback != "" do
+        <div class={["alert", "alert-" <> feedback_tone]}>{feedback}</div>
+      else
+        nil
+      end}
+
+      <div class="card">
+        <div class="field" style={%{"max-width" => "460px"}}>
+          <label for="app-note">Reviewer Remarks (Optional for loan approvals/rejections)</label>
+          <input id="app-note" value={review_note} onInput={fn evt -> review_note = evt.target.value end} placeholder="e.g., CBU verified, approved for release" />
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">1. Pending Membership Signups ({length(data["pendingMembers"])})</h2>
+            <div class="card-sub">New member applications awaiting approval before activation</div>
+          </div>
+        </div>
+        {if length(data["pendingMembers"]) == 0 do
+          <div class="empty-state">No pending membership applications.</div>
+        else
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Code</th>
+                  <th>Applicant</th>
+                  <th>Email / Dept</th>
+                  <th class="num">CBU Pledge</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {Enum.map(data["pendingMembers"], fn pm ->
+                  <tr key={pm["id"]}>
+                    <td class="mono">{pm["memberCode"]}</td>
+                    <td><strong>{pm["name"]}</strong></td>
+                    <td>{pm["email"]} · {pm["department"]}</td>
+                    <td class="num">
+                      ₱{case number_format(pm["pledgedShareCapital"], 3) do
+                        fv ->
+                          cond do
+                            String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                            String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                            String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                            true -> fv
+                          end
+                      end}
+                    </td>
+                    <td>
+                      {if can_staff do
+                        <div class="row-actions">
+                          <button
+                            type="button"
+                            class="btn btn-primary btn-sm"
+                            disabled={busy}
+                            onClick={fn ->
+                              busy = true
+                              res = submit_member_decision(pm["id"], "approve")
+                              busy = false
+
+                              if res["ok"] do
+                                feedback_tone = "success"
+                                feedback = "Member approved & initial CBU credited!"
+                                data = res["data"]
+                              else
+                                feedback_tone = "danger"
+                                feedback = res["error"] || "Action failed."
+                              end
+                            end}
+                          >
+                            Approve &amp; Activate
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-danger btn-sm"
+                            disabled={busy}
+                            onClick={fn ->
+                              busy = true
+                              res = submit_member_decision(pm["id"], "reject")
+                              busy = false
+
+                              if res["ok"] do
+                                feedback_tone = "success"
+                                feedback = "Membership application rejected."
+                                data = res["data"]
+                              else
+                                feedback_tone = "danger"
+                                feedback = res["error"] || "Action failed."
+                              end
+                            end}
+                          >
+                            Reject
+                          </button>
+                        </div>
+                      else
+                        <span class="badge badge-warning">Pending Staff</span>
+                      end}
+                    </td>
+                  </tr>
+                end)}
+              </tbody>
+            </table>
+          </div>
+        end}
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">2. Staff Loan Review &amp; Disbursement ({length(data["staffLoanQueue"])})</h2>
+            <div class="card-sub">Loans that passed co-maker consent and await Credit Officer approval or disbursement</div>
+          </div>
+        </div>
+        {if length(data["staffLoanQueue"]) == 0 do
+          <div class="empty-state">No loans awaiting staff review or disbursement.</div>
+        else
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Loan #</th>
+                  <th>Borrower</th>
+                  <th>Type</th>
+                  <th class="num">Amount</th>
+                  <th>Status</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {Enum.map(data["staffLoanQueue"], fn loan ->
+                  <tr key={loan["id"]}>
+                    <td class="mono">{loan["loanNumber"]}</td>
+                    <td>{loan["memberName"]}</td>
+                    <td>{loan["configName"]}</td>
+                    <td class="num">
+                      ₱{case number_format(loan["principal"], 3) do
+                        fv ->
+                          cond do
+                            String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                            String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                            String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                            true -> fv
+                          end
+                      end}
+                    </td>
+                    <td><span class="badge badge-info">{loan["status"]}</span></td>
+                    <td>
+                      {cond do
+                        can_staff and loan["status"] == "pending_staff" ->
+                          <div class="row-actions">
+                            <button
+                              type="button"
+                              class="btn btn-primary btn-sm"
+                              disabled={busy}
+                              onClick={fn ->
+                                busy = true
+                                res = submit_staff_loan_decision(loan["id"], "approve", review_note)
+                                busy = false
+
+                                if res["ok"] do
+                                  review_note = ""
+                                  feedback_tone = "success"
+                                  feedback = "Loan reviewed and forwarded!"
+                                  data = res["data"]
+                                else
+                                  feedback_tone = "danger"
+                                  feedback = res["error"] || "Review failed."
+                                end
+                              end}
+                            >
+                              Approve
+                            </button>
+                            <button
+                              type="button"
+                              class="btn btn-danger btn-sm"
+                              disabled={busy}
+                              onClick={fn ->
+                                busy = true
+                                res = submit_staff_loan_decision(loan["id"], "reject", review_note)
+                                busy = false
+
+                                if res["ok"] do
+                                  review_note = ""
+                                  feedback_tone = "success"
+                                  feedback = "Loan rejected."
+                                  data = res["data"]
+                                else
+                                  feedback_tone = "danger"
+                                  feedback = res["error"] || "Review failed."
+                                end
+                              end}
+                            >
+                              Reject
+                            </button>
+                          </div>
+
+                        can_staff and loan["status"] == "approved" ->
+                          <button
+                            type="button"
+                            class="btn btn-accent btn-sm"
+                            disabled={busy}
+                            onClick={fn ->
+                              busy = true
+                              res = submit_disburse_loan(loan["id"])
+                              busy = false
+
+                              if res["ok"] do
+                                feedback_tone = "success"
+                                feedback = "Loan disbursed and amortization schedule generated!"
+                                data = res["data"]
+                              else
+                                feedback_tone = "danger"
+                                feedback = res["error"] || "Disbursement failed."
+                              end
+                            end}
+                          >
+                            Disburse Funds / Release
+                          </button>
+
+                        true ->
+                          <span class="muted">Staff required</span>
+                      end}
+                    </td>
+                  </tr>
+                end)}
+              </tbody>
+            </table>
+          </div>
+        end}
+      </div>
+
+      <div class="grid grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">3. Board Loan Queue ({length(data["boardLoanQueue"])})</h2>
+              <div class="card-sub">High-value loans requiring Board of Directors quorum</div>
+            </div>
+            <a class="btn btn-sm" href="/board">Board Portal</a>
+          </div>
+          {if length(data["boardLoanQueue"]) == 0 do
+            <div class="empty-state">No loans currently awaiting Board vote.</div>
+          else
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Loan #</th>
+                    <th>Borrower</th>
+                    <th class="num">Amount</th>
+                    <th>Votes</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {Enum.map(data["boardLoanQueue"], fn loan ->
+                    <tr key={loan["id"]}>
+                      <td class="mono">{loan["loanNumber"]}</td>
+                      <td>{loan["memberName"]}</td>
+                      <td class="num">
+                        ₱{case number_format(loan["principal"], 3) do
+                          fv ->
+                            cond do
+                              String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                              String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                              String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                              true -> fv
+                            end
+                        end}
+                      </td>
+                      <td><span class="badge">{length(loan["boardVotes"])} cast</span></td>
+                      <td>
+                        {if can_board do
+                          <div class="row-actions">
+                            <button
+                              type="button"
+                              class="btn btn-primary btn-sm"
+                              disabled={busy}
+                              onClick={fn ->
+                                busy = true
+                                res = submit_board_loan_decision(loan["id"], "approve", review_note)
+                                busy = false
+
+                                if res["ok"] do
+                                  review_note = ""
+                                  feedback_tone = "success"
+                                  feedback = "Board vote recorded."
+                                  data = res["data"]
+                                else
+                                  feedback_tone = "danger"
+                                  feedback = res["error"] || "Board vote failed."
+                                end
+                              end}
+                            >
+                              Vote Approve
+                            </button>
+                            <button
+                              type="button"
+                              class="btn btn-danger btn-sm"
+                              disabled={busy}
+                              onClick={fn ->
+                                busy = true
+                                res = submit_board_loan_decision(loan["id"], "reject", review_note)
+                                busy = false
+
+                                if res["ok"] do
+                                  review_note = ""
+                                  feedback_tone = "success"
+                                  feedback = "Board vote recorded."
+                                  data = res["data"]
+                                else
+                                  feedback_tone = "danger"
+                                  feedback = res["error"] || "Board vote failed."
+                                end
+                              end}
+                            >
+                              Vote Reject
+                            </button>
+                          </div>
+                        else
+                          <span class="muted">Directors only</span>
+                        end}
+                      </td>
+                    </tr>
+                  end)}
+                </tbody>
+              </table>
+            </div>
+          end}
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">4. Petty Cash Approvals ({length(data["pettyCashQueue"])})</h2>
+              <div class="card-sub">Vouchers awaiting approval or cash release</div>
+            </div>
+            <a class="btn btn-sm" href="/petty-cash">Petty Cash</a>
+          </div>
+          {if length(data["pettyCashQueue"]) == 0 do
+            <div class="empty-state">No pending petty cash vouchers.</div>
+          else
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Voucher</th>
+                    <th>Payee</th>
+                    <th class="num">Amount</th>
+                    <th>Status</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {Enum.map(data["pettyCashQueue"], fn v ->
+                    <tr key={v["id"]}>
+                      <td class="mono">{v["voucherNo"]}</td>
+                      <td>{v["payee"]}</td>
+                      <td class="num">
+                        ₱{case number_format(v["amount"], 3) do
+                          fv ->
+                            cond do
+                              String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                              String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                              String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                              true -> fv
+                            end
+                        end}
+                      </td>
+                      <td><span class="badge badge-warning">{v["status"]}</span></td>
+                      <td>
+                        {cond do
+                          can_staff and v["status"] == "requested" ->
+                            <div class="row-actions">
+                              <button
+                                type="button"
+                                class="btn btn-primary btn-sm"
+                                disabled={busy}
+                                onClick={fn ->
+                                  busy = true
+                                  res = submit_petty_cash_action(v["id"], "approve")
+                                  busy = false
+
+                                  if res["ok"] do
+                                    feedback_tone = "success"
+                                    feedback = "Petty cash voucher updated (approve)."
+                                    data = res["data"]
+                                  else
+                                    feedback_tone = "danger"
+                                    feedback = res["error"] || "Petty cash action failed."
+                                  end
+                                end}
+                              >
+                                Approve
+                              </button>
+                              <button
+                                type="button"
+                                class="btn btn-danger btn-sm"
+                                disabled={busy}
+                                onClick={fn ->
+                                  busy = true
+                                  res = submit_petty_cash_action(v["id"], "reject")
+                                  busy = false
+
+                                  if res["ok"] do
+                                    feedback_tone = "success"
+                                    feedback = "Petty cash voucher updated (reject)."
+                                    data = res["data"]
+                                  else
+                                    feedback_tone = "danger"
+                                    feedback = res["error"] || "Petty cash action failed."
+                                  end
+                                end}
+                              >
+                                Reject
+                              </button>
+                            </div>
+
+                          can_staff and v["status"] == "approved" ->
+                            <button
+                              type="button"
+                              class="btn btn-accent btn-sm"
+                              disabled={busy}
+                              onClick={fn ->
+                                busy = true
+                                res = submit_petty_cash_action(v["id"], "disburse")
+                                busy = false
+
+                                if res["ok"] do
+                                  feedback_tone = "success"
+                                  feedback = "Petty cash voucher updated (disburse)."
+                                  data = res["data"]
+                                else
+                                  feedback_tone = "danger"
+                                  feedback = res["error"] || "Petty cash action failed."
+                                end
+                              end}
+                            >
+                              Disburse
+                            </button>
+
+                          true ->
+                            nil
+                        end}
+                      </td>
+                    </tr>
+                  end)}
+                </tbody>
+              </table>
+            </div>
+          end}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">5. Loans Awaiting Co-Maker Acceptance ({length(data["awaitingCoMakerLoans"])})</h2>
+        </div>
+        {if length(data["awaitingCoMakerLoans"]) == 0 do
+          <div class="empty-state">No loans blocked on co-makers.</div>
+        else
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Loan #</th>
+                  <th>Borrower</th>
+                  <th>Product</th>
+                  <th class="num">Amount</th>
+                  <th>Co-Maker Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {Enum.map(data["awaitingCoMakerLoans"], fn loan ->
+                  cm_text =
+                    data["coMakerRequests"]
+                    |> Enum.filter(fn cm -> cm["loanId"] == loan["id"] end)
+                    |> Enum.map(fn cm -> cm["coMakerName"] <> ": " <> cm["status"] end)
+                    |> Enum.join(" · ")
+
+                  <tr key={loan["id"]}>
+                    <td class="mono">{loan["loanNumber"]}</td>
+                    <td>{loan["memberName"]}</td>
+                    <td>{loan["configName"]}</td>
+                    <td class="num">
+                      ₱{case number_format(loan["principal"], 3) do
+                        fv ->
+                          cond do
+                            String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                            String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                            String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                            true -> fv
+                          end
+                      end}
+                    </td>
+                    <td>{cm_text}</td>
+                  </tr>
+                end)}
+              </tbody>
+            </table>
+          </div>
+        end}
+      </div>
+    </div>
+  end
+
+  def Approvals do
+    m = Auth.page_member()
+    data = Store.get_approvals_data(m["id"])
+
+    <Shell
+      title="Approvals Queue"
+      subtitle="Membership signups, loan reviews, disbursements & petty cash approvals"
+      active_path="/approvals"
+      member={data["actor"]}
+      badges={Auth.member_badges(m["id"])}
+    >
+      <ApprovalsPortal initial={data} />
+    </Shell>
+  end
+end

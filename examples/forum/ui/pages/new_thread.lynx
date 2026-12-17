@@ -1,0 +1,33 @@
+defmodule Forum.Ui.Pages.NewThread do
+  alias Lyn.Page
+  alias Forum.App.{Auth, Format, Forum, Users}
+
+  @route "/new"
+  def NewThread(category :: integer \\ 0) do
+    user = Auth.page_user()
+    Page.title("New thread · Agora")
+    categories = Forum.postable_categories(user)
+    allowed_ids = categories |> Enum.filter(& &1["allowed"]) |> Enum.map(& &1["id"])
+    initial = if category in allowed_ids, do: category, else: 0
+    known_tags = Forum.all_tags(user) |> Enum.map(& &1["name"])
+
+    <div class="content-narrow">
+      <div class="page-head"><h1>Start a new thread</h1></div>
+      {if Users.suspended?(user) do
+        <div class="notice notice-danger">
+          Your account is suspended until {Format.format_month_day_year(user["suspended_until"])}: {user["suspend_reason"]}
+        </div>
+      else
+        <NewThreadForm categories={categories} initial_category={initial} trust={Format.to_int(user["trust_level"])} known_tags={known_tags} />
+      end}
+      <aside class="tips">
+        <h2>Tips for a great question</h2>
+        <ul>
+          <li>Say what you are trying to do, what you tried, and what happened instead.</li>
+          <li>Include the smallest code that shows the problem, in a fenced code block.</li>
+          <li>Check the similar threads that appear under the title as you type.</li>
+        </ul>
+      </aside>
+    </div>
+  end
+end

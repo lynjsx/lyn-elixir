@@ -1,0 +1,37 @@
+def VirtualList(rows, columns, row_height \\ 40, height \\ 460, overscan \\ 6, search_placeholder \\ "Filter rows...") do
+  query = state("")
+  scroll_top = state(0)
+  active_idx = state(-1)
+
+  needle = query |> String.trim() |> String.downcase()
+  filtered = Enum.filter(rows, fn r ->
+    needle == "" or Enum.any?(columns, fn c -> String.contains?(String.downcase(to_string(r[c["key"]] || "")), needle) end)
+  end)
+
+  total = Enum.count(filtered)
+  visible_count = div(height, row_height) + 1
+  first_idx = max(0, div(scroll_top, row_height) - overscan)
+  last_idx = min(total, first_idx + visible_count + overscan * 2)
+  window_rows = Enum.slice(filtered, first_idx, max(0, last_idx - first_idx))
+  offset_y = first_idx * row_height
+
+  <section class="lyn-virtual-list">
+    <div style="display:flex;justify-content:space-between;margin-bottom:8px">
+      <input value={query} placeholder={search_placeholder} onInput={fn e -> query = e.target.value; scroll_top = 0 end} />
+      <span>Window {first_idx + 1}–{last_idx} of {total}</span>
+    </div>
+    <div style={"height:#{height}px;overflow-y:auto;border:1px solid #cbd5e1;position:relative"}
+         onScroll={fn e -> scroll_top = floor(e.target.scrollTop) end}>
+      <div style={"height:#{total * row_height}px;position:relative"}>
+        <div style={"transform:translateY(#{offset_y}px)"}>
+          {Enum.map(window_rows, fn row ->
+            <div key={row["id"]} style={"height:#{row_height}px;display:flex;align-items:center;gap:12px;padding:0 12px;border-bottom:1px solid #e2e8f0"}
+                 onClick={fn -> active_idx = row["id"] end}>
+              {Enum.map(columns, fn c -> <span key={c["key"]} style="flex:1">{row[c["key"]]}</span> end)}
+            </div>
+          end)}
+        </div>
+      </div>
+    </div>
+  </section>
+end

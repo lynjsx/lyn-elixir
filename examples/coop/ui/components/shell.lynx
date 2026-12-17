@@ -1,0 +1,112 @@
+defmodule Coop.Ui.Components.Shell do
+  alias Coop.Ui.Actions.Auth
+  alias Coop.Ui.Lib.Format
+  alias Lyn.Page
+
+  def Shell(title, active_path, member, badges, subtitle \\ "", children \\ nil) do
+    Page.title(to_string(title) <> " — BayaniCoop")
+
+    role_text =
+      if member["isDirector"] or member["isEmployee"] do
+        Auth.role_label(member)
+      else
+        if member["status"] == "active", do: "Active Member", else: "Pending Approval"
+      end
+
+    staff = member["isEmployee"] or member["isDirector"]
+
+    <div class="layout">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-mark">BC</div>
+          <div>
+            <div class="brand-title">BayaniCoop</div>
+            <div class="brand-sub">Member &amp; Treasury Portal</div>
+          </div>
+        </div>
+
+        <div>
+          <div class="nav-section-label">Member Services</div>
+          <nav class="nav-list">
+            <NavLink href="/" active={active_path}>Dashboard</NavLink>
+            <NavLink href="/balances" active={active_path}>Balance View</NavLink>
+            <NavLink href="/savings" active={active_path}>Savings &amp; CBU</NavLink>
+            <NavLink href="/loans" active={active_path} count={badges["pendingCoMaker"]}>Loans &amp; Co-Makers</NavLink>
+            <NavLink href="/appliances" active={active_path}>Appliance Loans</NavLink>
+            <NavLink href="/store" active={active_path} count={if(staff, do: badges["pendingOrders"], else: 0)}>Online Store</NavLink>
+            <NavLink href="/raffles" active={active_path}>Raffle Draws</NavLink>
+          </nav>
+        </div>
+
+        <div>
+          <div class="nav-section-label">Operations &amp; Governance</div>
+          <nav class="nav-list">
+            <NavLink href="/approvals" active={active_path} count={badges["pendingApprovals"]}>Approvals Queue</NavLink>
+            <NavLink href="/employees" active={active_path}>Employees &amp; Config</NavLink>
+            <NavLink href="/board" active={active_path} count={badges["pendingBoard"]}>Board of Directors</NavLink>
+            <NavLink href="/petty-cash" active={active_path}>Petty Cash</NavLink>
+          </nav>
+        </div>
+
+        <div class="sidebar-footer">
+          <div class="user-chip">
+            <div class="user-chip-name">{member["name"]}</div>
+            <div class="user-chip-role">{member["memberCode"]}</div>
+            <div class="user-chip-role">{role_text}</div>
+          </div>
+          <SignOutButton class="btn btn-sm" style={%{"width" => "100%"}} />
+        </div>
+      </aside>
+
+      <div class="main-col">
+        <header class="topbar">
+          <div>
+            <h1>{title}</h1>
+            {if subtitle != "" do
+              <div class="topbar-sub">{subtitle}</div>
+            else
+              nil
+            end}
+          </div>
+          <div class="topbar-actions">
+            <span class="badge badge-primary">CBU: ₱{Format.fmt(member["shareCapital"])}</span>
+            <span class="badge badge-success">Savings: ₱{Format.fmt(member["regularSavings"])}</span>
+            <span class="badge">Pts: {member["rewardPoints"]}</span>
+          </div>
+        </header>
+        <main class="content">
+          {children}
+        </main>
+      </div>
+    </div>
+  end
+
+  def NavLink(href, active, count \\ 0, children \\ nil) do
+    <a class={["nav-link", if(active == href, do: "active")]} href={href}>
+      <span>{children}</span>
+      {if count > 0 do
+        <span class="nav-pill">{count}</span>
+      else
+        nil
+      end}
+    </a>
+  end
+
+  def SignOutButton(class \\ "btn", style \\ nil) do
+    busy = state(false)
+
+    <button
+      class={class}
+      style={style}
+      type="button"
+      disabled={busy}
+      onClick={fn ->
+        busy = true
+        dest = Auth.sign_out()
+        navigate(dest, reload: true)
+      end}
+    >
+      Sign Out
+    </button>
+  end
+end

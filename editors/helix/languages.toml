@@ -1,0 +1,10 @@
+[[language]]
+name = "lynx"
+scope = "source.lynx"
+file-types = ["lynx"]
+comment-token = "#"
+language-servers = ["lyn-elixir-lsp"]
+
+[language-server.lyn-elixir-lsp]
+command = "lynx"
+args = ["lsp"]

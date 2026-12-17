@@ -1,0 +1,141 @@
+# Lowercase functions are standard Elixir helpers (never treated as components)
+def pluralize(count :: integer, singular :: string, plural :: string) do
+  if count == 1, do: "#{count} #{singular}", else: "#{count} #{plural}"
+end
+
+# A plain function that an event handler calls: it runs on the server, called from the browser over RPC
+def ping_server(message :: string) do
+  now = DateTime.utc_now() |> Calendar.strftime("%H:%M:%S")
+  "Elixir #{System.version()} received \"#{String.trim(message)}\" at #{now}"
+end
+
+# Capitalized function with no state or events = pure zero-JS SSR component
+def Card(title :: string, children \\ nil) do
+  <section class="card">
+    <h2>{title}</h2>
+    <div class="card-body">{children}</div>
+  </section>
+end
+
+# Capitalized component with reactive state and event handlers
+def Counter(initial :: integer \\ 0, label :: string \\ "Clicks") do
+  count = state(initial)
+  doubled = count * 2
+
+  <div class="counter">
+    <p class="metric">
+      {label}: <strong>{count}</strong> (2x: {doubled})
+    </p>
+    <div class="actions">
+      <button type="button" onClick={fn -> count = count + 1 end}>+1</button>
+      <button type="button" onClick={fn -> count = count - 1 end} disabled={count <= 0}>-1</button>
+      <button type="button" onClick={fn -> count = initial end}>Reset</button>
+    </div>
+  </div>
+end
+
+# Capitalized component with reactive list rendering and input binding
+def TodoList() do
+  draft = state("")
+  items = state(["Write Elixir components", "Compile HTML + JS"])
+
+  <div class="todo-app">
+    <form
+      class="todo-form"
+      onSubmit={fn e ->
+        e.preventDefault()
+        if String.trim(draft) != "" do
+          items = items ++ [String.trim(draft)]
+          draft = ""
+        end
+      end}
+    >
+      <input
+        type="text"
+        placeholder="Add a task..."
+        value={draft}
+        onInput={fn e -> draft = e.target.value end}
+      />
+      <button type="submit" disabled={String.trim(draft) == ""}>Add</button>
+    </form>
+
+    <p class="summary">Total items: {Enum.count(items)}</p>
+
+    <ul class="todo-list">
+      {Enum.map(items, fn item ->
+        <li key={item} class="todo-item">
+          <span>{item}</span>
+          <button
+            type="button"
+            onClick={fn -> items = Enum.filter(items, fn t -> t != item end) end}
+          >
+            Remove
+          </button>
+        </li>
+      end)}
+    </ul>
+  </div>
+end
+
+def ServerActionDemo() do
+  input = state("Hello from browser")
+  reply = state("Click \"Call Elixir Server\" to run ping_server() on the server.")
+
+  <div class="server-demo">
+    <div class="todo-form">
+      <input
+        type="text"
+        value={input}
+        onInput={fn e -> input = e.target.value end}
+      />
+      <button
+        type="button"
+        onClick={fn -> reply = ping_server(input) end}
+      >
+        Call Elixir Server
+      </button>
+    </div>
+    <p class="summary">{reply}</p>
+  </div>
+end
+
+def App(heading :: string \\ "Lyn Showcase") do
+  year = DateTime.utc_now().year
+  note = pluralize(3, "island", "islands")
+
+  <main class="container">
+    <style>{"""
+      body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 2rem; }
+      .container { max-width: 720px; margin: 0 auto; display: grid; gap: 1.5rem; }
+      .subtitle { color: #94a3b8; margin-top: -0.75rem; }
+      .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 1.25rem; }
+      .card h2 { margin: 0 0 0.75rem; font-size: 1.15rem; color: #38bdf8; }
+      .actions { display: flex; gap: 0.5rem; }
+      button { background: #0284c7; color: #fff; border: 0; border-radius: 8px; padding: 0.45rem 0.9rem; cursor: pointer; font-weight: 600; }
+      button:disabled { opacity: 0.4; cursor: not-allowed; }
+      input { background: #0f172a; color: #f8fafc; border: 1px solid #475569; border-radius: 8px; padding: 0.45rem 0.75rem; flex: 1; }
+      .todo-form { display: flex; gap: 0.5rem; margin-bottom: 0.75rem; }
+      .todo-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.5rem; }
+      .todo-item { display: flex; justify-content: space-between; align-items: center; background: #0f172a; padding: 0.5rem 0.75rem; border-radius: 8px; }
+      .todo-item button { background: #ef4444; padding: 0.25rem 0.6rem; font-size: 0.85rem; }
+      footer { color: #64748b; font-size: 0.85rem; }
+    """}</style>
+
+    <h1>{heading}</h1>
+    <p class="subtitle">Capitalized Elixir functions compiled into SSR HTML + reactive JS ({note}).</p>
+
+    <Card title="Reactive Counter">
+      <Counter initial={3} label="Score" />
+    </Card>
+
+    <Card title="Interactive Todo List">
+      <TodoList />
+    </Card>
+
+    <Card title="Server Function (RPC)">
+      <ServerActionDemo />
+    </Card>
+
+    <footer>Built with Lyn © {year}</footer>
+  </main>
+end

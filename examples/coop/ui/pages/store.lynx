@@ -1,0 +1,20 @@
+defmodule Coop.Ui.Pages.Store do
+  alias Coop.Ui.Actions.Auth
+  alias Coop.Ui.Data.Store
+
+  def Store do
+    m = Auth.page_member()
+    data = Store.get_store_data(m["id"])
+    badges = Auth.member_badges(m["id"])
+
+    <Shell
+      title="Coop Online Store"
+      subtitle="Member-discounted groceries, home essentials & Appliance Loan checkout"
+      active_path="/store"
+      member={data["member"]}
+      badges={badges}
+    >
+      <StorePortal initial={data} />
+    </Shell>
+  end
+end

@@ -1,0 +1,931 @@
+defmodule Kanban.Ui.Actions.KanbanActions do
+  alias Kanban.App.{BoardEngine, ProjectRecord, User}
+  alias Lyn.{Auth, Db, Queue, Schedule}
+  alias Lyn.Auth.Session
+  alias Lyn.Db.{Model, ModelQuery, Query}
+  alias Lyn.Mail.{Mailer, Message}
+  alias Lyn.Runtime.Html
+  alias Lyn.Validation.Validator
+
+  def current_user do
+    case Auth.user() do
+      %{} = u -> u
+      _ -> nil
+    end
+  end
+
+  def require_user do
+    case current_user() do
+      %{} = u -> u
+      _ -> raise RuntimeError, "Please sign in first."
+    end
+  end
+
+  def require_lead do
+    u = require_user()
+
+    if not Auth.can?("manage_board") do
+      raise RuntimeError, "Admin or Lead role required for this action."
+    end
+
+    u
+  end
+
+  def demo_users do
+    User.query()
+    |> ModelQuery.order_by("id", "ASC")
+    |> ModelQuery.get()
+    |> Enum.map(&Model.to_map/1)
+  end
+
+  def list_projects do
+    ProjectRecord.query()
+    |> ModelQuery.order_by("id", "ASC")
+    |> ModelQuery.get()
+    |> Enum.map(&Model.to_map/1)
+    |> Enum.map(fn p ->
+      done_ids =
+        Db.table("columns")
+        |> Query.where("project_id", p["id"])
+        |> Query.where("is_done", 1)
+        |> Query.get()
+        |> Enum.map(&to_int(&1["id"]))
+        |> MapSet.new()
+
+      tasks = Db.table("tasks") |> Query.where("project_id", p["id"]) |> Query.get()
+      open = Enum.count(tasks, fn t -> not MapSet.member?(done_ids, to_int(t["column_id"])) end)
+
+      p
+      |> Map.put("open_count", open)
+      |> Map.put("total_count", length(tasks))
+    end)
+  end
+
+  def switch_user(user_id) do
+    uid = to_int(user_id)
+    u = Db.table("users") |> Query.where("id", uid) |> Query.first()
+    if is_nil(u), do: raise(RuntimeError, "User account not found.")
+
+    Session.put("kanban_uid", to_int(u["id"]))
+    Session.put("_lyn_auth_id", to_int(u["id"]))
+    Session.forget("kanban_signed_out")
+    Auth.clear_cache()
+    Map.delete(u, "password_hash")
+  end
+
+  def sign_in_user(email, password) do
+    clean =
+      Validator.validate!(
+        %{"email" => String.trim(to_string(email || "")), "password" => to_string(password || "")},
+        %{"email" => "required|email", "password" => "required|min:4"}
+      )
+
+    u = Db.table("users") |> Query.where("email", String.downcase(clean["email"])) |> Query.first()
+
+    if is_nil(u) or not Auth.verify(clean["password"], to_string(u["password_hash"] || "")) do
+      raise RuntimeError, "Invalid email or password (demo password is demo1234)."
+    end
+
+    switch_user(to_int(u["id"]))
+  end
+
+  def sign_out_user do
+    Session.forget("kanban_uid")
+    Session.forget("_lyn_auth_id")
+    Session.put("kanban_signed_out", true)
+    Auth.clear_cache()
+    true
+  end
+
+  def load_kanban_board(project_code \\ "SFL") do
+    projects = list_projects()
+    code = project_code |> to_string() |> String.trim() |> String.upcase()
+    project = Enum.find(projects, &(&1["code"] == code)) || List.first(projects)
+
+    if is_nil(project) do
+      %{"project" => nil, "projects" => [], "columns" => [], "tasks" => [], "sprints" => [], "users" => [], "activeSprintId" => 0}
+    else
+      pid = to_int(project["id"])
+      users = demo_users()
+      user_by_id = Map.new(users, &{to_int(&1["id"]), &1})
+
+      columns =
+        Db.table("columns")
+        |> Query.where("project_id", pid)
+        |> Query.order_by("position", "ASC")
+        |> Query.order_by("id", "ASC")
+        |> Query.get()
+
+      sprints =
+        Db.table("sprints")
+        |> Query.where("project_id", pid)
+        |> Query.order_by("id", "DESC")
+        |> Query.get()
+
+      active_sprint_id =
+        case Enum.find(sprints, &(&1["status"] == "active")) do
+          nil -> 0
+          s -> to_int(s["id"])
+        end
+
+      raw_tasks =
+        Db.table("tasks")
+        |> Query.where("project_id", pid)
+        |> Query.order_by("position", "ASC")
+        |> Query.order_by("id", "ASC")
+        |> Query.get()
+
+      comment_counts =
+        Db.table("task_comments")
+        |> Query.get()
+        |> Enum.frequencies_by(&to_int(&1["task_id"]))
+
+      att_counts =
+        Db.table("task_attachments")
+        |> Query.get()
+        |> Enum.frequencies_by(&to_int(&1["task_id"]))
+
+      today = Date.utc_today() |> Date.to_iso8601()
+
+      tasks =
+        Enum.map(raw_tasks, fn t ->
+          tid = to_int(t["id"])
+          aid = if t["assignee_id"] != nil, do: to_int(t["assignee_id"]), else: 0
+          assignee = if aid > 0, do: Map.get(user_by_id, aid), else: nil
+
+          checklist =
+            case JSON.decode(to_string(t["checklist_json"] || "[]")) do
+              {:ok, list} when is_list(list) -> list
+              _ -> []
+            end
+
+          check_done = Enum.count(checklist, fn ci -> ci["done"] == true end)
+          due = to_string(t["due_date"] || "")
+
+          labels =
+            to_string(t["labels"] || "")
+            |> String.split(",")
+            |> Enum.map(&String.trim/1)
+            |> Enum.reject(&(&1 == ""))
+
+          %{
+            "id" => tid,
+            "project_id" => pid,
+            "column_id" => to_int(t["column_id"]),
+            "sprint_id" => if(t["sprint_id"] != nil, do: to_int(t["sprint_id"]), else: 0),
+            "code" => to_string(t["code"]),
+            "title" => to_string(t["title"]),
+            "description" => to_string(t["description"] || ""),
+            "priority" => to_string(t["priority"]),
+            "type" => to_string(t["type"]),
+            "story_points" => to_int(t["story_points"]),
+            "assignee_id" => aid,
+            "assignee_name" => if(assignee, do: to_string(assignee["name"]), else: "Unassigned"),
+            "assignee_initials" => if(assignee, do: assignee["name"] |> to_string() |> String.slice(0, 2) |> String.upcase(), else: "?"),
+            "assignee_color" => if(assignee, do: to_string(assignee["avatar_color"]), else: "#64748b"),
+            "due_date" => due,
+            "is_overdue" => due != "" and due < today,
+            "labels" => labels,
+            "labels_csv" => to_string(t["labels"] || ""),
+            "position" => to_int(t["position"]),
+            "checklist" => checklist,
+            "check_total" => length(checklist),
+            "check_done" => check_done,
+            "comments_count" => Map.get(comment_counts, tid, 0),
+            "attachments_count" => Map.get(att_counts, tid, 0)
+          }
+        end)
+
+      col_count = length(columns)
+
+      norm_cols =
+        columns
+        |> Enum.with_index()
+        |> Enum.map(fn {c, ci} ->
+          %{
+            "id" => to_int(c["id"]),
+            "slug" => to_string(c["slug"]),
+            "name" => to_string(c["name"]),
+            "color" => to_string(c["color"]),
+            "wip_limit" => to_int(c["wip_limit"]),
+            "position" => to_int(c["position"]),
+            "is_done" => to_int(c["is_done"]) != 0,
+            "prev_col_id" => if(ci > 0, do: to_int(Enum.at(columns, ci - 1)["id"]), else: 0),
+            "next_col_id" => if(ci + 1 < col_count, do: to_int(Enum.at(columns, ci + 1)["id"]), else: 0)
+          }
+        end)
+
+      norm_sprints =
+        Enum.map(sprints, fn s ->
+          %{
+            "id" => to_int(s["id"]),
+            "name" => to_string(s["name"]),
+            "goal" => to_string(s["goal"] || ""),
+            "start_date" => to_string(s["start_date"]),
+            "end_date" => to_string(s["end_date"]),
+            "status" => to_string(s["status"])
+          }
+        end)
+
+      %{
+        "project" => project,
+        "projects" => projects,
+        "columns" => norm_cols,
+        "sprints" => norm_sprints,
+        "activeSprintId" => active_sprint_id,
+        "tasks" => tasks,
+        "users" => users
+      }
+    end
+  end
+
+  def move_kanban_task(task_id, target_column_id, before_task_id \\ 0) do
+    user = require_user()
+    BoardEngine.move_task(to_int(task_id), to_int(target_column_id), to_int(before_task_id), to_string(user["name"]))
+  end
+
+  def quick_create_task(project_id, column_id, title, sprint_id \\ 0) do
+    user = require_user()
+    pid = to_int(project_id)
+    cid = to_int(column_id)
+    sid = to_int(sprint_id)
+    clean = Validator.validate!(%{"title" => String.trim(to_string(title || ""))}, %{"title" => "required|min:2|max:180"})
+
+    proj = Db.table("projects") |> Query.where("id", pid) |> Query.first()
+    if is_nil(proj), do: raise(RuntimeError, "Project not found.")
+
+    created =
+      Db.transaction(fn ->
+        seq = to_int(proj["next_seq"])
+        code = "#{proj["code"]}-#{seq}"
+        Db.table("projects") |> Query.where("id", pid) |> Query.update(%{"next_seq" => seq + 1})
+
+        max_pos_row = Db.table("tasks") |> Query.where("column_id", cid) |> Query.order_by("position", "DESC") |> Query.first()
+        next_pos = if(max_pos_row, do: to_int(max_pos_row["position"]), else: 0) + 10
+        now = System.system_time(:second)
+
+        id =
+          Db.table("tasks")
+          |> Query.insert_get_id(%{
+            "project_id" => pid,
+            "column_id" => cid,
+            "sprint_id" => if(sid > 0, do: sid, else: nil),
+            "code" => code,
+            "title" => clean["title"],
+            "description" => "",
+            "priority" => "medium",
+            "type" => "feature",
+            "story_points" => 3,
+            "assignee_id" => nil,
+            "reporter_id" => to_int(user["id"]),
+            "due_date" => nil,
+            "labels" => "",
+            "position" => next_pos,
+            "checklist_json" => "[]",
+            "created_at" => now,
+            "updated_at" => now
+          })
+          |> String.to_integer()
+
+        %{"id" => id, "code" => code}
+      end)
+
+    BoardEngine.log_activity(pid, created["id"], to_string(user["name"]), "created_task", "Created #{created["code"]} (#{clean["title"]})")
+    created
+  end
+
+  def get_task_detail(task_id) do
+    tid = to_int(task_id)
+    t = Db.table("tasks") |> Query.where("id", tid) |> Query.first()
+    if is_nil(t), do: raise(RuntimeError, "Task not found.")
+
+    users = Db.table("users") |> Query.get() |> Map.new(&{to_int(&1["id"]), &1})
+
+    comments =
+      Db.table("task_comments")
+      |> Query.where("task_id", tid)
+      |> Query.order_by("created_at", "ASC")
+      |> Query.get()
+      |> Enum.map(fn c ->
+        author = Map.get(users, to_int(c["user_id"]), %{"name" => "Member", "avatar_color" => "#64748b"})
+
+        %{
+          "id" => to_int(c["id"]),
+          "author" => to_string(author["name"]),
+          "avatar_color" => to_string(author["avatar_color"]),
+          "body" => to_string(c["body"]),
+          "at" => fmt_short_dt(to_int(c["created_at"]))
+        }
+      end)
+
+    attachments =
+      Db.table("task_attachments")
+      |> Query.where("task_id", tid)
+      |> Query.order_by("created_at", "DESC")
+      |> Query.get()
+      |> Enum.map(fn a ->
+        %{
+          "id" => to_int(a["id"]),
+          "file_name" => to_string(a["file_name"]),
+          "mime_type" => to_string(a["mime_type"]),
+          "size_kb" => max(1, round(to_int(a["size_bytes"]) / 1024)),
+          "download_url" => "/api/attachments/#{to_int(a["id"])}/download"
+        }
+      end)
+
+    checklist =
+      case JSON.decode(to_string(t["checklist_json"] || "[]")) do
+        {:ok, list} when is_list(list) -> list
+        _ -> []
+      end
+
+    %{
+      "id" => to_int(t["id"]),
+      "code" => to_string(t["code"]),
+      "project_id" => to_int(t["project_id"]),
+      "column_id" => to_int(t["column_id"]),
+      "sprint_id" => if(t["sprint_id"] != nil, do: to_int(t["sprint_id"]), else: 0),
+      "title" => to_string(t["title"]),
+      "description" => to_string(t["description"] || ""),
+      "priority" => to_string(t["priority"]),
+      "type" => to_string(t["type"]),
+      "story_points" => to_int(t["story_points"]),
+      "assignee_id" => if(t["assignee_id"] != nil, do: to_int(t["assignee_id"]), else: 0),
+      "due_date" => to_string(t["due_date"] || ""),
+      "labels" => to_string(t["labels"] || ""),
+      "checklist" => checklist,
+      "comments" => comments,
+      "attachments" => attachments
+    }
+  end
+
+  def save_task_detail(task_id, title, description, column_id, sprint_id, priority, type, story_points, assignee_id, due_date, labels) do
+    user = require_user()
+    tid = to_int(task_id)
+    task = Db.table("tasks") |> Query.where("id", tid) |> Query.first()
+    if is_nil(task), do: raise(RuntimeError, "Task not found.")
+
+    clean =
+      Validator.validate!(
+        %{
+          "title" => String.trim(to_string(title || "")),
+          "priority" => to_string(priority || ""),
+          "type" => to_string(type || ""),
+          "story_points" => to_int(story_points)
+        },
+        %{
+          "title" => "required|min:2|max:180",
+          "priority" => "required|in:urgent,high,medium,low",
+          "type" => "required|in:feature,bug,chore,spike",
+          "story_points" => "integer|min:0|max:40"
+        }
+      )
+
+    sid = to_int(sprint_id)
+    aid = to_int(assignee_id)
+    due = String.trim(to_string(due_date || ""))
+
+    Db.table("tasks")
+    |> Query.where("id", tid)
+    |> Query.update(%{
+      "title" => clean["title"],
+      "description" => String.trim(to_string(description || "")),
+      "column_id" => to_int(column_id),
+      "sprint_id" => if(sid > 0, do: sid, else: nil),
+      "priority" => clean["priority"],
+      "type" => clean["type"],
+      "story_points" => to_int(clean["story_points"]),
+      "assignee_id" => if(aid > 0, do: aid, else: nil),
+      "due_date" => if(due != "", do: due, else: nil),
+      "labels" => String.trim(to_string(labels || "")),
+      "updated_at" => System.system_time(:second)
+    })
+
+    BoardEngine.log_activity(to_int(task["project_id"]), tid, to_string(user["name"]), "updated_task", "Updated #{task["code"]} (#{clean["title"]})")
+    true
+  end
+
+  def delete_kanban_task(task_id) do
+    user = require_lead()
+    tid = to_int(task_id)
+    task = Db.table("tasks") |> Query.where("id", tid) |> Query.first()
+
+    if is_nil(task) do
+      false
+    else
+      Db.transaction(fn ->
+        Db.table("task_comments") |> Query.where("task_id", tid) |> Query.delete()
+        Db.table("task_attachments") |> Query.where("task_id", tid) |> Query.delete()
+        Db.table("tasks") |> Query.where("id", tid) |> Query.delete()
+      end)
+
+      BoardEngine.log_activity(to_int(task["project_id"]), nil, to_string(user["name"]), "deleted_task", "Deleted #{task["code"]} (#{task["title"]})")
+      true
+    end
+  end
+
+  def add_checklist_item(task_id, text) do
+    user = require_user()
+    tid = to_int(task_id)
+    clean = Validator.validate!(%{"text" => String.trim(to_string(text || ""))}, %{"text" => "required|min:1|max:160"})
+    task = Db.table("tasks") |> Query.where("id", tid) |> Query.first()
+    if is_nil(task), do: raise(RuntimeError, "Task not found.")
+
+    items =
+      case JSON.decode(to_string(task["checklist_json"] || "[]")) do
+        {:ok, list} when is_list(list) -> list
+        _ -> []
+      end
+
+    updated = items ++ [%{"text" => clean["text"], "done" => false}]
+
+    Db.table("tasks")
+    |> Query.where("id", tid)
+    |> Query.update(%{"checklist_json" => JSON.encode!(updated), "updated_at" => System.system_time(:second)})
+
+    BoardEngine.log_activity(to_int(task["project_id"]), tid, to_string(user["name"]), "checklist", "Added subtask to #{task["code"]}")
+    updated
+  end
+
+  def toggle_checklist_item(task_id, index) do
+    require_user()
+    tid = to_int(task_id)
+    idx = to_int(index)
+    task = Db.table("tasks") |> Query.where("id", tid) |> Query.first()
+    if is_nil(task), do: raise(RuntimeError, "Task not found.")
+
+    items =
+      case JSON.decode(to_string(task["checklist_json"] || "[]")) do
+        {:ok, list} when is_list(list) -> list
+        _ -> []
+      end
+
+    if idx < 0 or idx >= length(items) do
+      items
+    else
+      updated =
+        List.update_at(items, idx, fn item ->
+          Map.put(item, "done", item["done"] != true)
+        end)
+
+      Db.table("tasks")
+      |> Query.where("id", tid)
+      |> Query.update(%{"checklist_json" => JSON.encode!(updated), "updated_at" => System.system_time(:second)})
+
+      updated
+    end
+  end
+
+  def add_task_comment(task_id, body) do
+    user = require_user()
+    tid = to_int(task_id)
+    clean = Validator.validate!(%{"body" => String.trim(to_string(body || ""))}, %{"body" => "required|min:1|max:1000"})
+    task = Db.table("tasks") |> Query.where("id", tid) |> Query.first()
+    if is_nil(task), do: raise(RuntimeError, "Task not found.")
+
+    Db.table("task_comments")
+    |> Query.insert(%{
+      "task_id" => tid,
+      "user_id" => to_int(user["id"]),
+      "body" => clean["body"],
+      "created_at" => System.system_time(:second)
+    })
+
+    BoardEngine.log_activity(to_int(task["project_id"]), tid, to_string(user["name"]), "commented", "Commented on #{task["code"]}")
+    get_task_detail(tid)["comments"]
+  end
+
+  def save_board_column(project_id, column_id, name, color, wip_limit) do
+    user = require_lead()
+    pid = to_int(project_id)
+    cid = to_int(column_id)
+    wip = to_int(wip_limit)
+
+    clean =
+      Validator.validate!(
+        %{"name" => String.trim(to_string(name || "")), "wip_limit" => wip},
+        %{"name" => "required|min:2|max:40", "wip_limit" => "integer|min:0|max:50"}
+      )
+
+    c_str = String.trim(to_string(color || ""))
+    hex = if Regex.match?(~r/^#[0-9a-fA-F]{6}\z/, c_str), do: c_str, else: "#6366f1"
+
+    if cid > 0 do
+      Db.table("columns")
+      |> Query.where("id", cid)
+      |> Query.update(%{"name" => clean["name"], "color" => hex, "wip_limit" => to_int(clean["wip_limit"])})
+
+      BoardEngine.log_activity(pid, nil, to_string(user["name"]), "updated_column", "Updated column '#{clean["name"]}' (WIP #{clean["wip_limit"]})")
+      cid
+    else
+      max_pos_row = Db.table("columns") |> Query.where("project_id", pid) |> Query.order_by("position", "DESC") |> Query.first()
+      slug_base = clean["name"] |> String.downcase() |> String.replace(~r/[^a-z0-9]+/, "_")
+      suffix = :crypto.strong_rand_bytes(2) |> Base.encode16(case: :lower)
+
+      new_id =
+        Db.table("columns")
+        |> Query.insert_get_id(%{
+          "project_id" => pid,
+          "slug" => "#{slug_base}_#{suffix}",
+          "name" => clean["name"],
+          "color" => hex,
+          "wip_limit" => to_int(clean["wip_limit"]),
+          "position" => if(max_pos_row, do: to_int(max_pos_row["position"]), else: 0) + 10,
+          "is_done" => 0
+        })
+        |> String.to_integer()
+
+      BoardEngine.log_activity(pid, nil, to_string(user["name"]), "created_column", "Added board column '#{clean["name"]}'")
+      new_id
+    end
+  end
+
+  def load_sprints_overview(project_code \\ "SFL") do
+    board = load_kanban_board(project_code)
+    proj = board["project"]
+
+    if is_nil(proj) do
+      %{"project" => nil, "projects" => [], "sprints" => [], "backlog" => [], "activeSprintId" => 0}
+    else
+      done_col_ids =
+        board["columns"]
+        |> Enum.filter(& &1["is_done"])
+        |> Enum.map(& &1["id"])
+        |> MapSet.new()
+
+      {tasks_by_sprint, backlog} =
+        Enum.reduce(board["tasks"], {%{}, []}, fn t, {by_sp, bl} ->
+          t2 = Map.put(t, "is_done", MapSet.member?(done_col_ids, t["column_id"]))
+
+          if t2["sprint_id"] > 0 do
+            {Map.update(by_sp, t2["sprint_id"], [t2], &(&1 ++ [t2])), bl}
+          else
+            {by_sp, bl ++ [t2]}
+          end
+        end)
+
+      sprints =
+        Enum.map(board["sprints"], fn s ->
+          items = Map.get(tasks_by_sprint, s["id"], [])
+          total_pts = Enum.reduce(items, 0, &(&2 + &1["story_points"]))
+          done_pts = Enum.reduce(items, 0, fn it, acc -> if it["is_done"], do: acc + it["story_points"], else: acc end)
+          pct = if total_pts > 0, do: round(done_pts / total_pts * 100), else: 0
+
+          s
+          |> Map.put("tasks", items)
+          |> Map.put("total_pts", total_pts)
+          |> Map.put("done_pts", done_pts)
+          |> Map.put("pct", pct)
+        end)
+
+      %{
+        "project" => proj,
+        "projects" => board["projects"],
+        "sprints" => sprints,
+        "backlog" => backlog,
+        "activeSprintId" => board["activeSprintId"]
+      }
+    end
+  end
+
+  def assign_task_sprint(task_id, sprint_id) do
+    user = require_user()
+    tid = to_int(task_id)
+    sid = to_int(sprint_id)
+    task = Db.table("tasks") |> Query.where("id", tid) |> Query.first()
+    if is_nil(task), do: raise(RuntimeError, "Task not found.")
+
+    Db.table("tasks")
+    |> Query.where("id", tid)
+    |> Query.update(%{"sprint_id" => if(sid > 0, do: sid, else: nil), "updated_at" => System.system_time(:second)})
+
+    BoardEngine.log_activity(
+      to_int(task["project_id"]),
+      tid,
+      to_string(user["name"]),
+      "sprint_move",
+      if(sid > 0, do: "Moved #{task["code"]} into sprint ##{sid}", else: "Moved #{task["code"]} to backlog")
+    )
+
+    true
+  end
+
+  def create_sprint(project_id, name, goal, start_date, end_date) do
+    user = require_lead()
+    pid = to_int(project_id)
+
+    clean =
+      Validator.validate!(
+        %{
+          "name" => String.trim(to_string(name || "")),
+          "start_date" => String.trim(to_string(start_date || "")),
+          "end_date" => String.trim(to_string(end_date || ""))
+        },
+        %{"name" => "required|min:2|max:80", "start_date" => "required", "end_date" => "required"}
+      )
+
+    id =
+      Db.table("sprints")
+      |> Query.insert_get_id(%{
+        "project_id" => pid,
+        "name" => clean["name"],
+        "goal" => String.trim(to_string(goal || "")),
+        "start_date" => clean["start_date"],
+        "end_date" => clean["end_date"],
+        "status" => "planned"
+      })
+      |> String.to_integer()
+
+    BoardEngine.log_activity(pid, nil, to_string(user["name"]), "created_sprint", "Planned sprint '#{clean["name"]}'")
+    id
+  end
+
+  def transition_sprint(sprint_id, status) do
+    user = require_lead()
+    sid = to_int(sprint_id)
+    st = to_string(status || "")
+    sprint = Db.table("sprints") |> Query.where("id", sid) |> Query.first()
+    if is_nil(sprint), do: raise(RuntimeError, "Sprint not found.")
+
+    pid = to_int(sprint["project_id"])
+
+    rolled_over =
+      Db.transaction(fn ->
+        case st do
+          "active" ->
+            Db.table("sprints") |> Query.where("project_id", pid) |> Query.where("status", "active") |> Query.update(%{"status" => "completed"})
+            Db.table("sprints") |> Query.where("id", sid) |> Query.update(%{"status" => "active"})
+            0
+
+          "completed" ->
+            Db.table("sprints") |> Query.where("id", sid) |> Query.update(%{"status" => "completed"})
+
+            done_ids =
+              Db.table("columns")
+              |> Query.where("project_id", pid)
+              |> Query.where("is_done", 1)
+              |> Query.get()
+              |> Enum.map(&to_int(&1["id"]))
+              |> MapSet.new()
+
+            next_sprint = Db.table("sprints") |> Query.where("project_id", pid) |> Query.where("status", "planned") |> Query.order_by("id", "ASC") |> Query.first()
+            next_sprint_id = if next_sprint, do: to_int(next_sprint["id"]), else: nil
+
+            Db.table("tasks")
+            |> Query.where("sprint_id", sid)
+            |> Query.get()
+            |> Enum.reduce(0, fn t, acc ->
+              if not MapSet.member?(done_ids, to_int(t["column_id"])) do
+                Db.table("tasks")
+                |> Query.where("id", to_int(t["id"]))
+                |> Query.update(%{"sprint_id" => next_sprint_id, "updated_at" => System.system_time(:second)})
+
+                acc + 1
+              else
+                acc
+              end
+            end)
+
+          _ ->
+            0
+        end
+      end)
+
+    suffix = if rolled_over > 0, do: " (#{rolled_over} unfinished rolled over)", else: ""
+    BoardEngine.log_activity(pid, nil, to_string(user["name"]), "sprint_#{st}", "Marked '#{sprint["name"]}' as #{st}#{suffix}")
+    %{"status" => st, "rolledOver" => rolled_over}
+  end
+
+  def load_team_workload do
+    users = demo_users()
+
+    done_col_ids =
+      Db.table("columns")
+      |> Query.where("is_done", 1)
+      |> Query.get()
+      |> Enum.map(&to_int(&1["id"]))
+      |> MapSet.new()
+
+    tasks = Db.table("tasks") |> Query.get()
+
+    init_stats =
+      Map.new(users, fn u ->
+        {to_int(u["id"]), %{"open_tasks" => 0, "open_pts" => 0, "done_pts" => 0, "urgent" => 0, "bugs" => 0}}
+      end)
+
+    {stats, un_cnt, un_pts} =
+      Enum.reduce(tasks, {init_stats, 0, 0}, fn t, {st, uc, up} ->
+        aid = if t["assignee_id"] != nil, do: to_int(t["assignee_id"]), else: 0
+        is_done = MapSet.member?(done_col_ids, to_int(t["column_id"]))
+        pts = to_int(t["story_points"])
+
+        cond do
+          aid == 0 or not Map.has_key?(st, aid) ->
+            if is_done, do: {st, uc, up}, else: {st, uc + 1, up + pts}
+
+          is_done ->
+            {Map.update!(st, aid, &Map.update!(&1, "done_pts", fn v -> v + pts end)), uc, up}
+
+          true ->
+            updated =
+              Map.update!(st, aid, fn s ->
+                s
+                |> Map.update!("open_tasks", &(&1 + 1))
+                |> Map.update!("open_pts", &(&1 + pts))
+                |> Map.update!("urgent", &(&1 + if(t["priority"] == "urgent", do: 1, else: 0)))
+                |> Map.update!("bugs", &(&1 + if(t["type"] == "bug", do: 1, else: 0)))
+              end)
+
+            {updated, uc, up}
+        end
+      end)
+
+    members =
+      Enum.map(users, fn u ->
+        st = Map.fetch!(stats, to_int(u["id"]))
+        cap = max(1, to_int(u["capacity_pts"]))
+        pct = round(st["open_pts"] / cap * 100)
+        status = cond do
+          pct > 100 -> "overloaded"
+          pct >= 75 -> "optimal"
+          true -> "available"
+        end
+
+        u
+        |> Map.merge(st)
+        |> Map.put("utilization_pct", pct)
+        |> Map.put("status", status)
+      end)
+
+    data_dir =
+      case System.get_env("KANBAN_DATA_DIR") do
+        d when is_binary(d) and d != "" -> d
+        _ -> Path.expand("../../data", __DIR__)
+      end
+
+    mail_log_path = Path.join(String.trim_trailing(data_dir, "/"), "mail.log")
+    mail_preview = if File.regular?(mail_log_path), do: File.read!(mail_log_path), else: ""
+
+    recent_mails =
+      mail_preview
+      |> String.split("=== LYN MAIL ")
+      |> Enum.map(&String.trim/1)
+      |> Enum.reject(&(&1 == ""))
+
+    %{
+      "members" => members,
+      "unassignedCount" => un_cnt,
+      "unassignedPts" => un_pts,
+      "sentDigestsCount" => length(recent_mails),
+      "lastDigest" => if(recent_mails != [], do: String.slice("=== LYN MAIL " <> List.last(recent_mails), 0, 500), else: "")
+    }
+  end
+
+  def send_sprint_digest(recipient_email) do
+    actor = require_lead()
+    clean = Validator.validate!(%{"email" => String.trim(to_string(recipient_email || ""))}, %{"email" => "required|email"})
+    team = load_team_workload()
+
+    member_lines =
+      Enum.map(team["members"], fn m ->
+        "- #{m["name"]} (#{m["title"]}): #{m["open_pts"]}/#{m["capacity_pts"]} pts (#{m["utilization_pct"]}%) · #{m["open_tasks"]} open tasks"
+      end)
+
+    lines =
+      ["SprintFlow Team Workload Digest (triggered by #{actor["name"]}):", ""] ++
+        member_lines ++
+        ["", "Unassigned backlog/sprint tasks: #{team["unassignedCount"]} (#{team["unassignedPts"]} pts)"]
+
+    body_text = Enum.join(lines, "\n")
+
+    msg =
+      Message.make()
+      |> Message.to(clean["email"])
+      |> Message.subject("SprintFlow Workload Digest — #{Calendar.strftime(DateTime.utc_now(), "%b %-d, %Y")}")
+      |> Message.text(body_text)
+      |> Message.html("<h2>SprintFlow Workload Digest</h2><pre>#{Html.escape(body_text)}</pre>")
+
+    job_id = Mailer.queue(msg, queue: "mail")
+    Queue.work_next("mail")
+    BoardEngine.log_activity(1, nil, to_string(actor["name"]), "sent_digest", "Queued & delivered sprint digest email to #{clean["email"]}")
+    %{"jobId" => job_id, "to" => clean["email"]}
+  end
+
+  def load_insights(project_code \\ "SFL") do
+    board = load_kanban_board(project_code)
+    proj = board["project"]
+    pid = if proj, do: to_int(proj["id"]), else: 1
+
+    {prio_counts, type_counts} =
+      Enum.reduce(
+        board["tasks"],
+        {%{"urgent" => 0, "high" => 0, "medium" => 0, "low" => 0}, %{"feature" => 0, "bug" => 0, "chore" => 0, "spike" => 0}},
+        fn t, {pc, tc} ->
+          pc2 = if Map.has_key?(pc, t["priority"]), do: Map.update!(pc, t["priority"], &(&1 + 1)), else: pc
+          tc2 = if Map.has_key?(tc, t["type"]), do: Map.update!(tc, t["type"], &(&1 + 1)), else: tc
+          {pc2, tc2}
+        end
+      )
+
+    activities =
+      Db.table("activities")
+      |> Query.where("project_id", pid)
+      |> Query.order_by("created_at", "DESC")
+      |> Query.limit(20)
+      |> Query.get()
+      |> Enum.map(fn a ->
+        %{
+          "id" => to_int(a["id"]),
+          "actor" => to_string(a["actor_name"]),
+          "action" => to_string(a["action"]),
+          "summary" => to_string(a["summary"]),
+          "at" => fmt_short_dt(to_int(a["created_at"]))
+        }
+      end)
+
+    scheduled_tasks =
+      Enum.map(Schedule.all(), fn t ->
+        next_run = Schedule.Task.next_run_date(t) |> Calendar.strftime("%Y-%m-%d %H:%M")
+        %{"name" => t.name, "expression" => t.expression, "description" => t.description, "nextRun" => next_run}
+      end)
+
+    %{
+      "project" => proj,
+      "projects" => board["projects"],
+      "totalTasks" => length(board["tasks"]),
+      "priorities" => prio_counts,
+      "types" => type_counts,
+      "activities" => activities,
+      "recentJobs" => my_recent_jobs(8),
+      "scheduledTasks" => scheduled_tasks
+    }
+  end
+
+  def dispatch_auto_balance(project_id) do
+    actor = require_lead()
+    job_id = Queue.dispatch("auto_balance_sprint", %{"project_id" => to_int(project_id), "actor" => to_string(actor["name"])}, queue: "default", owner: actor["id"])
+    %{"jobId" => job_id}
+  end
+
+  def dispatch_project_export(project_id) do
+    actor = require_user()
+    job_id = Queue.dispatch("export_project_csv", %{"project_id" => to_int(project_id), "actor" => to_string(actor["name"])}, queue: "default", owner: actor["id"])
+    %{"jobId" => job_id}
+  end
+
+  def process_kanban_jobs(max \\ 5) do
+    lim = max(1, to_int(max))
+
+    processed =
+      Enum.reduce_while(1..lim, 0, fn _, acc ->
+        if Queue.work_next("default") == :processed, do: {:cont, acc + 1}, else: {:halt, acc}
+      end)
+
+    %{"processed" => processed, "recent" => my_recent_jobs(5)}
+  end
+
+  def my_recent_jobs(limit) do
+    recent = Queue.recent_progress(to_int(limit) * 5)
+    me = case current_user() do %{"id" => id} -> id; _ -> nil end
+
+    if is_nil(me) do
+      []
+    else
+      recent
+      |> Enum.filter(fn j -> Queue.is_owner?(to_int(j["jobId"]), me) end)
+      |> Enum.take(to_int(limit))
+      |> Enum.map(fn j -> Map.put_new(j, "step", j["message"]) end)
+    end
+  end
+
+  def owns_job(job_id) do
+    me = case current_user() do %{"id" => id} -> id; _ -> nil end
+    me != nil and Queue.is_owner?(to_int(job_id), me)
+  end
+
+  def trigger_scheduled_tasks do
+    require_lead()
+
+    ran =
+      Enum.map(Schedule.all(), fn t ->
+        Schedule.Task.execute(t)
+        t.name
+      end)
+
+    %{"ran" => ran}
+  end
+
+  defp fmt_short_dt(unix) when is_integer(unix) and unix > 0 do
+    unix |> DateTime.from_unix!() |> Calendar.strftime("%b %-d, %H:%M")
+  end
+  defp fmt_short_dt(_), do: ""
+
+  defp to_int(v) when is_integer(v), do: v
+  defp to_int(v) when is_binary(v) do
+    case Integer.parse(String.trim(v)) do
+      {n, _} -> n
+      :error -> 0
+    end
+  end
+  defp to_int(_), do: 0
+end

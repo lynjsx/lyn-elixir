@@ -1,0 +1,265 @@
+defmodule Coop.Ui.Pages.Index do
+  alias Coop.Ui.Actions.Auth
+  alias Coop.Ui.Data.Store
+  alias Coop.Ui.Lib.Format
+
+  def respond_dash_co_maker(request_id :: integer, decision :: string) do
+    case Auth.require_active_member() do
+      nil -> %{"ok" => false, "error" => "Sign in required."}
+      m -> Store.respond_co_maker(m["id"], request_id, decision, "Responded from dashboard")
+    end
+  end
+
+  def DashboardCoMakerAlerts(initial) do
+    list = state(initial)
+    msg = state("")
+
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Co-Maker Guarantee Requests</h2>
+          <div class="card-sub">Members asking you to co-guarantee their loan application</div>
+        </div>
+        <a class="btn btn-sm" href="/loans">Open Loans Portal</a>
+      </div>
+      {if msg != "" do
+        <div class="alert alert-info" style={%{"margin-bottom" => "12px"}}>{msg}</div>
+      else
+        nil
+      end}
+      {if length(list) == 0 do
+        <div class="empty-state">No pending co-maker invitations right now.</div>
+      else
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Loan #</th>
+                <th>Borrower</th>
+                <th class="num">Guaranteed Share</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {Enum.map(list, fn req ->
+                <tr key={req["id"]}>
+                  <td class="mono">{req["loanNumber"]}</td>
+                  <td>{req["borrowerName"]}</td>
+                  <td class="num">
+                    ₱{case number_format(req["guaranteedAmount"], 3) do
+                      fv ->
+                        cond do
+                          String.ends_with?(fv, ".000") -> String.slice(fv, 0, String.length(fv) - 4)
+                          String.ends_with?(fv, "00") -> String.slice(fv, 0, String.length(fv) - 2)
+                          String.ends_with?(fv, "0") -> String.slice(fv, 0, String.length(fv) - 1)
+                          true -> fv
+                        end
+                    end}
+                  </td>
+                  <td>
+                    <div class="row-actions">
+                      <button
+                        type="button"
+                        class="btn btn-primary btn-sm"
+                        onClick={fn ->
+                          res = respond_dash_co_maker(req["id"], "accept")
+
+                          if res["ok"] do
+                            list = Enum.filter(list, fn x -> x["id"] != req["id"] end)
+                            msg = "Co-maker guarantee accepted."
+                          else
+                            msg = res["error"] || "Unable to respond."
+                          end
+                        end}
+                      >
+                        Accept
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-danger btn-sm"
+                        onClick={fn ->
+                          res = respond_dash_co_maker(req["id"], "decline")
+
+                          if res["ok"] do
+                            list = Enum.filter(list, fn x -> x["id"] != req["id"] end)
+                            msg = "Co-maker request declined."
+                          else
+                            msg = res["error"] || "Unable to respond."
+                          end
+                        end}
+                      >
+                        Decline
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              end)}
+            </tbody>
+          </table>
+        </div>
+      end}
+    </div>
+  end
+
+  def RoleSwitcher do
+    busy = state(false)
+
+    <div class="row-actions">
+      <button class="btn btn-sm" type="button" disabled={busy} onClick={fn -> busy = true; dest = Auth.switch_demo("elena@coop.local"); navigate(dest, reload: true) end}>
+        Elena (Board Chair)
+      </button>
+      <button class="btn btn-sm" type="button" disabled={busy} onClick={fn -> busy = true; dest = Auth.switch_demo("marco@coop.local"); navigate(dest, reload: true) end}>
+        Marco (Loan Officer)
+      </button>
+      <button class="btn btn-sm" type="button" disabled={busy} onClick={fn -> busy = true; dest = Auth.switch_demo("carla@coop.local"); navigate(dest, reload: true) end}>
+        Carla (Member)
+      </button>
+      <button class="btn btn-sm" type="button" disabled={busy} onClick={fn -> busy = true; dest = Auth.switch_demo("sofia@coop.local"); navigate(dest, reload: true) end}>
+        Sofia (Store &amp; Petty Cash)
+      </button>
+      <button class="btn btn-sm" type="button" disabled={busy} onClick={fn -> busy = true; dest = Auth.switch_demo("david@coop.local"); navigate(dest, reload: true) end}>
+        David (Treasurer)
+      </button>
+      <button class="btn btn-sm" type="button" disabled={busy} onClick={fn -> busy = true; dest = Auth.switch_demo("ramon@coop.local"); navigate(dest, reload: true) end}>
+        Ramon (Director)
+      </button>
+    </div>
+  end
+
+  def Index do
+    m = Auth.page_member()
+    data = Store.get_dashboard_data(m["id"])
+    member = data["member"]
+    total_savings = member["shareCapital"] + member["regularSavings"] + member["timeDeposit"]
+    net_equity = total_savings - data["loanBalance"]
+
+    <Shell
+      title="Cooperative Dashboard"
+      subtitle="Welcome back to BayaniCoop Multi-Purpose Cooperative"
+      active_path="/"
+      member={member}
+      badges={data["badges"]}
+    >
+      <div class="grid grid-4">
+        <div class="stat-card">
+          <span class="stat-label">Total Savings &amp; CBU</span>
+          <span class="stat-value">₱{Format.fmt(total_savings)}</span>
+          <span class="stat-note">CBU ₱{Format.fmt(member["shareCapital"])} · Reg ₱{Format.fmt(member["regularSavings"])}</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Active Loan Balance</span>
+          <span class="stat-value">₱{Format.fmt(data["loanBalance"])}</span>
+          <span class="stat-note">Net Member Equity: ₱{Format.fmt(net_equity)}</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Co-Maker Exposure</span>
+          <span class="stat-value">₱{Format.fmt(data["coMakerExposure"])}</span>
+          <span class="stat-note">{data["pendingCoMakerCount"]} pending invitation(s)</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Raffle &amp; Rewards</span>
+          <span class="stat-value">{data["myTicketCount"]} Tickets</span>
+          <span class="stat-note">{member["rewardPoints"]} Coop Mart points</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Quick Role Switcher (Demo)</h2>
+            <div class="card-sub">Switch perspectives across Member, Loan Officer, Store Clerk, Treasurer, and Board Chair</div>
+          </div>
+        </div>
+        <RoleSwitcher />
+      </div>
+
+      <div class="grid grid-2">
+        <DashboardCoMakerAlerts initial={data["pendingCoMakerList"]} />
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Open Board Resolutions</h2>
+              <div class="card-sub">Active cooperative governance items</div>
+            </div>
+            <a class="btn btn-sm" href="/board">Board Portal</a>
+          </div>
+          {if length(data["openResolutions"]) == 0 do
+            <div class="empty-state">No open board resolutions.</div>
+          else
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>Code</th><th>Title</th><th>Votes</th></tr>
+                </thead>
+                <tbody>
+                  {Enum.map(data["openResolutions"], fn res ->
+                    <tr key={res["id"]}>
+                      <td class="mono">{res["code"]}</td>
+                      <td>{res["title"]}</td>
+                      <td><span class="badge badge-info">{length(res["votes"])} cast</span></td>
+                    </tr>
+                  end)}
+                </tbody>
+              </table>
+            </div>
+          end}
+        </div>
+      </div>
+
+      <div class="grid grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Recent Account Transactions</h2>
+              <div class="card-sub">Latest movements in your cooperative ledger</div>
+            </div>
+            <a class="btn btn-sm" href="/balances">Full Balance View</a>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Ref</th><th>Account</th><th>Description</th><th class="num">Amount</th></tr>
+              </thead>
+              <tbody>
+                {Enum.map(data["recentTxns"], fn txn ->
+                  <tr key={txn["id"]}>
+                    <td class="mono">{txn["reference"]}</td>
+                    <td>{txn["accountType"]}</td>
+                    <td>{txn["note"]}</td>
+                    <td class="num">₱{Format.fmt(txn["amount"])}</td>
+                  </tr>
+                end)}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Cooperative Activity Feed</h2>
+              <div class="card-sub">Recent approvals, disbursements, and store orders</div>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Actor</th><th>Action</th><th>Detail</th></tr>
+              </thead>
+              <tbody>
+                {Enum.map(data["recentAudit"], fn al ->
+                  <tr key={al["id"]}>
+                    <td><strong>{al["actorName"]}</strong></td>
+                    <td><span class="badge">{al["action"]}</span></td>
+                    <td>{al["detail"]}</td>
+                  </tr>
+                end)}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </Shell>
+  end
+end

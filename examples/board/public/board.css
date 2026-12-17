@@ -1,0 +1,40 @@
+* { box-sizing: border-box; }
+body { margin: 0; font: 15px/1.45 system-ui, sans-serif; background: #f4f5f7; color: #1d2330; }
+main { max-width: 640px; margin: 40px auto; padding: 0 16px; }
+button { font: inherit; cursor: pointer; border: 1px solid #cdd2db; background: #fff; border-radius: 6px; padding: 3px 10px; }
+button:disabled { opacity: .5; cursor: default; }
+
+.board header { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+.board h1 { font-size: 24px; margin: 0 auto 0 0; }
+
+.toolbar { display: flex; align-items: center; gap: 6px; margin-bottom: 12px; color: #5a6475; }
+.toolbar button.on { background: #1d2330; color: #fff; border-color: #1d2330; }
+.toolbar label { margin-left: auto; }
+
+.tasks { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.card { background: #fff; border: 1px solid #e1e4ea; border-radius: 10px; padding: 10px 12px; }
+.card.done .title { text-decoration: line-through; color: #8a93a3; }
+.row { display: flex; align-items: center; gap: 8px; }
+.row .title { flex: 1; text-align: left; border: 0; padding: 0; background: none; font-weight: 600; }
+.remove { border: 0; background: none; color: #8a93a3; font-size: 18px; padding: 0 4px; }
+.remove:hover { color: #c0392b; }
+.avatar-button { border: 0; background: none; padding: 0; }
+
+.pill { font-size: 12px; padding: 1px 8px; border-radius: 999px; background: #e9ecf1; color: #3b4352; white-space: nowrap; }
+.pill.big { background: #fde8c8; color: #8a4b00; }
+.avatar { display: inline-grid; place-items: center; width: 28px; height: 28px; border-radius: 50%;
+  background: #3a63d8; color: #fff; font-size: 11px; font-weight: 700; }
+
+.checklist { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin: 8px 0 0 26px; font-size: 13px; }
+.checklist label { display: flex; align-items: center; gap: 4px; color: #3b4352; }
+.checklist label.ticked { color: #8a93a3; text-decoration: line-through; }
+.progress { font-weight: 700; color: #8a93a3; }
+.progress.all { color: #1e8e3e; }
+
+.details { margin: 8px 0 0 26px; font-size: 14px; color: #3b4352; }
+.details p { margin: 4px 0; }
+.details .owner { color: #8a93a3; }
+
+.empty { text-align: center; color: #8a93a3; padding: 24px; }
+.add { display: flex; gap: 8px; margin-top: 12px; }
+.add input { flex: 1; font: inherit; padding: 6px 10px; border: 1px solid #cdd2db; border-radius: 6px; }

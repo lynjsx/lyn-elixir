@@ -1,0 +1,5 @@
+def Layout(children \\ nil) do
+  Page.title("Sprint board")
+  Page.head("<link rel=\"stylesheet\" href=\"/board.css\">")
+  <main>{children}</main>
+end
