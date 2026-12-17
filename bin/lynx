@@ -19,7 +19,11 @@ fi
 export LYN_CALLER_CWD="$CALLER_CWD"
 export LYN_PACKAGE_ROOT="$ROOT_DIR"
 
-exec elixir \
+# The language server reads bytes. Erlang 27 decodes what it reads ahead, before the server can ask for bytes itself
+IO_ENCODING=()
+if [ "${1:-}" = "lsp" ]; then IO_ENCODING=(--erl "-kernel standard_io_encoding latin1"); fi
+
+exec elixir ${IO_ENCODING[@]+"${IO_ENCODING[@]}"} \
   -pa "$EBIN" \
   -e 'Application.ensure_all_started(:lyn); Lyn.Cli.Application.main(System.argv())' \
   -- "$@"

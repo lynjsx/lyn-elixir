@@ -15,7 +15,7 @@ defmodule Lyn.LspStdioTest do
     on_exit(fn -> File.rm(path) end)
 
     {output, status} =
-      System.cmd("sh", ["-c", "exec elixir -pa \"$1\" -e 'Lyn.Cli.Application.main([\"lsp\"])' < \"$2\"", "sh", ebin, path], env: [{"LC_ALL", locale}, {"LANG", locale}])
+      System.cmd("sh", ["-c", "exec elixir --erl '-kernel standard_io_encoding latin1' -pa \"$1\" -e 'Lyn.Cli.Application.main([\"lsp\"])' < \"$2\"", "sh", ebin, path], env: [{"LC_ALL", locale}, {"LANG", locale}])
 
     assert status == 0
     frames(output, %{notes: []})
