@@ -34,7 +34,8 @@ defmodule Lyn.Compiler.JsxAst do
   end
 
   defmodule Expr do
-    defstruct code: "", offset: 0, nested_jsx: %{}
+    # ast: the parsed code (see FileCompiler); resolved: it is what the browser computes (see Lyn.Compiler.Flow)
+    defstruct code: "", offset: 0, nested_jsx: %{}, ast: nil, resolved: false
   end
 end
 

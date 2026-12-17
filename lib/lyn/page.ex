@@ -125,6 +125,9 @@ defmodule Lyn.Page do
 
   def title(t), do: title(to_string(t))
 
+  @doc "The title the page has so far."
+  def current_title, do: page_state().title || "Lyn App"
+
   def status(code) when is_integer(code) and code >= 100 and code <= 599 do
     st = page_state()
     State.pput(:lyn_page, %{st | status: code})

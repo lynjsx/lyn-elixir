@@ -34,7 +34,7 @@ defmodule Lyn.Compiler.ClientEmitter do
   @map_fns MapSet.new(~w(get put delete merge keys values has_key? take drop update))
 
   @kernel_fns MapSet.new(~w(
-    to_string length map_size elem abs round trunc floor ceil min max rem div
+    to_string length map_size elem hd tl abs round trunc floor ceil min max rem div
     is_nil is_binary is_integer is_float is_number is_boolean is_list is_map is_atom
     trim strtolower strtoupper strlen str_contains str_starts_with str_ends_with
     str_replace sprintf number_format json_encode json_decode rawurlencode escape_html
@@ -55,6 +55,50 @@ defmodule Lyn.Compiler.ClientEmitter do
   - `bound`: MapSet of JS-local parameter/variable names in scope
   - `async_ref`: Agent/process key tracking whether handler used `await`
   """
+  def kernel_fn?(name), do: MapSet.member?(@kernel_fns, name)
+  def js_global?(name), do: MapSet.member?(@js_globals, name)
+
+  @doc "Whether the browser has `mod.fun` of Elixir's standard library (see runtime/elixir.js)."
+  def supports?("String", f), do: MapSet.member?(@string_fns, f)
+  def supports?("Enum", f), do: MapSet.member?(@enum_fns, f)
+  def supports?("List", f), do: MapSet.member?(@list_fns, f)
+  def supports?("Map", f), do: MapSet.member?(@map_fns, f)
+  def supports?("Integer", f), do: f == "to_string"
+  def supports?("Float", f), do: f in ["round", "to_string"]
+  def supports?("Exception", f), do: f == "message"
+  def supports?("URI", f), do: f in ["encode_www_form", "encode_query"]
+  def supports?(m, f) when m in ["Page", "Lyn.Page"], do: f in ["path", "title", "head", "redirect"]
+  def supports?(m, f) when m in ["Permissions", "Lyn.Permissions"], do: f in ["allowed?", "allowed"]
+  def supports?(m, _) when m in ["ZIndex", "Lyn.Ui.ZIndex"], do: true
+  def supports?(_, _), do: nil
+
+  @lyn_modules ~w(Auth Context Db Live Mail Queue Schedule Storage)
+
+  @doc """
+  Whether browser code can call `mod.fun`: `:ok` when the browser has it, when it's one of the browser's own objects, or
+  when it may be a server function of another .lynx file; `:no` for what only the server has.
+  """
+  def module_fn(mod, fun, arity, aliases) do
+    known = supports?(mod, fun)
+
+    cond do
+      mod == "Enum" and fun == "reduce" and arity == 2 -> :no
+      known == true -> :ok
+      known == false -> :no
+      Map.has_key?(aliases, mod) -> :ok
+      mod in @lyn_modules -> :no
+      elixir_module?(mod, fun, arity) -> :no
+      true -> :ok
+    end
+  end
+
+  defp elixir_module?(mod, fun, arity) do
+    module = Module.concat([mod])
+    ours = match?({:module, _}, Code.ensure_loaded(module)) and not function_exported?(module, :__lyn_register__, 0)
+    # (Date and JSON are also objects of the browser)
+    ours and (not js_global?(mod) or Enum.any?(module.module_info(:exports), fn {f, a} -> Atom.to_string(f) == fun and a == arity end))
+  end
+
   def parse_expr!(code) when is_binary(code) do
     pre = preprocess_js_arrows(code)
 
@@ -145,14 +189,17 @@ defmodule Lyn.Compiler.ClientEmitter do
     "#{async_kw}#{param_sig} => { #{body_js} }"
   end
 
-  @doc "Emits a hoisted local helper closure `(s, p, ...params) => { ... }` returning `{async?, params_js, body_js}`."
+  @doc """
+  Emits a hoisted local helper closure `(s, p, ...params) => { ... }` returning `{async?, params_js, body_js}`. Like any
+  Elixir function, it gives its last value.
+  """
   def emit_hoisted_helper({:fn, _, [{:->, _, [params, body]}]}, env) do
     param_names = extract_param_names(params)
     bound = Enum.reduce(param_names, env.bound, &MapSet.put(&2, &1))
     env2 = %{env | mode: :handler, bound: bound}
 
     Process.put(:lyn_ce_async, false)
-    body_js = emit_statements(body, env2)
+    body_js = emit_returning(body, env2)
     async? = Process.get(:lyn_ce_async, false)
     params_js = Enum.map_join(param_names, ", ", &js_id/1)
     {async?, params_js, body_js}
@@ -181,11 +228,11 @@ defmodule Lyn.Compiler.ClientEmitter do
           case attr do
             %Attribute{kind: :bool} -> "true"
             %Attribute{kind: :string, value: s} -> JSON.encode!(s)
-            %Attribute{kind: :expr, value: %Expr{code: c}} ->
+            %Attribute{kind: :expr, value: %Expr{} = e} ->
               if Attribute.event_handler?(attr) do
-                emit_handler(c, env)
+                emit_handler(code_of(e), env)
               else
-                emit_render_expr(c, env)
+                emit_render_expr(code_of(e), env)
               end
           end
 
@@ -230,8 +277,7 @@ defmodule Lyn.Compiler.ClientEmitter do
       |> Enum.map(fn attr ->
         cond do
           Attribute.event_handler?(attr) ->
-            %Attribute{value: %Expr{code: c}} = attr
-            "#{JSON.encode!(attr.name)}: #{emit_handler(c, env)}"
+            "#{JSON.encode!(attr.name)}: #{emit_handler(code_of(attr.value), env)}"
 
           attr.kind == :bool ->
             "#{JSON.encode!(attr.name)}: true"
@@ -240,7 +286,7 @@ defmodule Lyn.Compiler.ClientEmitter do
             "#{JSON.encode!(attr.name)}: #{JSON.encode!(attr.value)}"
 
           attr.kind == :expr ->
-            "#{JSON.encode!(attr.name)}: #{emit_render_expr(attr.value.code, env)}"
+            "#{JSON.encode!(attr.name)}: #{emit_render_expr(code_of(attr.value), env)}"
         end
       end)
 
@@ -258,13 +304,20 @@ defmodule Lyn.Compiler.ClientEmitter do
     "(__pe.php.is_allowed(#{JSON.encode!(perm)}) ? #{inner_js} : null)"
   end
 
+  defp wrap_permission_js(%Attribute{value: %Expr{resolved: true, ast: test}}, inner_js, env) do
+    "(__pe.php.ex_truthy(#{emit_ast(test, env)}) ? #{inner_js} : null)"
+  end
+
   defp wrap_permission_js(%Attribute{kind: :expr, value: %Expr{code: c}}, inner_js, env) do
     "(__pe.php.is_allowed(#{emit_render_expr(c, env)}) ? #{inner_js} : null)"
   end
 
   defp emit_jsx_child(%Text{value: v}, _env), do: JSON.encode!(v)
   defp emit_jsx_child(%Element{} = el, env), do: emit_jsx_element(el, env)
-  defp emit_jsx_child(%Expr{code: code}, env), do: emit_render_expr(code, env)
+  defp emit_jsx_child(%Expr{} = e, env), do: emit_render_expr(code_of(e), env)
+
+  defp code_of(%Expr{ast: nil, code: code}), do: code
+  defp code_of(%Expr{ast: ast}), do: ast
 
   defp emit_statements({:__block__, _, stmts}, env) do
     {js_stmts, _env2} =
@@ -279,6 +332,66 @@ defmodule Lyn.Compiler.ClientEmitter do
     {js, _} = emit_stmt(single, env)
     js
   end
+
+  # The body of a function, whose last statement is its value
+  defp emit_returning({:__block__, _, stmts}, env) when stmts != [] do
+    {init, [last]} = Enum.split(stmts, -1)
+    {js, env2} = Enum.map_reduce(init, env, &emit_stmt/2)
+    Enum.join(js ++ [emit_returning(last, env2)], "; ")
+  end
+
+  defp emit_returning({:if, _, [test, blocks]}, env) do
+    c = emit_ast(test, env)
+    otherwise = Keyword.get(blocks, :else)
+    "if (__pe.php.ex_truthy(#{c})) { #{emit_returning(Keyword.get(blocks, :do), env)} } else { #{emit_returning(otherwise, env)} }"
+  end
+
+  defp emit_returning({:__lyn_do__, _, [items, body]}, env) do
+    {js, env2} = emit_items(items, env)
+    "{ #{js}; #{emit_returning(body, env2)} }"
+  end
+
+  defp emit_returning({:=, _, [{var, _, nil}, _]} = stmt, env) when is_atom(var) do
+    {js, env2} = emit_stmt(stmt, env)
+    "#{js}; return #{emit_ast({var, [], nil}, env2)}"
+  end
+
+  defp emit_returning({kw, _, _} = stmt, env) when kw in [:=, :try, :unless, :__lyn_seq__], do: emit_statements(stmt, env)
+  defp emit_returning(ast, env), do: "return #{emit_ast(ast, env)}"
+
+  # What a __lyn_do__ starts with: values computed on their first use, or at once in a handler
+  defp emit_items(items, env) do
+    {js, env} =
+      Enum.map_reduce(items, env, fn
+        {:let, name, 0, v}, e -> {"let #{js_id(name)} = #{emit_ast(v, e)}", %{e | bound: MapSet.put(e.bound, name)}}
+        {:let, name, _, v}, e -> {"const #{js_id(name)} = ((f, v) => () => (v || (v = [f()]))[0])(() => #{emit_ast(v, e)})", e}
+        {:run, v}, e -> emit_stmt(v, e)
+      end)
+
+    {Enum.join(js, "; "), env}
+  end
+
+  # (() => { ... })(), or awaited when the code in it waits for the server
+  defp emit_iife(fun) do
+    outer = Process.get(:lyn_ce_async, false)
+    Process.put(:lyn_ce_async, false)
+    body = fun.()
+    inner = Process.get(:lyn_ce_async, false)
+    Process.put(:lyn_ce_async, outer or inner)
+    if inner, do: "(await (async () => { #{body} })())", else: "((() => { #{body} })())"
+  end
+
+  defp emit_stmt({:__lyn_seq__, _, [stmts]}, env) do
+    {js, env2} = Enum.map_reduce(stmts, env, &emit_stmt/2)
+    {Enum.join(js, "; "), env2}
+  end
+
+  defp emit_stmt({:__lyn_do__, _, [items, body]}, env) do
+    {js, env2} = emit_items(items, env)
+    {"{ #{js}; #{emit_statements(body, env2)} }", env}
+  end
+
+  defp emit_stmt({:__block__, _, stmts}, env) when stmts != [], do: {"{ #{emit_statements({:__block__, [], stmts}, env)} }", env}
 
   defp emit_stmt({:=, _, [{var, _, nil}, rhs]}, env) when is_atom(var) do
     name = Atom.to_string(var)
@@ -385,6 +498,43 @@ defmodule Lyn.Compiler.ClientEmitter do
 
   # General tuple
   def emit_ast({:{}, _, elems}, env), do: "[#{Enum.map_join(elems, ", ", &emit_ast(&1, env))}]"
+
+  # What Lyn.Compiler.Flow resolved: state, sent values and the server's decisions, names computed again where they are read
+  def emit_ast({:__lyn_state__, _, [name]}, _env), do: "s[#{JSON.encode!(name)}]"
+  def emit_ast({:__lyn_if__, _, [id]}, _env), do: "p[\"?#{id}\"]"
+  def emit_ast({:__lyn_server__, _, [code]}, _env), do: "p[#{JSON.encode!(Lyn.Compiler.Flow.value_key(code))}]"
+  def emit_ast({:__lyn_static__, _, [_, _, form]}, env), do: emit_ast(form, env)
+  def emit_ast({:__lyn_derived__, _, [_, v]}, env), do: "(#{emit_ast(v, env)})"
+  def emit_ast({:__lyn_let__, _, [name, _]}, _env), do: "#{js_id(name)}()"
+  def emit_ast({:__lyn_js__, _, [name, _]}, _env), do: js_id(name)
+  def emit_ast({:__lyn_jsx__, _, [el]}, env), do: emit_jsx_element(el, env)
+  def emit_ast({:__lyn_fnref__, _, [name]}, _env), do: "((..._a) => __lh_#{name}(s, p, ..._a))"
+
+  def emit_ast({:__lyn_local__, _, [name, path]}, _env) do
+    Enum.reduce(path, "p[#{JSON.encode!(name)}]", fn key, js -> "__pe.php.ex_get(#{js}, #{JSON.encode!(key)})" end)
+  end
+
+  def emit_ast({:__lyn_do__, _, [items, body]}, env) do
+    emit_iife(fn ->
+      {js, env2} = emit_items(items, env)
+      "#{js}; return #{emit_ast(body, env2)};"
+    end)
+  end
+
+  def emit_ast({:__lyn_seq__, _, [_]} = seq, env) do
+    emit_iife(fn -> seq |> emit_stmt(env) |> elem(0) end)
+  end
+
+  # A tuple or a list of a size, in a pattern
+  def emit_ast({:__lyn_size__, _, [x, n]}, env), do: "((_v) => Array.isArray(_v) && _v.length === #{n})(#{emit_ast(x, env)})"
+  def emit_ast({:__lyn_min_size__, _, [x, n]}, env), do: "((_v) => Array.isArray(_v) && _v.length >= #{n})(#{emit_ast(x, env)})"
+
+  def emit_ast({:.., _, [a, b]}, env) do
+    "((a, b) => Array.from({length: Math.abs(b - a) + 1}, (_, i) => (a <= b ? a + i : a - i)))(#{emit_ast(a, env)}, #{emit_ast(b, env)})"
+  end
+
+  def emit_ast({:hd, _, [x]}, env), do: "__pe.php.list_first(#{emit_ast(x, env)})"
+  def emit_ast({:tl, _, [x]}, env), do: "__pe.php.enum_drop(#{emit_ast(x, env)}, 1)"
 
   # Embedded JSX placeholder
   def emit_ast({var_atom, _, nil}, env) when is_atom(var_atom) do
@@ -503,19 +653,26 @@ defmodule Lyn.Compiler.ClientEmitter do
   end
 
   def emit_ast({op, _, [a, b]}, env) when op in [:==, :===] do
-    "(#{emit_ast(a, env)} === #{emit_ast(b, env)})"
+    same_js(a, b, env)
   end
 
   def emit_ast({op, _, [a, b]}, env) when op in [:!=, :!==] do
-    "(#{emit_ast(a, env)} !== #{emit_ast(b, env)})"
+    "!" <> same_js(a, b, env)
   end
 
+  # a && b is a itself when a is nil or false
   def emit_ast({op, _, [a, b]}, env) when op in [:and, :&&] do
-    "(__pe.php.ex_truthy(#{emit_ast(a, env)}) ? #{emit_ast(b, env)} : false)"
+    a_js = emit_ast(a, env)
+
+    cond do
+      yes_no?(a) -> "(__pe.php.ex_truthy(#{a_js}) ? #{emit_ast(b, env)} : false)"
+      match?({:__lyn_if__, _, _}, a) or match?({:__lyn_state__, _, _}, a) -> "(__pe.php.ex_truthy(#{a_js}) ? #{emit_ast(b, env)} : #{a_js})"
+      true -> pick_js("_v", emit_ast(b, env), "_v", a_js)
+    end
   end
 
   def emit_ast({op, _, [a, b]}, env) when op in [:or, :||] do
-    "((_v => __pe.php.ex_truthy(_v) ? _v : #{emit_ast(b, env)})(#{emit_ast(a, env)}))"
+    pick_js("_v", "_v", emit_ast(b, env), emit_ast(a, env))
   end
 
   def emit_ast({op, _, [a]}, env) when op in [:not, :!] do
@@ -556,16 +713,19 @@ defmodule Lyn.Compiler.ClientEmitter do
     env2 = %{env | bound: bound}
     ps = Enum.map_join(pnames, ", ", &js_id/1)
 
-    case body do
-      {:__block__, _, stmts} when length(stmts) > 1 ->
-        {init, [last]} = Enum.split(stmts, -1)
-        {init_js, env3} = Enum.map_reduce(init, env2, &emit_stmt/2)
-        last_js = emit_ast(last, env3)
-        "((#{ps}) => { #{Enum.join(init_js, "; ")}; return #{last_js}; })"
+    outer = Process.get(:lyn_ce_async, false)
+    Process.put(:lyn_ce_async, false)
 
-      _ ->
-        "((#{ps}) => (#{emit_ast(body, env2)}))"
-    end
+    js =
+      case body do
+        {:__block__, _, [_, _ | _]} -> "(#{ps}) => { #{emit_returning(body, env2)}; }"
+        _ -> "(#{ps}) => (#{emit_ast(body, env2)})"
+      end
+
+    # A function that waits for the server is async itself; what is around it isn't because of it
+    async = if Process.get(:lyn_ce_async, false), do: "async ", else: ""
+    Process.put(:lyn_ce_async, outer)
+    "(#{async}#{js})"
   end
 
   # Capture shorthand `&(&1 + 1)`
@@ -579,17 +739,25 @@ defmodule Lyn.Compiler.ClientEmitter do
   def emit_ast({:__block__, _, []}, _env), do: "null"
   def emit_ast({:__block__, _, [single]}, env), do: emit_ast(single, env)
 
-  def emit_ast({:__block__, _, stmts}, env) do
-    {init, [last]} = Enum.split(stmts, -1)
-    {init_js, env2} = Enum.map_reduce(init, env, &emit_stmt/2)
-    last_js = emit_ast(last, env2)
-    "((() => { #{Enum.join(init_js, "; ")}; return #{last_js}; })())"
-  end
+  def emit_ast({:__block__, _, stmts}, env), do: emit_iife(fn -> emit_returning({:__block__, [], stmts}, env) end)
+
+  def emit_ast({:try, _, _} = ast, env), do: emit_iife(fn -> ast |> emit_stmt(env) |> elem(0) end)
 
   # Assignment inside expression
   def emit_ast({:=, _, _} = assign, env) do
     {js, _} = emit_stmt(assign, env)
     "(#{js})"
+  end
+
+  def emit_ast({{:., _, [{:__lyn_fnref__, _, [name]}]}, _, args}, env) do
+    call_args = Enum.join(["s", "p" | Enum.map(args, &emit_ast(&1, env))], ", ")
+
+    if env.mode == :handler do
+      Process.put(:lyn_ce_async, true)
+      "(await __lh_#{name}(#{call_args}))"
+    else
+      "__lh_#{name}(#{call_args})"
+    end
   end
 
   # Local hoisted helper closure or call() runner invocation: `execute_move.(a, b)` or `upload_run.(url, file)`
@@ -622,6 +790,11 @@ defmodule Lyn.Compiler.ClientEmitter do
       true ->
         "#{js_id(vn)}(#{a_js})"
     end
+  end
+
+  # A function that is itself computed: `pick(n).(x)`
+  def emit_ast({{:., _, [f]}, _, args}, env) when is_list(args) and not is_atom(f) do
+    "#{emit_ast(f, env)}(#{Enum.map_join(args, ", ", &emit_ast(&1, env))})"
   end
 
   # Module / Property calls: `String.trim(x)`, `Enum.map(xs, fn)`, `Page.title(x)`, `e.target.value`, `e.preventDefault()`
@@ -718,7 +891,37 @@ defmodule Lyn.Compiler.ClientEmitter do
     end
   end
 
-  def emit_ast(_other, _env), do: "null"
+  def emit_ast(other, _env) do
+    raise Lyn.Compiler.CompileError, message: "The browser can't run #{other |> Macro.to_string() |> String.slice(0, 60)}"
+  end
+
+  # Elixir compares lists and maps by what is in them
+  defp same_js(a, b, env) do
+    if plain_value?(a) or plain_value?(b) do
+      "(#{emit_ast(a, env)} === #{emit_ast(b, env)})"
+    else
+      "__pe.php.same(#{emit_ast(a, env)}, #{emit_ast(b, env)})"
+    end
+  end
+
+  defp plain_value?({:__lyn_static__, _, [_, _, form]}), do: plain_value?(form)
+  defp plain_value?({op, _, [_, _]}) when op in [:+, :-, :*, :/, :<>], do: true
+  defp plain_value?({op, _, [_]}) when op in [:-, :length, :to_string, :not, :!], do: true
+  defp plain_value?({:<<>>, _, _}), do: true
+  defp plain_value?(x), do: is_number(x) or is_binary(x) or is_atom(x)
+
+  defp yes_no?({op, _, [_, _]}) when op in [:==, :!=, :===, :!==, :<, :>, :<=, :>=, :in], do: true
+  defp yes_no?({op, _, [_]}) when op in [:not, :!, :is_nil], do: true
+  defp yes_no?(_), do: false
+
+  # (v => v is truthy ? yes : no)(value), where what is picked may wait for the server
+  defp pick_js(v, yes, no, value_js) do
+    if String.contains?(yes <> no, "(await ") do
+      "(await (async (#{v}) => __pe.php.ex_truthy(#{v}) ? #{yes} : #{no})(#{value_js}))"
+    else
+      "((#{v} => __pe.php.ex_truthy(#{v}) ? #{yes} : #{no})(#{value_js}))"
+    end
+  end
 
   defp emit_module_call("String", fn_s, args, env) do
     if MapSet.member?(@string_fns, fn_s) do
@@ -938,6 +1141,8 @@ defmodule Lyn.Compiler.ClientEmitter do
       writeText readText log warn error info
     )
   end
+
+  defp dom_event_chain?({:__lyn_js__, _, _}, _env), do: true
 
   defp dom_event_chain?({var, _, nil}, env) when is_atom(var) do
     vn = Atom.to_string(var)

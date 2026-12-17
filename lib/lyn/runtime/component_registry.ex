@@ -119,6 +119,7 @@ defmodule Lyn.Runtime.ComponentRegistry do
         ctx = ComponentContext.get(ctx_ref)
 
         if ctx.interactive do
+          if Keyword.get(opts, :live_children, false), do: refuse_live_children(entry)
           mark_used(entry.fqn)
         end
 
@@ -138,6 +139,13 @@ defmodule Lyn.Runtime.ComponentRegistry do
         ComponentContext.cleanup(ctx_ref)
       end
     end
+  end
+
+  # An island owns the markup inside it, so its parent's bindings and handlers there would never run
+  defp refuse_live_children(entry) do
+    raise RuntimeError,
+          "<#{entry.name}> has state or handlers of its own, so the markup given to it as children can't follow the state of " <>
+            "the component around it. Put that markup next to <#{entry.name}>, or give the state to a component inside it"
   end
 
   def used_components do
