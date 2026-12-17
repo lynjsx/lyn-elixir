@@ -220,15 +220,9 @@ It replaces sign-in by session for the whole app. `Auth.user()` is then what is 
 def end_tokens(user_id :: integer) do
   Auth.revoke_user_tokens(user_id)
 end
-
-@auth
-def forget_me() do
-  Auth.logout()
-end
 ```
 
-`Auth.revoke_user_tokens(id)` ends all tokens a user has so far, for example after a new password. `Auth.logout()` ends the one in use. Put `@auth` on the function that calls it: without it, nothing has
-read the token yet, and `logout` ends nothing.
+`Auth.revoke_user_tokens(id)` ends all tokens a user has so far, for example after a new password. `Auth.logout()` ends the one in use.
 
 `Auth.issue_token(map, ttl: 600)` and `Auth.verify_token(token)` also work on their own, for a link in a mail. `verify_token` gives the map, or `nil` for a token that was changed, has
 expired or has another `type` or `audience`. Tokens are signed, not encrypted: anybody who has one can read it.

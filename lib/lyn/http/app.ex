@@ -120,6 +120,8 @@ defmodule Lyn.Http.App do
   @doc "Processes an `%Request{}` through the complete Lyn HTTP lifecycle and returns `%Response{}`."
   def handle(%__MODULE__{} = app, %Request{} = req) do
     State.reset_request_state()
+    # Who is asking may be in the request itself (see Auth.use_stateless_token/1)
+    State.pput(:lyn_req_current, req)
 
     try do
       cond do
@@ -188,6 +190,7 @@ defmodule Lyn.Http.App do
     Mesh.boot_from_env()
     # Functions marked @admin ask the console who may call them, at every way in
     if app.admin, do: State.pput(:lyn_admin_panel, app.admin)
+    State.pput(:lyn_req_current, req)
     path = req.path
 
     cond do
