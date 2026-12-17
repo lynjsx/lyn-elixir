@@ -99,8 +99,6 @@ Jobs, schedules, live data and permissions are in the database.
 
 | Where | What | Around it |
 | --- | --- | --- |
-| Admin console | Anyone signed in to the app gets in, when it is set up with only `LYN_ADMIN_PASSWORD` or `authenticate` | Pass [`ability`](admin.md#in-production) |
-| `@admin` | The function can be called by anyone at `/_lyn/rpc` | Add `@auth "admin"`, or [register it](admin.md#functions-that-only-the-console-can-call) |
 | Interactive components | `user["name"]` in browser code puts all of `user` in the page | [Pass single values](components.md#what-the-page-holds) |
 | `lynx serve` | Uploading an image breaks off the request | `--no-hot` |
 | Console forms | Numbers arrive as text; addresses with `{id}` don't work; buttons without `submit_label` are empty | See [Admin](admin.md#forms) |

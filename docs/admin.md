@@ -12,13 +12,11 @@ Put `@admin` above a server function:
 ```elixir
 # ui/admin/orders.lynx
 @admin group: "Orders", type: :stats, title: "Today", order: 1
-@auth "admin"
 def order_stats() do
   %{"open" => db("orders") |> Query.where("status", "open") |> Query.count(), "shop_open" => true}
 end
 
 @admin group: "Orders", type: :table, title: "All orders", order: 2, columns: ["id", "customer", "total", "status"]
-@auth "admin"
 def order_list(status :: string \\ "") do
   q = db("orders") |> Query.order_by("id", "DESC")
   q = if status == "", do: q, else: Query.where(q, "status", status)
@@ -26,16 +24,14 @@ def order_list(status :: string \\ "") do
 end
 ```
 
-The ability `admin` is yours to define, in the bootstrap file:
-
-```elixir
-Lyn.Auth.define_gate("admin", fn user -> user["role"] == "admin" end)
-```
-
 Start `lynx serve` and open `/_lyn/admin`. The tab **Orders** has both panels.
 
-> **`@admin` doesn't protect a function.** Like every `def` in a `.lynx` file, it can be called by anyone at `/_lyn/rpc`. Always write `@auth "admin"` or `@permission` next to `@admin`, or
-> [register the function](#functions-that-only-the-console-can-call) instead.
+A function marked `@admin` is for the console: whoever may open the console may run it, and everyone else is refused, at `/_lyn/rpc` and at an address of its own as well. Your app's own code can still call it.
+
+Two things change that:
+
+- **A guard of its own** (`@auth`, `@permission`) decides instead. Such a function can also be used outside the console, by those the guard lets through.
+- **`public: true`** opens it to everyone: `@admin group: "Orders", type: :stats, public: true`. Use it for an endpoint that your pages call anyway and that the console only shows.
 
 ## Panels
 
@@ -70,7 +66,8 @@ Words such as `active`, `pending` and `failed` get a color in tables.
 | `danger` | `true` when the name has `delete`, `purge`, `reset` or `drop` in it | Makes the button red |
 | `submit_label` | none | The text on the button. **Set it for forms and actions**: without it, the button is empty |
 | `auto_load` | By type | Whether to load when the tab opens |
-| `ability` | That of `@auth` | Who sees the panel |
+| `ability` | That of `@auth` | Who, of those in the console, sees the panel and may use it |
+| `public` | `false` | `true`: anyone may call the function, also without the console |
 | `hidden` | `false` | `true` keeps the function out of the console |
 
 ### Forms
@@ -87,7 +84,6 @@ Each argument becomes a field: a checkbox for `boolean`, a number field for `int
          "status" => %{"type" => "select", "options" => [%{"value" => "open", "label" => "Open"}, %{"value" => "paid", "label" => "Paid"}]},
          "total" => %{"type" => "number", "help" => "In euros"}
        }
-@auth "admin"
 def create_order(customer :: string, total, status :: string \\ "open") do
   clean =
     validate!(%{"customer" => customer, "total" => total, "status" => status}, %{
@@ -110,7 +106,6 @@ A setting in `fields` can be `type`, `label`, `help`, `placeholder`, `required`,
 ```elixir
 # ui/admin/import_orders.lynx
 @admin group: "Orders", type: :import, title: "Import orders", submit_label: "Import", columns: ["customer", "total"]
-@auth "admin"
 @route "/api/admin/orders/import", method: :post
 def import_orders(file :: UploadedFile, dry_run :: boolean \\ false) do
   [_header | lines] = file |> UploadedFile.contents() |> String.split(["\r\n", "\n"], trim: true)
@@ -139,9 +134,9 @@ all.
 
 Functions without an address are found in the same way, for example one named `admin_ping`, but the console can't run them without `@admin`: `Missing 'fn' in RPC payload`.
 
-## Functions that only the console can call
+## Functions outside of `.lynx` files
 
-Register a function in the bootstrap file. It can't be reached at `/_lyn/rpc`, so the console's own login is all it needs:
+Register any function in the bootstrap file. It has no address, and only the console can call it:
 
 ```elixir
 alias Lyn.Admin
@@ -188,13 +183,20 @@ app =
   |> Lyn.Http.App.admin(ability: "admin", title: "Tea House", allowed_hosts: ["admin.example.com"])
 ```
 
-> **Always pass `ability` or `guard`.** With only a password from the environment, or only `authenticate`, everybody who is signed in to your app gets into the console as well, customers included, and can give themselves every permission.
+Being signed in to your app is not enough to get in. Who is, depends on what you pass:
+
+| Set up with | Gets in |
+| --- | --- |
+| `ability: "admin"` | Accounts for which the ability holds, through a [gate](auth-and-middleware.md#abilities) or a permission. The name of their role alone doesn't count |
+| `LYN_ADMIN_PASSWORD_HASH` in the environment | Who signs in at the console with that password |
+| `authenticate: fn ... end` | Who signs in at the console and is accepted by it |
+| `guard: fn ... end` | Requests for which it returns `true` |
 
 | Option | Meaning |
 | --- | --- |
-| `ability: "admin"` | Accounts for which `Auth.can?("admin")` holds, and accounts with an admin role as listed above |
+| `ability: "admin"` | Who may enter, see above. Those who are signed in to the app already don't sign in again |
 | `guard: fn request -> ... end` | Must return `true`. It replaces the login |
-| `authenticate: fn email, password -> ... end` | Checks the login yourself. Return the user as a map, `true`, or `false`. Use it together with `ability` |
+| `authenticate: fn email, password -> ... end` | Checks the login yourself. Return the user as a map, `true`, or `false`. With `ability`, the user has to have that too |
 | `title` | The name at the top |
 | `prefix` | Another address than `/_lyn/admin` |
 | `allowed_hosts` | The host names it answers on. `LYN_ADMIN_HOSTS` does the same |
@@ -209,8 +211,17 @@ App.admin/2 without guard, ability, authenticate, or LYN_ADMIN_PASSWORD* is refu
 
 People sign in at `/_lyn/admin/login`, with their email and password from the [users table](auth-and-middleware.md#sign-in). After ten attempts in a minute from one address, it makes them wait.
 
-An account that isn't in your database can be set in the environment: `LYN_ADMIN_PASSWORD_HASH` holds what `Lyn.Auth.hash("...")` gives, and `LYN_ADMIN_EMAIL` the name to sign in with, `admin` otherwise. With these set, the users table isn't asked. For the
-functions such a person isn't a user, so panels with `@auth` answer 401: register those functions instead.
+A login is checked again at every request. When an account loses its role, is deleted or gets another password, it is out at once, and so is everyone who used `LYN_ADMIN_PASSWORD*` when that changes.
+
+`LYN_ADMIN_PASSWORD_HASH` holds what `Lyn.Auth.hash("...")` gives, and `LYN_ADMIN_EMAIL` the name to sign in with, `admin` otherwise. With these set, the users table isn't asked. In your functions, `Auth.user()` is then
+`%{"email" => "admin", "name" => "Admin", "role" => "admin"}`, without an id.
+
+### Who may change roles
+
+Opening the console isn't enough for **Access Control**, or a support account could give itself every permission. It takes one of these:
+
+- an administrator: an account with an admin role as listed above, or with the ability or permission `admin` or `*`; the password from the environment; or a request that your `guard` let in
+- the permission `admin.rbac`. Such a person can only give, take away and edit permissions that they hold themselves
 
 ## Permission Objects
 
@@ -294,7 +305,8 @@ Lyn.Permissions.resolve_using(fn user -> if user, do: MyApp.Directory.permission
 
 | What you see | Why |
 | --- | --- |
-| `Forbidden` in every panel, though you are in | `@auth "admin"` needs a gate or a permission named `admin`. A `role` column alone isn't enough |
+| `Forbidden` in a panel, though you are in | The function has `@auth "admin"`, and no gate or permission named `admin` says yes. A `role` column alone isn't enough |
+| `Forbidden: only for the admin console` | A page of your app calls a function marked `@admin`. Give it a guard of its own, or `public: true` |
 | `Request failed (HTTP 405)` or 404 for an endpoint | Its address has a part in braces |
 | `Argument 'total' must be a float` | Leave out the types of number arguments, see [Forms](#forms) |
 | A button without text | Set `submit_label` |

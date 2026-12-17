@@ -82,7 +82,7 @@ defmodule Lyn.Admin.AdminPanel do
     Full Granular RBAC Console (`#rbac/roles`, `#rbac/groups`, `#rbac/permissions`, `#rbac/inspect`).
   """
 
-  alias Lyn.{Admin, Auth, Db, Permissions, Project}
+  alias Lyn.{Admin, Auth, Db, Permissions, Project, State}
   alias Lyn.Auth.{RateLimiter, Session}
   alias Lyn.Config.Env
   alias Lyn.Db.{Query, Schema}
@@ -95,6 +95,7 @@ defmodule Lyn.Admin.AdminPanel do
   @header "x-lyn-admin"
   @hosts_env "LYN_ADMIN_HOSTS"
   @session_key "_lyn_admin_auth"
+  @rbac_ability "admin.rbac"
 
   def prefix, do: @prefix
 
@@ -162,8 +163,9 @@ defmodule Lyn.Admin.AdminPanel do
 
         true ->
           case authorize_admin(panel, req) do
-            :ok ->
-              dispatch_authorized(panel, req, sub)
+            {:ok, access} ->
+              if access.user, do: Auth.act_as(access.user)
+              dispatch_authorized(panel, req, sub, access)
 
             :need_login ->
               if String.starts_with?(sub, "api/") or Request.expects_json?(req) do
@@ -183,55 +185,199 @@ defmodule Lyn.Admin.AdminPanel do
     end
   end
 
+  # Who is let in. Being signed in to the app is not enough: without an `ability` only a login made here counts, and
+  # with one the ability decides. Returns {:ok, access}, :need_login or {:forbidden, reason}.
   defp authorize_admin(%__MODULE__{} = panel, req) do
-    unguarded_dev? =
-      is_nil(panel.guard) and is_nil(panel.ability) and is_nil(panel.authenticate) and not has_env_credentials?()
+    session = admin_session()
 
     cond do
-      unguarded_dev? and Env.is_production?() ->
+      is_function(panel.guard, 1) ->
+        if panel.guard.(req) === true,
+          do: {:ok, %{user: (session && session.user) || Auth.user(), full: true}},
+          else: {:forbidden, "Access denied by admin guard"}
+
+      ungated?(panel) and Env.is_production?() ->
         {:forbidden, "Admin Console is fail-closed in production without configured authentication"}
 
-      unguarded_dev? and panel.allow_loopback_dev and not Studio.loopback_ip?(req.raw_peer) ->
+      ungated?(panel) and not Studio.loopback_ip?(req.raw_peer) ->
         {:forbidden, "Unguarded Admin Console is restricted to loopback in development"}
 
-      is_function(panel.guard, 1) ->
-        if panel.guard.(req) === true, do: :ok, else: {:forbidden, "Access denied by admin guard"}
-
-      should_require_login?(panel) ->
-        admin_user = current_admin_user()
+      panel.ability != nil ->
+        user = (session && session.user) || Auth.user()
 
         cond do
-          is_nil(admin_user) ->
-            :need_login
-
-          panel.ability != nil and not Auth.can?(panel.ability) and not admin_role?(admin_user) ->
-            {:forbidden, "Missing required admin ability '#{panel.ability}'"}
-
-          true ->
-            :ok
+          is_nil(user) -> :need_login
+          session != nil and session.trusted -> {:ok, %{user: user, full: true}}
+          Auth.user_can?(user, panel.ability) -> {:ok, %{user: user, full: console_admin?(user)}}
+          true -> {:forbidden, "Missing required admin ability '#{panel.ability}'"}
         end
+
+      should_require_login?(panel) ->
+        cond do
+          is_nil(session) -> :need_login
+          session.trusted -> {:ok, %{user: session.user, full: true}}
+          # Without a role, `authenticate` vouches for whom it lets in
+          panel.authenticate != nil -> {:ok, %{user: session.user, full: role_of(session.user) == "" or console_admin?(session.user)}}
+          console_admin?(session.user) -> {:ok, %{user: session.user, full: true}}
+          true -> {:forbidden, "This account is not an administrator"}
+        end
+
+      true ->
+        {:ok, %{user: Auth.user(), full: true}}
+    end
+  end
+
+  defp ungated?(%__MODULE__{} = panel) do
+    is_nil(panel.guard) and is_nil(panel.ability) and is_nil(panel.authenticate) and not has_env_credentials?()
+  end
+
+  defp should_require_login?(%__MODULE__{require_login: flag}) when is_boolean(flag), do: flag
+
+  defp should_require_login?(%__MODULE__{} = panel) do
+    panel.authenticate != nil or has_env_credentials?() or users_table?()
+  end
+
+  defp users_table?, do: Db.has_connection?() and Schema.has_table?(Auth.table_name())
+
+  @doc """
+  Whether a function is for the console only: marked `@admin`, with neither `@auth` nor an enforced `@permission` of its
+  own. `@admin hidden: true` says that a function isn't part of the console, and `@admin public: true` that everyone
+  may call it, although it is.
+  """
+  def admin_only?(meta) do
+    adm = Map.get(meta, :admin)
+
+    is_map(adm) and Map.get(adm, :hidden) != true and Map.get(adm, :public) != true and is_nil(Map.get(meta, :auth)) and
+      not Enum.any?(Map.get(meta, :permissions, []), &Map.get(&1, :enforce, true))
+  end
+
+  @doc """
+  Checks a call to `meta` that came in over RPC or at an address of its own. A function for the console only needs what
+  opening the console needs; anybody else is refused. A call from the console's page acts as who is signed in there.
+  """
+  def check_call(meta, %Request{} = req) do
+    panel = State.pget(:lyn_admin_panel)
+    from_console? = Request.header(req, @header) != nil
+
+    cond do
+      State.pget(:lyn_admin_granted, false) ->
+        :ok
+
+      admin_only?(meta) ->
+        if is_nil(panel), do: {:forbidden, "Forbidden: only for the admin console"}, else: check_admin_only(panel, meta, req)
+
+      from_console? and is_map(Map.get(meta, :auth) || List.first(Map.get(meta, :permissions, []))) and panel != nil ->
+        with nil <- host_error(panel, req),
+             nil <- require_admin_call(req),
+             {:ok, %{user: %{} = user}} <- authorize_admin(panel, req) do
+          Auth.act_as(user)
+        end
+
+        :ok
 
       true ->
         :ok
     end
   end
 
-  defp should_require_login?(%__MODULE__{require_login: flag}) when is_boolean(flag), do: flag
+  defp check_admin_only(panel, meta, req) do
+    # RPC calls have shown that they don't come from another site; an address needs the console's header for that
+    refused = host_error(panel, req) || (Request.header(req, ServerRegistry.header()) != "1" && require_admin_call(req))
 
-  defp should_require_login?(%__MODULE__{} = panel) do
-    panel.ability != nil or panel.authenticate != nil or has_env_credentials?() or
-      (Db.has_connection?() and Schema.has_table?(Auth.table_name()))
+    if refused do
+      {:forbidden, "Forbidden: only for the admin console"}
+    else
+      case authorize_admin(panel, req) do
+        {:ok, access} ->
+          if ability_holds?(Map.get(meta.admin, :ability), access), do: :ok, else: {:forbidden, "Forbidden"}
+
+        :need_login ->
+          {:unauthenticated, "#{panel.prefix}/login"}
+
+        {:forbidden, _reason} ->
+          {:forbidden, "Forbidden: only for the admin console"}
+      end
+    end
   end
 
-  defp current_admin_user do
-    Session.get(@session_key) || Auth.user()
+  # An item's own ability decides, also for an administrator. A login that isn't an account has no abilities to ask for.
+  defp ability_holds?(nil, _access), do: true
+  defp ability_holds?(ability, %{user: nil, full: full}) when is_binary(ability), do: full
+
+  defp ability_holds?(ability, %{user: user}) do
+    Auth.user_can?(user, ability) or (is_nil(Map.get(user, Auth.id_column())) and admin_role?(user))
   end
 
-  defp admin_role?(%{"role" => r}) when is_binary(r) do
-    String.downcase(r) in ~w(admin super superadmin super_admin owner)
+  # The account signed in here, as it is now: a role or a password changed since counts at once
+  defp admin_session do
+    case Session.get(@session_key) do
+      %{"user" => user, "source" => source} -> recheck(user, source)
+      _ -> nil
+    end
   end
 
-  defp admin_role?(_), do: false
+  defp recheck(user, %{"kind" => "env", "mark" => mark}) do
+    if has_env_credentials?() and mark == env_mark(), do: %{user: user, trusted: true}
+  end
+
+  defp recheck(user, %{"kind" => "authenticate"} = source), do: %{user: user, trusted: source["trusted"] === true}
+
+  defp recheck(user, %{"kind" => "dev"} = source) do
+    cond do
+      Env.is_production?() -> nil
+      is_nil(source["id"]) -> %{user: user, trusted: true}
+      row = account_row(source["id"]) -> %{user: Auth.strip_password(row), trusted: true}
+      true -> nil
+    end
+  end
+
+  defp recheck(_user, %{"kind" => "db", "id" => id, "mark" => mark}) do
+    row = account_row(id)
+    if row != nil and password_mark(row) == mark, do: %{user: Auth.strip_password(row), trusted: false}
+  end
+
+  defp recheck(_user, _source), do: nil
+
+  defp account_row(id) do
+    if users_table?(), do: Db.table(Auth.table_name()) |> Query.find(id, Auth.id_column())
+  end
+
+  defp password_mark(row), do: digest(to_string(Map.get(row, Auth.password_column())))
+  defp env_mark, do: digest("#{env_identity()}|#{Env.raw("LYN_ADMIN_PASSWORD_HASH")}|#{Env.raw("LYN_ADMIN_PASSWORD")}")
+  defp digest(text), do: :crypto.hash(:sha256, text) |> Base.encode16(case: :lower)
+  defp env_identity, do: String.downcase(Env.raw("LYN_ADMIN_EMAIL") || Env.raw("LYN_ADMIN_USER") || "admin")
+
+  defp role_of(user), do: user |> Map.get("role") |> to_string() |> String.trim() |> String.downcase()
+
+  defp admin_role?(user), do: is_map(user) and role_of(user) in ~w(admin super superadmin super_admin owner)
+
+  # Entering the console isn't enough to change who may do what, or a support account could give itself everything
+  defp rbac_error("rbac" <> _, %{full: full, user: user}) do
+    unless full or (user != nil and Auth.user_can?(user, @rbac_ability)) do
+      Response.json(%{"error" => "Access Control needs an administrator, or the '#{@rbac_ability}' permission"}, 403)
+    end
+  end
+
+  defp rbac_error(_action, _access), do: nil
+
+  # Who manages roles without being an administrator gives, takes and edits only permissions they hold themselves
+  defp not_held(%{full: true}, _keys), do: nil
+
+  defp not_held(%{user: user}, keys) do
+    case Enum.find(keys, &(not Permissions.allowed?(&1, user))) do
+      nil -> nil
+      key -> Response.json(%{"error" => "You don't hold the '#{key}' permission yourself"}, 403)
+    end
+  end
+
+  defp role_keys(nil), do: []
+  defp role_keys(id), do: (Permissions.get_role(id) || %{})["permissions"] || []
+
+  defp group_keys(nil), do: []
+  defp group_keys(id), do: (Permissions.get_user_group(id) || %{})["effectivePermissions"] || []
+
+  # An administrator of the whole console
+  defp console_admin?(user), do: admin_role?(user) or Auth.user_can?(user, "admin") or Auth.user_can?(user, "*")
 
   defp handle_login(panel, req) do
     with nil <- require_admin_call(req),
@@ -246,26 +392,8 @@ defmodule Lyn.Admin.AdminPanel do
           password = to_string(body["password"] || "")
 
           case verify_credentials(panel, identity, password, req) do
-            {:ok, user} ->
-              RateLimiter.clear("lyn_admin_login:#{req.ip}")
-              Session.regenerate()
-              clean = Auth.strip_password(user)
-              Session.put(@session_key, clean)
-
-              if Map.has_key?(clean, Auth.id_column()) do
-                Session.put("_lyn_auth_id", Map.get(clean, Auth.id_column()))
-                Auth.clear_cache()
-              end
-
-              if panel.ability != nil and not Auth.can?(panel.ability) and not admin_role?(clean) do
-                Session.forget(@session_key)
-                Response.json(%{"error" => "Account lacks required admin ability"}, 403)
-              else
-                Response.json(%{"ok" => true, "user" => clean})
-              end
-
-            :error ->
-              Response.json(%{"error" => "Invalid credentials"}, 401)
+            {:ok, user, source} -> finish_login(panel, req, user, source)
+            :error -> Response.json(%{"error" => "Invalid credentials"}, 401)
           end
       end
     else
@@ -273,6 +401,34 @@ defmodule Lyn.Admin.AdminPanel do
     end
   end
 
+  defp finish_login(panel, req, user, source) do
+    clean = Auth.strip_password(user)
+    trusted? = source["kind"] == "env" or source["trusted"] === true
+
+    refused =
+      cond do
+        trusted? -> nil
+        panel.ability != nil -> if Auth.user_can?(clean, panel.ability), do: nil, else: "Account lacks required admin ability"
+        source["kind"] == "db" and not console_admin?(clean) -> "This account is not an administrator"
+        true -> nil
+      end
+
+    if refused do
+      Auth.logout()
+      Response.json(%{"error" => refused}, 403)
+    else
+      RateLimiter.clear("lyn_admin_login:#{req.ip}")
+      start_session(clean, source)
+      Response.json(%{"ok" => true, "user" => clean})
+    end
+  end
+
+  defp start_session(user, source) do
+    Session.regenerate()
+    Session.put(@session_key, %{"user" => user, "source" => source})
+  end
+
+  # Answers {:ok, user, source}: source says what the login rests on, to check it again at every request
   defp verify_credentials(%__MODULE__{authenticate: cb}, identity, password, req) when is_function(cb) do
     res =
       case :erlang.fun_info(cb, :arity) do
@@ -282,16 +438,23 @@ defmodule Lyn.Admin.AdminPanel do
       end
 
     case res do
-      true -> {:ok, %{"email" => identity, "name" => identity, "role" => "admin"}}
-      %{} = u -> {:ok, u}
-      _ -> :error
+      true ->
+        {:ok, %{"email" => identity, "name" => identity, "role" => "admin"}, %{"kind" => "authenticate", "trusted" => true}}
+
+      %{} = user ->
+        user = Auth.strip_password(user)
+        if Map.has_key?(user, Auth.id_column()), do: Auth.login(user)
+        {:ok, user, %{"kind" => "authenticate"}}
+
+      _ ->
+        :error
     end
   end
 
   defp verify_credentials(_panel, identity, password, _req) do
     cond do
       has_env_credentials?() ->
-        expected_id = String.downcase(Env.raw("LYN_ADMIN_EMAIL") || Env.raw("LYN_ADMIN_USER") || "admin")
+        expected_id = env_identity()
         id_ok? = byte_size(String.downcase(identity)) == byte_size(expected_id) and :crypto.hash_equals(String.downcase(identity), expected_id)
         pw_hash = Env.raw("LYN_ADMIN_PASSWORD_HASH") || ""
         pw_plain = Env.raw("LYN_ADMIN_PASSWORD") || ""
@@ -303,12 +466,15 @@ defmodule Lyn.Admin.AdminPanel do
             true -> false
           end
 
-        if id_ok? and pw_ok?, do: {:ok, %{"email" => expected_id, "name" => "Admin", "role" => "admin"}}, else: :error
+        if id_ok? and pw_ok?,
+          do: {:ok, %{"email" => expected_id, "name" => "Admin", "role" => "admin"}, %{"kind" => "env", "mark" => env_mark()}},
+          else: :error
 
-      Db.has_connection?() and Schema.has_table?(Auth.table_name()) ->
+      users_table?() ->
         if Auth.attempt(%{"email" => String.downcase(identity), Auth.password_column() => password}) or
              Auth.attempt(%{"email" => identity, Auth.password_column() => password}) do
-          {:ok, Auth.user()}
+          row = account_row(Auth.id())
+          {:ok, row, %{"kind" => "db", "id" => Auth.id(), "mark" => password_mark(row)}}
         else
           :error
         end
@@ -326,10 +492,10 @@ defmodule Lyn.Admin.AdminPanel do
     end
   end
 
-  defp handle_dev_login(%__MODULE__{allow_loopback_dev: allow?}, req) do
+  defp handle_dev_login(%__MODULE__{} = panel, req) do
     with nil <- require_admin_call(req) do
       cond do
-        not allow? or Env.is_production?() or not Studio.loopback_ip?(req.raw_peer) ->
+        not dev_login?(panel, req) ->
           Response.json(%{"error" => "Dev quick sign-in is only available on localhost in development"}, 403)
 
         req.method != "POST" ->
@@ -338,19 +504,35 @@ defmodule Lyn.Admin.AdminPanel do
         true ->
           body = Request.json(req) || %{}
           admins = dev_admin_accounts()
+          wanted = body["id"]
 
-          target =
-            if body["id"] != nil do
-              Enum.find(admins, &(to_string(&1["id"]) == to_string(body["id"])))
-            else
-              List.first(admins)
-            end || %{"id" => 1, "name" => "Local Admin", "email" => "admin@localhost", "role" => "admin"}
+          account =
+            if wanted in [nil, ""], do: List.first(admins), else: Enum.find(admins, &(to_string(&1["id"]) == to_string(wanted)))
 
-          Auth.login(target)
-          Session.put(@session_key, Auth.strip_password(target))
-          Response.json(%{"ok" => true, "user" => Auth.strip_password(target)})
+          cond do
+            account != nil ->
+              user = Auth.strip_password(account)
+              Auth.login(user)
+              start_session(user, %{"kind" => "dev", "id" => Map.get(user, Auth.id_column())})
+              Response.json(%{"ok" => true, "user" => user})
+
+            wanted in [nil, ""] ->
+              # No administrator to pick: a login to the console, and to nobody's account in the app
+              user = %{"name" => "Local Admin", "email" => "admin@localhost", "role" => "admin"}
+              start_session(user, %{"kind" => "dev"})
+              Response.json(%{"ok" => true, "user" => user})
+
+            true ->
+              Response.json(%{"error" => "No such administrator"}, 404)
+          end
       end
     end
+  end
+
+  # Without a password, so only for the developer: their machine, and an address that can't be another site's name
+  defp dev_login?(%__MODULE__{} = panel, req) do
+    panel.allow_loopback_dev and not Env.is_production?() and Studio.loopback_ip?(req.raw_peer) and
+      (local_host?(req) or (allowed_hosts(panel) != [] and is_nil(host_error(panel, req))))
   end
 
   defp dev_admin_accounts do
@@ -358,7 +540,7 @@ defmodule Lyn.Admin.AdminPanel do
     |> Enum.filter(&admin_role?/1)
   end
 
-  defp dispatch_authorized(panel, _req, "") do
+  defp dispatch_authorized(panel, _req, "", _access) do
     html =
       Studio.find_priv_file!("admin_main.html")
       |> File.read!()
@@ -369,16 +551,17 @@ defmodule Lyn.Admin.AdminPanel do
     Response.html(html, 200)
   end
 
-  defp dispatch_authorized(panel, req, "api/" <> action) do
-    with nil <- require_admin_call(req) do
-      handle_admin_api(panel, req, action)
+  defp dispatch_authorized(panel, req, "api/" <> action, access) do
+    with nil <- require_admin_call(req),
+         nil <- rbac_error(action, access) do
+      handle_admin_api(panel, req, action, access)
     end
   end
 
-  defp dispatch_authorized(_panel, _req, _), do: Response.json(%{"error" => "Not found"}, 404)
+  defp dispatch_authorized(_panel, _req, _, _access), do: Response.json(%{"error" => "Not found"}, 404)
 
-  defp handle_admin_api(panel, _req, "schema") do
-    {groups, items} = discover(panel)
+  defp handle_admin_api(panel, _req, "schema", access) do
+    {groups, items} = discover(panel, access)
     perms_list = Permissions.discover_in_project(panel.project)
     roles = Permissions.list_roles()
     user_groups = Permissions.list_user_groups()
@@ -386,7 +569,7 @@ defmodule Lyn.Admin.AdminPanel do
     Response.json(%{
       "title" => panel.title,
       "prefix" => panel.prefix,
-      "user" => current_admin_user(),
+      "user" => access.user,
       "hasStudio" => panel.has_studio,
       "groups" => groups,
       "items" => items,
@@ -400,7 +583,7 @@ defmodule Lyn.Admin.AdminPanel do
     })
   end
 
-  defp handle_admin_api(panel, req, "invoke") do
+  defp handle_admin_api(panel, req, "invoke", access) do
     if req.method != "POST" do
       Response.json(%{"error" => "Method not allowed"}, 405, %{"Allow" => "POST"})
     else
@@ -414,16 +597,17 @@ defmodule Lyn.Admin.AdminPanel do
           Response.json(%{"error" => "Unknown admin action '#{item_id}'"}, 404)
 
         item ->
-          if item["ability"] != nil and not Auth.can?(item["ability"]) and not admin_role?(current_admin_user()) do
-            Response.json(%{"error" => "Forbidden: requires '#{item["ability"]}'"}, 403)
-          else
+          if ability_holds?(item["ability"], access) do
+            State.pput(:lyn_admin_granted, true)
             invoke_item(item, args, req)
+          else
+            Response.json(%{"error" => "Forbidden: requires '#{item["ability"]}'"}, 403)
           end
       end
     end
   end
 
-  defp handle_admin_api(panel, _req, "rbac") do
+  defp handle_admin_api(panel, _req, "rbac", _access) do
     users =
       if Db.has_connection?() and Schema.has_table?(Auth.table_name()) do
         Db.table(Auth.table_name()) |> Query.limit(200) |> Query.get() |> Enum.map(&Auth.strip_password/1)
@@ -440,113 +624,125 @@ defmodule Lyn.Admin.AdminPanel do
     })
   end
 
-  defp handle_admin_api(_panel, req, "rbac/permissions") do
+  defp handle_admin_api(_panel, req, "rbac/permissions", access) do
     body = Request.json(req) || %{}
 
     case req.method do
       "POST" ->
-        key = body["key"] || ""
-        label = body["label"] || ""
-        category = body["category"] || "General"
-        description = body["description"] || ""
+        with nil <- not_held(access, [to_string(body["key"])]) do
+          key = body["key"] || ""
+          label = body["label"] || ""
+          category = body["category"] || "General"
+          description = body["description"] || ""
 
-        id =
-          Permissions.save_custom_permission(key,
-            label: label,
-            category: category,
-            description: description
-          )
+          id =
+            Permissions.save_custom_permission(key,
+              label: label,
+              category: category,
+              description: description
+            )
 
-        Response.json(%{
-          "ok" => true,
-          "id" => id,
-          "permission" => %{"id" => id, "key" => key, "label" => label, "category" => category, "description" => description}
-        })
+          Response.json(%{
+            "ok" => true,
+            "id" => id,
+            "permission" => %{"id" => id, "key" => key, "label" => label, "category" => category, "description" => description}
+          })
+        end
 
       "DELETE" ->
-        key = body["key"] || Map.get(req.query, "key", "")
-        Permissions.delete_custom_permission(key)
-        Response.json(%{"ok" => true})
+        with nil <- not_held(access, [to_string(body["key"] || Map.get(req.query, "key", ""))]) do
+          key = body["key"] || Map.get(req.query, "key", "")
+          Permissions.delete_custom_permission(key)
+          Response.json(%{"ok" => true})
+        end
 
       _ ->
         Response.json(%{"error" => "Method not allowed"}, 405)
     end
   end
 
-  defp handle_admin_api(_panel, req, "rbac/roles") do
+  defp handle_admin_api(_panel, req, "rbac/roles", access) do
     body = Request.json(req) || %{}
 
     case req.method do
       "POST" ->
-        perms = List.wrap(body["permissions"] || [])
+        with nil <- not_held(access, List.wrap(body["permissions"] || []) ++ role_keys(body["id"])) do
+          perms = List.wrap(body["permissions"] || [])
 
-        role =
-          if body["id"] do
-            Permissions.update_role(body["id"],
-              name: body["name"],
-              slug: body["slug"],
-              description: body["description"] || "",
-              permissions: perms
-            )
-          else
-            Permissions.create_role(body["name"] || "Role",
-              slug: body["slug"],
-              description: body["description"] || "",
-              permissions: perms
-            )
-          end
+          role =
+            if body["id"] do
+              Permissions.update_role(body["id"],
+                name: body["name"],
+                slug: body["slug"],
+                description: body["description"] || "",
+                permissions: perms
+              )
+            else
+              Permissions.create_role(body["name"] || "Role",
+                slug: body["slug"],
+                description: body["description"] || "",
+                permissions: perms
+              )
+            end
 
-        Response.json(%{"ok" => true, "role" => role})
+          Response.json(%{"ok" => true, "role" => role})
+        end
 
       "DELETE" ->
-        id = body["id"] || Map.get(req.query, "id")
-        Permissions.delete_role(id)
-        Response.json(%{"ok" => true})
+        with nil <- not_held(access, role_keys(body["id"] || Map.get(req.query, "id"))) do
+          id = body["id"] || Map.get(req.query, "id")
+          Permissions.delete_role(id)
+          Response.json(%{"ok" => true})
+        end
 
       _ ->
         Response.json(%{"error" => "Method not allowed"}, 405)
     end
   end
 
-  defp handle_admin_api(_panel, req, "rbac/groups") do
+  defp handle_admin_api(_panel, req, "rbac/groups", access) do
     body = Request.json(req) || %{}
 
     case req.method do
       "POST" ->
-        rids = List.wrap(body["roleIds"] || [])
-        mids = List.wrap(body["memberIds"] || [])
+        with nil <- not_held(access, Enum.flat_map(List.wrap(body["roleIds"] || []), &role_keys/1) ++ group_keys(body["id"])) do
+          rids = List.wrap(body["roleIds"] || [])
+          mids = List.wrap(body["memberIds"] || [])
 
-        grp =
-          if body["id"] do
-            Permissions.update_user_group(body["id"],
-              name: body["name"],
-              slug: body["slug"],
-              description: body["description"] || "",
-              role_ids: rids,
-              member_ids: mids
-            )
-          else
-            Permissions.create_user_group(body["name"] || "Group",
-              slug: body["slug"],
-              description: body["description"] || "",
-              role_ids: rids,
-              member_ids: mids
-            )
-          end
+          grp =
+            if body["id"] do
+              Permissions.update_user_group(body["id"],
+                name: body["name"],
+                slug: body["slug"],
+                description: body["description"] || "",
+                role_ids: rids,
+                member_ids: mids
+              )
+            else
+              Permissions.create_user_group(body["name"] || "Group",
+                slug: body["slug"],
+                description: body["description"] || "",
+                role_ids: rids,
+                member_ids: mids
+              )
+            end
 
-        Response.json(%{"ok" => true, "group" => grp})
+          Response.json(%{"ok" => true, "group" => grp})
+        end
 
       "DELETE" ->
-        id = body["id"] || Map.get(req.query, "id")
-        Permissions.delete_user_group(id)
-        Response.json(%{"ok" => true})
+        with nil <- not_held(access, group_keys(body["id"] || Map.get(req.query, "id"))) do
+          id = body["id"] || Map.get(req.query, "id")
+          Permissions.delete_user_group(id)
+          Response.json(%{"ok" => true})
+        end
 
       _ ->
         Response.json(%{"error" => "Method not allowed"}, 405)
     end
   end
 
-  defp handle_admin_api(_panel, req, "rbac/inspect") do
+  defp handle_admin_api(_panel, req, "rbac/inspect", _access) do
     uid = Map.get(req.query, "userId", "")
     check_key = Map.get(req.query, "check", "")
     info = Permissions.inspect_user(uid)
@@ -561,7 +757,7 @@ defmodule Lyn.Admin.AdminPanel do
     Response.json(out)
   end
 
-  defp handle_admin_api(_panel, _req, action) do
+  defp handle_admin_api(_panel, _req, action, _access) do
     Response.json(%{"error" => "Unknown Admin API route: #{action}"}, 404)
   end
 
@@ -618,7 +814,7 @@ defmodule Lyn.Admin.AdminPanel do
   end
 
   @doc "Auto-discovers endpoints, RPCs, admin-annotated functions, and `Lyn.Admin.register/3` handlers."
-  def discover(%__MODULE__{} = panel) do
+  def discover(%__MODULE__{} = panel, access \\ nil) do
     rt = Project.route_table(panel.project)
 
     ep_items =
@@ -700,7 +896,10 @@ defmodule Lyn.Admin.AdminPanel do
         }
       end)
 
-    items = (ep_items ++ rpc_items ++ reg_items) |> Enum.sort_by(&{&1["order"], &1["title"]})
+    items =
+      (ep_items ++ rpc_items ++ reg_items)
+      |> Enum.filter(&(is_nil(access) or ability_holds?(&1["ability"], access)))
+      |> Enum.sort_by(&{&1["order"], &1["title"]})
 
     reg_groups = Admin.groups()
 
@@ -857,7 +1056,7 @@ defmodule Lyn.Admin.AdminPanel do
 
   defp render_login(panel, req) do
     dev_picker =
-      if panel.allow_loopback_dev and not Env.is_production?() and Studio.loopback_ip?(req.raw_peer) do
+      if dev_login?(panel, req) do
         admins = dev_admin_accounts()
 
         opts =
@@ -921,9 +1120,7 @@ defmodule Lyn.Admin.AdminPanel do
 
   defp host_error(%__MODULE__{} = panel, req) do
     host = Request.header(req, "host", "")
-    env_hosts = (Env.raw(@hosts_env) || "") |> String.split(",", trim: true) |> Enum.map(&String.trim/1)
-    allowed = (panel.allowed_hosts ++ env_hosts) |> Enum.map(&(Request.parse_host_port(&1, 80) |> elem(0) |> String.downcase()))
-    unguarded_dev? = is_nil(panel.guard) and is_nil(panel.ability) and is_nil(panel.authenticate) and not has_env_credentials?()
+    allowed = allowed_hosts(panel)
 
     cond do
       host == "" ->
@@ -933,14 +1130,24 @@ defmodule Lyn.Admin.AdminPanel do
         {h, _} = Request.parse_host_port(host, 80)
         if String.downcase(h) in allowed, do: nil, else: "Host '#{h}' not allowed for Admin Console"
 
-      unguarded_dev? ->
-        {h, _} = Request.parse_host_port(host, 80)
-        low = String.downcase(h)
-        if low == "localhost" or String.ends_with?(low, ".localhost") or Request.valid_ip?(low), do: nil, else: "Host '#{h}' not allowed in unguarded dev mode"
+      ungated?(panel) ->
+        if local_host?(req), do: nil, else: "Host '#{host}' not allowed in unguarded dev mode"
 
       true ->
         nil
     end
+  end
+
+  defp allowed_hosts(panel) do
+    env_hosts = (Env.raw(@hosts_env) || "") |> String.split(",", trim: true) |> Enum.map(&String.trim/1)
+    Enum.map(panel.allowed_hosts ++ env_hosts, &(Request.parse_host_port(&1, 80) |> elem(0) |> String.downcase()))
+  end
+
+  # localhost or an address in numbers: names that a website can't point at this machine
+  defp local_host?(req) do
+    {name, _} = Request.parse_host_port(Request.header(req, "host", ""), 80)
+    low = String.downcase(name)
+    low == "" or low == "localhost" or String.ends_with?(low, ".localhost") or Request.valid_ip?(low)
   end
 
   defp with_security_headers(resp) do

@@ -5,8 +5,8 @@ What Lyn does by itself, and what is left to you.
 ## Left to you
 
 1. **Guard every server function.** Each `def` in a `.lynx` file can be called by anyone, with any arguments. Put `@auth` or `@permission` above it, and check that the row it works on belongs to the visitor. Use `defp` for the rest. See [Server functions](components.md#server-functions).
-2. **Guard admin functions too.** `@admin` shows a function in the console. It doesn't close it. See [Admin](admin.md#a-first-panel).
-3. **Pass `ability` to `App.admin`.** Without it, any signed-in user may enter. See [Admin](admin.md#in-production).
+2. **Say who may open the admin console**, with `ability` or a password of its own. See [Admin](admin.md#in-production).
+3. **Functions marked `@admin` are closed to everyone else**, unless you add `public: true`. One that has `@auth` or `@permission` is open to whom these let through.
 4. **Don't pass whole rows to interactive components.** A value that browser code reads is in the page in full, so `user["name"]` sends all of `user`. See [What the page holds](components.md#what-the-page-holds).
 5. **Set `LYN_ENV=production` and a random `APP_KEY`** of 32 bytes or more.
 6. **Use HTTPS**, through a reverse proxy, and tell Lyn about it with `LYN_TRUSTED_PROXIES`.

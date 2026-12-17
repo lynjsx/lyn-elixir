@@ -195,6 +195,15 @@ defmodule Lyn.Auth do
     :ok
   end
 
+  @doc "Makes `user` the one who is asking, until this request ends. Nothing is written to the session."
+  def act_as(user) when is_map(user) do
+    State.pdelete(:lyn_auth_propagated)
+    State.pput(:lyn_auth_user, strip_password(user))
+    State.pput(:lyn_auth_user_loaded, true)
+    if Code.ensure_loaded?(Lyn.Permissions), do: Lyn.Permissions.clear_cache()
+    :ok
+  end
+
   def user do
     cond do
       prop = State.pget(:lyn_auth_propagated) ->
@@ -260,8 +269,11 @@ defmodule Lyn.Auth do
     State.put_global(@ns, :gates, Map.put(gates, to_string(ability), callback))
   end
 
-  def can?(ability, args \\ []) do
-    case user() do
+  def can?(ability, args \\ []), do: user_can?(user(), ability, args)
+
+  @doc "Like `can?/2`, for a user who isn't the one signed in to this request."
+  def user_can?(user, ability, args \\ []) do
+    case user do
       nil ->
         false
 
