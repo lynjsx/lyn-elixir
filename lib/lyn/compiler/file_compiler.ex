@@ -1042,7 +1042,8 @@ defmodule Lyn.Compiler.FileCompiler do
         if fwd_name = Flow.prop_name(ast, acc.scope) do
           {fwd ++ [{fwd_name, ev}], acc}
         else
-          h_js = browser_handler(ast, acc.scope, acc.guard, acc.ce_env)
+          # (what onMount's function gives is run when the element goes)
+          h_js = browser_handler(ast, acc.scope, acc.guard, acc.ce_env, returns: ev == "mount")
           ev_entry = "{el: #{el_id}, event: #{JSON.encode!(ev)}, fn: #{h_js}}"
           {fwd, %{acc | events: [ev_entry | acc.events]}}
         end
