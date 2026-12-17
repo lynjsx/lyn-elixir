@@ -34,6 +34,7 @@ defmodule Lyn.Compiler.Flow do
   @hooks [:state, :use_state, :context, :live, :call]
   @page_kinds [:title, :head, :redirect]
   @comparisons [:==, :===, :!=, :!==, :<, :>, :<=, :>=]
+  @operators [:+, :-, :*, :/, :<>, :++, :--, :in, :.., :or, :||] ++ @comparisons
   @none {:__lyn_none__, [], []}
 
   # The functions of Enum that give items of their list, one of them, or each of them to a function
@@ -894,7 +895,10 @@ defmodule Lyn.Compiler.Flow do
         {value(a, sc), value(b, sc)}
 
       list when is_list(list) ->
-        if list != [] and Keyword.keyword?(list), do: pairs(list, sc), else: values(list, sc)
+        case List.last(list) do
+          {:|, m, [last, tail]} -> {:++, m, [values(Enum.drop(list, -1) ++ [last], sc), value(tail, sc)]}
+          _ -> if list != [] and Keyword.keyword?(list), do: pairs(list, sc), else: values(list, sc)
+        end
 
       lit when is_number(lit) or is_binary(lit) or is_atom(lit) ->
         lit
@@ -1093,8 +1097,8 @@ defmodule Lyn.Compiler.Flow do
       Map.get(functions, s) == :private and not ClientEmitter.kernel_fn?(s) ->
         fail("#{s}() is private (defp), so the browser can't call it. Make it a def, which checks its arguments, or compute the value before it meets state")
 
-      Map.has_key?(functions, s) or ClientEmitter.kernel_fn?(s) or s in ["navigate"] or Macro.operator?(name, length(args)) or
-        ClientEmitter.js_global?(s) or Map.has_key?(sc, s) or name in [:.., :__lyn_call_run__] ->
+      Map.has_key?(functions, s) or ClientEmitter.kernel_fn?(s) or s == "navigate" or name in @operators or
+        ClientEmitter.js_global?(s) or Map.has_key?(sc, s) or name == :__lyn_call_run__ ->
         {name, meta, values(args, sc)}
 
       true ->
