@@ -5,15 +5,21 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 CALLER_CWD="$(pwd)"
 
-# Ensure compiled beams and sqlite port binary exist
-if [ ! -d "$ROOT_DIR/_build/dev/lib/lyn/ebin" ] || [ ! -x "$ROOT_DIR/priv/lyn_sqlite_port" ]; then
-  (cd "$ROOT_DIR" && mix compile >/dev/null)
+# Compile when there is nothing compiled yet, or when a source is newer (after an update of the repository)
+EBIN="$ROOT_DIR/_build/dev/lib/lyn/ebin"
+STAMP="$ROOT_DIR/_build/dev/.lynx-compiled"
+if [ ! -d "$EBIN" ] || [ ! -x "$ROOT_DIR/priv/lyn_sqlite_port" ]; then
+  (cd "$ROOT_DIR" && MIX_ENV=dev mix compile >&2)
+  touch "$STAMP"
+elif [ ! -f "$STAMP" ] || [ -n "$(find "$ROOT_DIR/lib" "$ROOT_DIR/c_src" "$ROOT_DIR/mix.exs" -newer "$STAMP" -print -quit)" ]; then
+  # What is compiled still works if this fails, for example where the folder can't be written to
+  if (cd "$ROOT_DIR" && MIX_ENV=dev mix compile >&2); then touch "$STAMP"; else echo "lynx: couldn't compile the changes in $ROOT_DIR" >&2; fi
 fi
 
 export LYN_CALLER_CWD="$CALLER_CWD"
 export LYN_PACKAGE_ROOT="$ROOT_DIR"
 
 exec elixir \
-  -pa "$ROOT_DIR/_build/dev/lib/lyn/ebin" \
+  -pa "$EBIN" \
   -e 'Application.ensure_all_started(:lyn); Lyn.Cli.Application.main(System.argv())' \
   -- "$@"
