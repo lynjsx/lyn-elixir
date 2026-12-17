@@ -27,7 +27,17 @@ function open(html) {
   for (const key of Object.keys(require.cache)) if (key.includes(path.join('runtime', 'dist'))) delete require.cache[key];
   delete global.window; delete global.__lyn; delete global.__pe;
   const url = 'http://localhost:8080/';
-  const env = installBrowser({ [url]: { status: 200, headers: { 'Content-Type': 'text/html' }, body: html } }, url);
+  const json = { 'Content-Type': 'application/json' };
+  const env = installBrowser({
+    [url]: { status: 200, headers: { 'Content-Type': 'text/html' }, body: html },
+    // The server functions of the fixtures
+    '/_lyn/rpc': (req) => {
+      const { fn, args } = JSON.parse(req.body);
+      if (!fn.endsWith('.save')) return { status: 200, headers: json, body: '{"ok":true,"result":true}' };
+      if (args[0] === 'bad') return { status: 400, headers: json, body: '{"ok":false,"error":"no bad"}' };
+      return { status: 200, headers: json, body: JSON.stringify({ ok: true, result: `saved ${args[0]}` }) };
+    }
+  }, url);
   env.start(path.join(dist, 'lyn.js'));
   return env;
 }
@@ -82,10 +92,12 @@ for (const page of pages) {
     const env = open(page[who][1]);
     await settle();
     const x = env.$('button[id="x"]');
+    if (page.click && !x) problem(page, who, 'no button to click');
     if (x) {
       checks++;
       x.dispatchEvent({ type: 'click' });
-      await settle();
+      await settle(12);
+      if (page.click && x.textContent !== page.click && env.$('button[id="x"]').textContent !== page.click) problem(page, who, `the click shows "${env.$('button[id="x"]').textContent}", not "${page.click}"`);
       const sees = shown().includes(SECRET);
       if (sees !== (who === 'admin') && page.group === 'guarded') problem(page, who, `after the click the page shows ${shown()}`);
       if (env.errors.length) problem(page, who, `the click: ${env.errors.map((e) => e.message || e).join('; ')}`);

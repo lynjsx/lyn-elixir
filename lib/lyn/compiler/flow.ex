@@ -1550,24 +1550,19 @@ defmodule Lyn.Compiler.Flow do
         {more, sc2} =
           Enum.map_reduce(pattern_parts(lhs, tmp), sc1, fn {name, src}, acc -> assignment({:=, m, [{String.to_atom(name), [], nil}, src]}, acc) end)
 
-        {{:__lyn_seq__, m, [[first | more]]}, sc2}
+        # {:ok, _} = ... raises when it gets something else
+        {:=, _, [var, _]} = first
+        read_tmp = Map.put(%{}, Atom.to_string(elem(tmp, 0)), {:plain, Atom.to_string(elem(var, 0))})
+        check = if always?(lhs), do: [], else: [{:__lyn_match__, m, [condition(pattern_test(lhs, tmp), Map.merge(sc, read_tmp)), show(lhs)]}]
+        {{:__lyn_seq__, m, [[first | check ++ more]]}, sc2}
     end
   end
 
   defp try_in_handler(meta, blocks, sc) do
     blocks =
       Enum.map(blocks, fn
-        {:rescue, [{:->, m, [[head], body]} | _]} ->
-          name =
-            case head do
-              {:in, _, [{n, _, c}, _]} when is_atom(n) and is_atom(c) -> n
-              {n, _, c} when is_atom(n) and is_atom(c) -> n
-              _ -> nil
-            end
-
-          js = name && plain_name(Atom.to_string(name))
-          inner = if name, do: Map.put(sc, Atom.to_string(name), {:plain, js}), else: sc
-          {:rescue, [{:->, m, [[if(name, do: {String.to_atom(js), [], nil}, else: head)], value(body, inner)]}]}
+        {:rescue, clauses} ->
+          {:rescue, Enum.map(clauses, &rescue_clause(&1, length(clauses), sc))}
 
         {k, body} when k in [:do, :after] ->
           {k, value(body, sc)}
@@ -1577,6 +1572,28 @@ defmodule Lyn.Compiler.Flow do
       end)
 
     {:try, meta, [blocks]}
+  end
+
+  # rescue e in RpcError -> ...: what a server function raised for the caller is the one kind the browser can tell apart
+  defp rescue_clause({:->, m, [[head], body]}, count, sc) do
+    at(m)
+
+    {name, kinds} =
+      case head do
+        {:in, _, [{n, _, c}, kinds]} when is_atom(n) and is_atom(c) -> {n, List.wrap(kinds)}
+        {n, _, c} when is_atom(n) and is_atom(c) -> {n, []}
+        kinds -> {nil, List.wrap(kinds)}
+      end
+
+    rpc? = kinds != [] and Enum.all?(kinds, &match?({:__aliases__, _, [_ | _]}, &1)) and Enum.all?(kinds, &(&1 |> elem(2) |> List.last() == :RpcError))
+
+    if kinds != [] and not rpc? and count > 1 do
+      fail("The browser can tell RpcError from other errors, but not #{Enum.map_join(kinds, " or ", &show/1)}. Rescue it as e, and look at Exception.message(e)")
+    end
+
+    js = if name in [nil, :_], do: "_err", else: plain_name(Atom.to_string(name))
+    inner = if name in [nil, :_], do: sc, else: Map.put(sc, Atom.to_string(name), {:plain, js})
+    {:->, m, [[{String.to_atom(js), [], nil}, rpc?], value(body, inner)]}
   end
 
   @doc "The function that runs on an event, from the code in onClick={...}."

@@ -11,10 +11,12 @@ try do
   if errors != [], do: raise(Enum.map_join(errors, "\n", &"#{Path.basename(&1.file)}:#{&1.line}: #{&1.message}"))
   t = AppTester.new(Lyn.Http.App.new(proj))
 
+  clicks = for {name, _, _, want} <- Lyn.Fixtures.Conditions.handlers(), into: %{}, do: {name, want}
+
   pages =
     for {group, name, _} <- Lyn.Fixtures.Conditions.all(), only == [] or name in only do
       html = for admin <- [false, true], do: for(n <- 0..3, do: t |> AppTester.get("/#{String.replace(name, "_", "-")}?admin=#{admin}&start=#{n}") |> TestResponse.assert_ok!() |> TestResponse.body())
-      %{name: name, group: group, guest: hd(html), admin: List.last(html)}
+      %{name: name, group: group, guest: hd(html), admin: List.last(html), click: clicks[name]}
     end
 
   File.write!(out, JSON.encode!(pages))

@@ -145,11 +145,13 @@ defmodule Lyn.Compiler.ClientEmitter do
     end
   end
 
-  def emit_handler(code_or_ast, env) do
+  @doc "JavaScript for an event handler; with `returns: true` it gives its last value, as the function of a `call()` does."
+  def emit_handler(code_or_ast, env, opts \\ []) do
     ast = if is_binary(code_or_ast), do: parse_expr!(code_or_ast), else: code_or_ast
     env = Map.merge(default_env(), env) |> Map.put(:mode, :handler)
     # (the markup a handler is written in doesn't wait for the server because the handler does)
     outer = Process.get(:lyn_ce_async, false)
+    Process.put(:lyn_ce_async_fns, [])
     reset_flags()
 
     {param_names, body_ast} =
@@ -175,7 +177,7 @@ defmodule Lyn.Compiler.ClientEmitter do
     bound = Enum.reduce(param_names, env.bound, &MapSet.put(&2, &1))
     env2 = %{env | bound: bound}
 
-    body_js = emit_statements(body_ast, env2)
+    body_js = if opts[:returns], do: emit_returning(body_ast, env2), else: emit_statements(body_ast, env2)
     is_async = Process.get(:lyn_ce_async, false)
     Process.put(:lyn_ce_async, outer)
     async_kw = if is_async, do: "async ", else: ""
@@ -404,6 +406,10 @@ defmodule Lyn.Compiler.ClientEmitter do
     name = Atom.to_string(var)
     rhs_js = emit_ast(rhs, env)
 
+    if match?({:fn, _, _}, rhs) and async_fn?(rhs_js) do
+      Process.put(:lyn_ce_async_fns, [name | Process.get(:lyn_ce_async_fns, [])])
+    end
+
     cond do
       name == "_" ->
         {rhs_js, env}
@@ -455,16 +461,8 @@ defmodule Lyn.Compiler.ClientEmitter do
 
     catch_js =
       case Keyword.get(blocks, :rescue) do
-        [{:->, _, [[{err_var, _, nil}], rescue_body]} | _] when is_atom(err_var) ->
-          ename = Atom.to_string(err_var)
-          env2 = %{env | bound: MapSet.put(env.bound, ename)}
-          "catch (#{js_id(ename)}) { #{emit_statements(rescue_body, env2)} }"
-
-        [{:->, _, [_, rescue_body]} | _] ->
-          "catch (_err) { #{emit_statements(rescue_body, env)} }"
-
-        _ ->
-          "catch (_err) {}"
+        nil -> if Keyword.has_key?(blocks, :after), do: "", else: "catch (_err) {}"
+        clauses -> "catch (_error) { #{emit_rescues(clauses, env)} }"
       end
 
     after_js =
@@ -476,8 +474,26 @@ defmodule Lyn.Compiler.ClientEmitter do
     {"try { #{do_js} } #{catch_js}#{after_js}", env}
   end
 
+  defp emit_stmt({:__lyn_match__, _, [test, pattern]}, env) do
+    {"if (!__pe.php.ex_truthy(#{emit_ast(test, env)})) throw new Error(#{JSON.encode!("no match of right hand side value for " <> pattern)})", env}
+  end
+
   defp emit_stmt(expr, env) do
     {emit_ast(expr, env), env}
+  end
+
+  # Each clause of a rescue is tried in turn; what none of them takes goes on
+  defp emit_rescues([], _env), do: "throw _error"
+
+  defp emit_rescues([{:->, _, [[{var, _, nil} | rest], body]} | more], env) do
+    name = Atom.to_string(var)
+    run = "{ const #{js_id(name)} = _error; #{emit_statements(body, %{env | bound: MapSet.put(env.bound, name)})} }"
+
+    if rest == [true] do
+      "if (_error && _error.name === \"LynServerError\") #{run} else { #{emit_rescues(more, env)} }"
+    else
+      run
+    end
   end
 
   # --- Core Elixir AST -> JavaScript Expression Emitter ---
@@ -796,7 +812,13 @@ defmodule Lyn.Compiler.ClientEmitter do
         end
 
       true ->
-        "#{js_id(vn)}(#{a_js})"
+        # (a function that waits for the server gives a promise)
+        if vn in Process.get(:lyn_ce_async_fns, []) do
+          Process.put(:lyn_ce_async, true)
+          "(await #{js_id(vn)}(#{a_js}))"
+        else
+          "#{js_id(vn)}(#{a_js})"
+        end
     end
   end
 
@@ -806,8 +828,9 @@ defmodule Lyn.Compiler.ClientEmitter do
   end
 
   # Module / Property calls: `String.trim(x)`, `Enum.map(xs, fn)`, `Page.title(x)`, `e.target.value`, `e.preventDefault()`
-  def emit_ast({{:., _, [target, attr]}, _, args}, env) when is_atom(attr) do
+  def emit_ast({{:., _, [target, attr]}, meta, args}, env) when is_atom(attr) do
     attr_s = Atom.to_string(attr)
+    if meta[:line], do: Process.put(:lyn_ce_line, meta[:line])
 
     case target do
       {:__aliases__, _, mod_parts} ->
@@ -864,6 +887,10 @@ defmodule Lyn.Compiler.ClientEmitter do
         else
           call_expr
         end
+
+      fname == "sprintf" and length(args) == 2 ->
+        [format, values] = args
+        "__pe.php.sprintf(#{emit_ast(format, env)}, ...(#{emit_ast(values, env)} || []))"
 
       MapSet.member?(@kernel_fns, fname) ->
         a_js = Enum.map_join(args, ", ", &emit_ast(&1, env))
@@ -943,7 +970,13 @@ defmodule Lyn.Compiler.ClientEmitter do
   defp emit_module_call("Enum", fn_s, args, env) do
     if MapSet.member?(@enum_fns, fn_s) do
       clean = String.trim_trailing(fn_s, "?")
-      "__pe.php.enum_#{clean}(#{Enum.map_join(args, ", ", &emit_ast(&1, env))})"
+      js = Enum.map(args, &emit_ast(&1, env))
+
+      if Enum.any?(js, &async_fn?/1) do
+        one_by_one(fn_s, js)
+      else
+        "__pe.php.enum_#{clean}(#{Enum.join(js, ", ")})"
+      end
     else
       "null"
     end
@@ -1062,6 +1095,28 @@ defmodule Lyn.Compiler.ClientEmitter do
       end
     end
   end
+
+  # A function that calls the server, for each item: the next one when the last one's answer is there, as in Elixir
+  defp one_by_one(fn_s, [list, f]) when fn_s in ["each", "map", "flat_map"] do
+    Process.put(:lyn_ce_async, true)
+
+    last =
+      case fn_s do
+        "each" -> "\"ok\""
+        "map" -> "_r"
+        "flat_map" -> "_r.flat()"
+      end
+
+    "(await (async (_l, _f) => { const _r = []; for (const _x of __pe.php.enum_map(_l, (x) => x)) _r.push(await _f(_x)); return #{last}; })(#{list}, #{f}))"
+  end
+
+  defp one_by_one(fn_s, _) do
+    raise Lyn.Compiler.CompileError,
+      line: Process.get(:lyn_ce_line),
+      message: "A function given to Enum.#{fn_s} in the browser can't wait for the server. Get what it needs with Enum.map first"
+  end
+
+  defp async_fn?(js), do: String.starts_with?(js, "(async (")
 
   defp emit_navigate([url_ast], env) do
     "window.__lyn.navigate(#{emit_ast(url_ast, env)})"

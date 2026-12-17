@@ -153,6 +153,8 @@ computed value a name of its own, and change state in an event handler
   state for such a component. Keep it in markup that stays and hide what is around it: `<div hidden={not open}>{children}</div>`.
   Components without state from the same file work.
 - A parent's handler (`onClick={on_close}`) on an element in such markup.
+- In an event handler, a call to the server inside `Enum.filter` and the like (`each`, `map` and `flat_map` wait for each
+  answer), and a `rescue` that tells apart other errors than `RpcError`.
 - `Page.status/1` and `Page.not_found/0` that depend on state, and `Page.title/1` in a loop that does.
 
 A component with state renders the markup inside it on its own, so `<Box><p>{n}</p></Box>` raises when the page renders if

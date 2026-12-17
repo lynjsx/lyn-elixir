@@ -552,7 +552,7 @@ defmodule Lyn.Compiler.FileCompiler do
 
             target_part =
               if c.is_fn do
-                "fn: #{browser_handler(c.target_ast, scope, 1, ce_env)}"
+                "fn: #{browser_handler(c.target_ast, scope, 1, ce_env, returns: true)}"
               else
                 part = fn
                   _, nil -> ""
@@ -686,10 +686,10 @@ defmodule Lyn.Compiler.FileCompiler do
     ClientEmitter.emit_ast(v, ce_env)
   end
 
-  defp browser_handler(ast, scope, guard, ce_env) do
+  defp browser_handler(ast, scope, guard, ce_env, opts \\ []) do
     h = Flow.handler(ast, scope)
     Flow.read_handler(h, guard)
-    ClientEmitter.emit_handler(h, ce_env)
+    ClientEmitter.emit_handler(h, ce_env, opts)
   end
 
   defp detect_live_rpc({fn_atom, _, args}, server_fn_map, _module_aliases) when is_atom(fn_atom) and is_list(args) do

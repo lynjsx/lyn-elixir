@@ -163,6 +163,140 @@ defmodule Lyn.Fixtures.Conditions do
     ]
   end
 
+  # Event handlers: what the page shows after a click on #x, with n = 1. save/1 answers "saved ...", and refuses "bad".
+  def handlers do
+    code = ~S'''
+    tuple = x1
+    {a, b} = {"x", n}
+    msg = "#{a}#{b}"
+    -----
+    map = y
+    %{"a" => a} = %{"a" => "y", "b" => 1}
+    msg = a
+    -----
+    list = qrs
+    [first | rest] = ["q", "r", "s"]
+    msg = first <> Enum.join(rest, "")
+    -----
+    no_match = no match of right hand side value for {:ok, v}
+    try do
+      {:ok, v} = {:error, n}
+      msg = "#{v}"
+    rescue
+      e -> msg = Exception.message(e)
+    end
+    -----
+    case_statement = saved a
+    case n do
+      1 -> msg = save("a")
+      _ -> nil
+    end
+    -----
+    case_value = saved b
+    msg = case n do
+      1 -> save("b")
+      _ -> "no"
+    end
+    -----
+    case_server = b
+    case save("b") do
+      "saved " <> what -> msg = what
+      _ -> msg = "?"
+    end
+    -----
+    cond_value = saved c
+    msg = cond do
+      n > 5 -> "no"
+      true -> save("c")
+    end
+    -----
+    if_value = saved d
+    msg = if n > 0, do: save("d"), else: "no"
+    -----
+    or = saved e
+    msg = nil || save("e")
+    -----
+    and = saved f
+    msg = n > 0 && save("f")
+    -----
+    each = -saved 1saved 2
+    Enum.each(["1", "2"], fn v -> msg = msg <> save(v) end)
+    -----
+    map_server = saved 1,saved 2
+    all = Enum.map(["1", "2"], fn v -> save(v) end)
+    msg = Enum.join(all, ",")
+    -----
+    fn_in_handler = saved g!
+    put = fn v -> save(v <> "!") end
+    msg = put.("g")
+    -----
+    block_value = saved h?
+    msg = (
+      v = save("h")
+      v <> "?"
+    )
+    -----
+    with = i
+    with "saved " <> what <- save("i"), true <- n > 0 do
+      msg = what
+    else
+      _ -> msg = "no"
+    end
+    -----
+    rescue_in = refused: no bad
+    try do
+      msg = save("bad")
+    rescue
+      e in RpcError -> msg = "refused: " <> Exception.message(e)
+    end
+    -----
+    rescue_two = other
+    try do
+      msg = window.nothing.here
+    rescue
+      e in RpcError -> msg = "rpc " <> Exception.message(e)
+      _ -> msg = "other"
+    end
+    -----
+    sprintf = a-007-z
+    msg = sprintf("%s-%03d-%s", ["a", n + 6, "z"])
+    -----
+    param_names = 3
+    add = fn s, p -> s + p end
+    msg = add.(n, 2)
+    '''
+
+    from_code =
+      for part <- String.split(code, "-----\n") do
+        [head, body] = part |> String.trim_leading() |> String.split("\n", parts: 2)
+        [name, want] = String.split(head, " = ", parts: 2)
+        {"h_" <> name, "", click(body, "msg"), want}
+      end
+
+    own = ~S'''
+    check = fn v ->
+      if v == "" do
+        "Required"
+      else
+        "ok #{v}"
+      end
+    end
+    '''
+
+    runner = ~S|{data, _s, _e, _l, run, _p} = call(fn v -> save(v) end, lazy: true, initial: "none")|
+    rows = ~S|rows = for i <- [1], do: <li key={i}><button id="x" onClick={fn -> msg = save("r#{i}#{n}") end}>{msg}</button></li>|
+
+    from_code ++
+      [
+        {"h_own_fn", "keep = fn v -> save(v) end", click("case n do\n  1 -> msg = keep.(\"j\")\n  _ -> nil\nend", "msg"), "saved j"},
+        {"h_own_fn_value", own, click(~S|msg = check.("") <> " " <> check.("k")|, "msg"), "Required ok k"},
+        {"h_runner", runner, click("case n do\n  1 -> run.(\"m\")\n  _ -> nil\nend", "data"), "saved m"},
+        {"h_in_rows", rows, "rows", "saved r11"}
+      ]
+  end
+
+  defp click(code, out), do: "<button id=\"x\" onClick={fn ->\n#{indent(code)}\nend}>{#{out}}</button>"
+
   # The guest's own page can come to show the value: it has to be there
   def shown_to_all do
     [
@@ -174,7 +308,9 @@ defmodule Lyn.Fixtures.Conditions do
   end
 
   def all do
-    for {group, cases} <- [values: values(), markup: markup(), guarded: guarded(), shown_to_all: shown_to_all()], c <- cases do
+    plain = for {name, body, out, _} <- handlers(), do: {name, body, out}
+
+    for {group, cases} <- [values: values(), markup: markup(), guarded: guarded(), shown_to_all: shown_to_all(), handlers: plain], c <- cases do
       {group, elem(c, 0), source(c)}
     end
   end
@@ -189,6 +325,10 @@ defmodule Lyn.Fixtures.Conditions do
     #{private.("private_can", ~S|defp private_can(user), do: user != nil and user["role"] == "admin"|)}
     #{private.("private_secret", "defp private_secret(s), do: s")}
     #{private.("private_label", ~S|defp private_label(x), do: "private #{x}"|)}
+
+    def save(what) do
+      if what == "bad", do: raise(RpcError, "no bad"), else: "saved " <> what
+    end
 
     def Tag(text, children) do
       loud = String.upcase(text)
