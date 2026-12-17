@@ -74,7 +74,7 @@ defmodule Lyn.AdminSchemaTest do
 
   test "counts", %{client: client} do
     Admin.register("flush", fn _ -> :ok end)
-    assert %{"total" => 5, "endpoints" => 2, "rpcs" => 1, "adminRpcs" => 2, "groups" => 2, "byType" => %{"form" => _}} = schema(client)["counts"]
+    assert %{"total" => 5, "endpoints" => 2, "rpcs" => 0, "adminRpcs" => 3, "groups" => 2, "byType" => %{"form" => _}} = schema(client)["counts"]
   end
 
   test "parameters say how the page should send them", %{client: client} do
@@ -97,8 +97,9 @@ defmodule Lyn.AdminSchemaTest do
     assert schema["mode"] == "dev-loopback"
     assert item(schema, "endpoint:DELETE:/api/orders/{id}/lines/{line}")["placeholders"] == ["id", "line"]
     assert item(schema, "endpoint:POST:/api/orders/import")["hasUpload"] == true
+    # (no page calls it, so the console runs it itself)
     ping = item(schema, "rpc:SchemaTest.Ui.Admin.admin_ping")
-    assert %{"kind" => "rpc", "fn" => "SchemaTest.Ui.Admin.admin_ping", "hasUpload" => false} = ping
+    assert %{"kind" => "admin_rpc", "fn" => "SchemaTest.Ui.Admin.admin_ping", "hasUpload" => false} = ping
   end
 
   test "registered functions may describe their arguments with fields", %{client: client} do

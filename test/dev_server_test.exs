@@ -83,7 +83,7 @@ defmodule Lyn.DevServerTest do
 
     test "a component that moved to another folder is found there, and only there", %{dir: dir} do
       write(dir, "ui/pages/index.lynx", "def Index() do\n  <main><Card /></main>\nend\n")
-      write(dir, "ui/parts/card.lynx", "def Card() do\n  <b>first</b>\nend\n\ndef card_data() do\n  1\nend\n")
+      write(dir, "ui/parts/card.lynx", "def Card() do\n  <b>first</b>\nend\n\ndef card_data() do\n  1\nend\n\ndef CardButton() do\n  <i onClick={fn -> card_data() end}>x</i>\nend\n")
       app = hot(dir)
       assert see(app, "/") =~ "<b>first</b>"
 
@@ -97,7 +97,7 @@ defmodule Lyn.DevServerTest do
     end
 
     test "a function taken out of a file can't be called any more", %{dir: dir} do
-      write(dir, "ui/pages/index.lynx", "def Index() do\n  <p>x</p>\nend\n\ndef open_door() do\n  1\nend\n")
+      write(dir, "ui/pages/index.lynx", "def Index() do\n  <p onClick={fn -> open_door() end}>x</p>\nend\n\ndef open_door() do\n  1\nend\n")
       app = hot(dir)
       assert app |> AppTester.new() |> AppTester.rpc("DevTest.Ui.Pages.open_door") |> TestResponse.status() == 200
       write(dir, "ui/pages/index.lynx", "def Index() do\n  <p>y</p>\nend\n")

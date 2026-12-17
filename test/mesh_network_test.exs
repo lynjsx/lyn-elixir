@@ -24,7 +24,7 @@ defmodule Lyn.MeshNetworkTest do
     File.mkdir_p!(Path.join(dir, "ui"))
     on_exit(fn -> File.rm_rf!(dir) end)
     File.write!(Path.join(dir, "lyn.json"), ~s({"sources": {"ui": "MeshTest.Ui"}}))
-    File.write!(Path.join(dir, "ui/pay.lynx"), "@service \"billing\"\ndef charge(id :: integer) do\n  %{\"here\" => id}\nend\n")
+    File.write!(Path.join(dir, "ui/pay.lynx"), "@service \"billing\"\ndef charge(id :: integer) do\n  %{\"here\" => id}\nend\n\ndef Pay() do\n  <b onClick={fn -> charge(1) end}>x</b>\nend\n")
     Env.set("INTERNAL_SERVICE_KEY", String.duplicate("k", 40))
 
     port =

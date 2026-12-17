@@ -67,6 +67,17 @@ defmodule Lyn.AdminAccessTest do
     def ordinary() do
       "open"
     end
+
+    # What a page calls is open to RPC; the rest isn't known there, whoever asks
+    def Calls() do
+      <p onClick={fn ->
+        purge(1)
+        guarded()
+        finance()
+        not_an_admin_function()
+        ordinary()
+      end}>x</p>
+    end
     """)
 
     on_exit(fn ->

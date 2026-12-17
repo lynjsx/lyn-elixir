@@ -26,6 +26,11 @@ defmodule Lyn.StatelessAuthTest do
       (Auth.user() || %{})["name"]
     end
 
+    def Buttons() do
+      name = state("")
+      <p onMount={fn -> name = whoami() end} onClick={fn -> sign_out() end}>{name}</p>
+    end
+
     @auth
     def Account() do
       <h1>Hello {Auth.user()["name"]}</h1>
