@@ -40,7 +40,7 @@ defmodule Lyn.ConditionsTest do
   end
 
   defp page(t, name, admin, n) do
-    t |> AppTester.get("/#{String.replace(name, "_", "-")}?admin=#{admin}&start=#{n}") |> TestResponse.assert_ok!() |> TestResponse.body()
+    t |> AppTester.get("#{Lyn.Fixtures.Conditions.path(name)}?admin=#{admin}&start=#{n}") |> TestResponse.assert_ok!() |> TestResponse.body()
   end
 
   # These never show the secret to anyone: the page reads something next to it
@@ -251,6 +251,39 @@ defmodule Lyn.ConditionsTest do
 
     test "a syntax error in markup" do
       assert {2, "syntax error" <> _} = error("  <div>\n    <p>{n +}</p>\n  </div>")
+    end
+  end
+
+  describe "names" do
+    setup do
+      dir = Path.join(System.tmp_dir!(), "lyn_names_#{System.unique_integer([:positive])}")
+      File.mkdir_p!(Path.join(dir, "ui/pages/more"))
+      on_exit(fn -> File.rm_rf!(dir) end)
+      File.write!(Path.join(dir, "lyn.json"), ~s({"sources": {"ui": "App.Ui"}, "cache": ".lyn-cache"}))
+      page = fn name, code -> File.write!(Path.join(dir, "ui/pages/#{name}.lynx"), code) end
+      {:ok, page: page, problems: fn -> Project.check(Project.from_dir(dir)).problems end}
+    end
+
+    test "two files of a folder can't define the same component or server function", %{page: page, problems: problems} do
+      page.("one", "def One() do\n  <Card />\nend\n\ndef Card() do\n  <p>one</p>\nend\n")
+      page.("two", "def Two() do\n  <Card />\nend\n\n\ndef Card() do\n  <p>two</p>\nend\n")
+      page.("more/three", "def Card() do\n  <p>another folder</p>\nend\n")
+      assert [a, b] = Enum.sort_by(problems.(), & &1.file)
+      assert {Path.basename(a.file), a.line} == {"one.lynx", 5}
+      assert {Path.basename(b.file), b.line} == {"two.lynx", 6}
+      assert a.message =~ "<Card> is also defined in two.lynx"
+
+      page.("one", "def save(x), do: x\ndefp help(x), do: x\ndef One() do\n  <p>{save(help(1))}</p>\nend\n")
+      page.("two", "def Two() do\n  <p>{save(help(1))}</p>\nend\ndef save(x), do: -x\ndefp help(x), do: x\n")
+      assert [%{line: 1, message: "save() is also defined in two.lynx" <> _}, %{line: 4}] = Enum.sort_by(problems.(), & &1.file)
+
+      page.("two", "def Two() do\n  <p>{other(help(1))}</p>\nend\ndef other(x), do: -x\ndefp help(x), do: x\n")
+      assert problems.() == []
+    end
+
+    test "nor one file the same component twice", %{page: page, problems: problems} do
+      page.("one", "def One() do\n  <p>1</p>\nend\n\ndef One() do\n  <p>2</p>\nend\n")
+      assert [%{line: 5, message: "<One> is already defined in this file, at line 1"}] = problems.()
     end
   end
 

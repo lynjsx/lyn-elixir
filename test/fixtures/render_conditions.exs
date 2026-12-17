@@ -15,7 +15,7 @@ try do
 
   pages =
     for {group, name, _} <- Lyn.Fixtures.Conditions.all(), only == [] or name in only do
-      html = for admin <- [false, true], do: for(n <- 0..3, do: t |> AppTester.get("/#{String.replace(name, "_", "-")}?admin=#{admin}&start=#{n}") |> TestResponse.assert_ok!() |> TestResponse.body())
+      html = for admin <- [false, true], do: for(n <- 0..3, do: t |> AppTester.get("#{Lyn.Fixtures.Conditions.path(name)}?admin=#{admin}&start=#{n}") |> TestResponse.assert_ok!() |> TestResponse.body())
       %{name: name, group: group, guest: hd(html), admin: List.last(html), click: clicks[name]}
     end
 

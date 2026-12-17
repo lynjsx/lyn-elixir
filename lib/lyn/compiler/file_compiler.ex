@@ -58,6 +58,8 @@ defmodule Lyn.Compiler.FileCompiler do
     # 5. Collect top-level declarations (components + server functions + imports/aliases) with attributes
     {decls, preamble_asts} = collect_declarations(body_stmts, comp_names_set, actual_ns, file)
 
+    refuse_same_names(decls, actual_ns, namespace, file)
+
     comp_map =
       decls
       |> Enum.filter(&(&1.kind == :component))
@@ -415,6 +417,60 @@ defmodule Lyn.Compiler.FileCompiler do
   defp strip_one_param_type({:\\, meta, [inner, def_ast]}), do: {:\\, meta, [strip_one_param_type(inner), def_ast]}
   defp strip_one_param_type({:"::", _, [var, _type_ast]}), do: var
   defp strip_one_param_type(other), do: other
+
+  # A component, or a function the browser can call, is known by its folder and its name: two of them would be one, the
+  # one whose file was loaded last, for pages of both files
+  defp refuse_same_names(decls, ns, folder_ns, file) do
+    public = Enum.filter(decls, &(&1.kind == :component or &1.visibility == :def))
+    components = Enum.filter(public, &(&1.kind == :component))
+
+    for {name, [first, second | _]} <- Enum.group_by(components, & &1.name) do
+      raise CompileError, message: "<#{name}> is already defined in this file, at line #{first.line}", file: file, line: second.line
+    end
+
+    if File.regular?(file) do
+      others =
+        for other <- file |> Path.dirname() |> Path.join("*.lynx") |> Path.wildcard(),
+            Path.expand(other) != Path.expand(file),
+            {other_ns, names} = names_in(other),
+            (other_ns || folder_ns) == ns,
+            name <- names,
+            into: %{},
+            do: {name, other}
+
+      for decl <- public, other = others[decl.name] do
+        what = if decl.kind == :component, do: "<#{decl.name}>", else: "#{decl.name}()"
+        hint = if decl.kind == :component, do: "Give one of them another name", else: "Give one of them another name, or make it private with defp"
+
+        raise CompileError,
+          message: "#{what} is also defined in #{Path.basename(other)}. Names are shared by the files of a folder, so one would replace the other. #{hint}",
+          file: file,
+          line: decl.line
+      end
+    end
+
+    :ok
+  end
+
+  # The namespace a file gives itself, if any, and the names it defines for others
+  defp names_in(path) do
+    case File.read(path) do
+      {:ok, source} ->
+        ns =
+          case Regex.run(~r/^\s*defmodule\s+([A-Z][\w.]*)\s+do\b/m, source) do
+            [_, mod] -> mod |> String.split(".") |> Enum.drop(-1) |> Enum.join(".") |> then(&if(&1 == "", do: mod, else: &1))
+            nil -> nil
+          end
+
+        # (the definitions of the file itself: those inside a test's or a doc's string are further in)
+        indent = if ns, do: "[ \\t]*", else: ""
+        names = Regex.scan(Regex.compile!("^#{indent}(?:def|defcomponent)[ \\t]+([A-Za-z_]\\w*[?!]?)", "m"), source)
+        {ns, names |> Enum.map(&List.last/1) |> Enum.uniq()}
+
+      _ ->
+        {nil, []}
+    end
+  end
 
   defp describe_component(decl) do
     {_, stateful} =
