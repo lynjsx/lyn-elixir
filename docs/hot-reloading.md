@@ -5,6 +5,7 @@ With `lynx serve`, save a file and the page in the browser changes by itself, in
 | You save | What happens |
 | --- | --- |
 | A `.lynx` file | It is compiled, and the page is fetched again and put in place. State, `context()` values and the scroll position stay |
+| A file that you move, rename or delete | Its components and functions are gone from the old place. Nothing to restart |
 | A `.css` file in `public/` | The stylesheets load again. Nothing else changes |
 | The bootstrap file, an `.ex` file, `.env`, `lyn.json`, a migration | Nothing. Restart `lynx serve` |
 | Another file in `public/` | Nothing. Reload the page |
@@ -21,7 +22,7 @@ ui/pages/index.lynx:12:7: Mismatched closing tag: expected </main>, got </div>
 Save the fix: the page updates by itself.
 ```
 
-For an error from the Elixir compiler the page only says `cannot compile module ... (errors have been logged)`. The reason is in the terminal.
+Mistakes that the Elixir compiler finds show as well, such as `undefined variable "total"`. The terminal has more about them. While any file has a mistake, every page shows it.
 
 An exception while a page renders shows an error page with the source, the stack and the request. Only the development server does this.
 
@@ -56,5 +57,4 @@ app = if Lyn.Config.Env.is_production?(), do: app, else: Lyn.Http.App.hot(app)
 | What you see | Why |
 | --- | --- |
 | A change has no effect | Is the file in one of the `sources` of `lyn.json`? `lynx list` shows what was found |
-| `Unknown Lyn component <Card>` right after moving or renaming a file | The running server still knows the old one, and now there are two. Restart it |
 | An edit to a model has no effect | `.ex` files load once, in the bootstrap file. Restart |

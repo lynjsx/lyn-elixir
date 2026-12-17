@@ -7,6 +7,7 @@ defmodule Lyn.Project do
 
   alias Lyn.Compiler.{CompileError, FileCompiler}
   alias Lyn.Routing.RouteTable
+  alias Lyn.Runtime.{ComponentRegistry, ServerRegistry}
   alias Lyn.State
 
   defstruct root: nil,
@@ -243,41 +244,28 @@ defmodule Lyn.Project do
 
     prev_cache = State.get_global(:project_compiled, proj.root, %{})
 
+    signatures = Map.new(files, fn file -> {file, file |> File.stat!() |> then(&{&1.mtime, &1.size})} end)
+
     {new_cache, compiled_count, errors, all_units} =
-      Enum.reduce(files, {%{}, 0, [], []}, fn file, {c_acc, cnt, errs, units} ->
-        stat = File.stat!(file)
-        sig = {stat.mtime, stat.size}
+      Enum.reduce(files, {%{}, 0, [], []}, fn file, {cache, count, errors, units} ->
+        sig = Map.fetch!(signatures, file)
         cached = Map.get(prev_cache, file)
 
-        if not force and cached != nil and cached.sig == sig do
-          # Re-ensure symbols are still registered (e.g. after registry reset)
-          mod = Module.concat([cached.unit.module_name])
-
-          if Code.ensure_loaded?(mod) and function_exported?(mod, :__lyn_register__, 0) do
-            mod.__lyn_register__()
+        entry =
+          cond do
+            force or cached == nil or cached.sig != sig -> compile_entry(proj, compiled_dir, file, sig, signatures, cached)
+            not Map.has_key?(cached, :error) -> register_again(cached)
+            # What a file lacks may have come with a change in another one; otherwise it is still the same mistake
+            cached.others != signatures -> compile_entry(proj, compiled_dir, file, sig, signatures, cached)
+            true -> cached
           end
 
-          {Map.put(c_acc, file, cached), cnt, errs, units ++ [cached.unit]}
-        else
-          ns = namespace_for_file(proj, file)
-          source = File.read!(file)
-
-          try do
-            unit = FileCompiler.compile_source(source, file: file, namespace: ns)
-            out_ex = write_compiled_ex(compiled_dir, proj.root, file, unit.elixir_code)
-            FileCompiler.load_compiled!(unit)
-            entry = %{sig: sig, unit: unit, compiled_path: out_ex}
-            {Map.put(c_acc, file, entry), cnt + 1, errs, units ++ [unit]}
-          rescue
-            e in CompileError ->
-              {c_acc, cnt, errs ++ [e], units}
-
-            e ->
-              ce = %CompileError{message: Exception.message(e), file: file, line: 1, column: 1}
-              {c_acc, cnt, errs ++ [ce], units}
-          end
-        end
+        compiled = if entry != cached and not Map.has_key?(entry, :error), do: 1, else: 0
+        {Map.put(cache, file, entry), count + compiled, errors ++ List.wrap(entry[:error]), units ++ List.wrap(entry.unit)}
       end)
+
+    # Files that were there the last time: what they had isn't there any more either
+    for {file, %{unit: %{} = unit}} <- prev_cache, file not in files, do: forget_file(unit)
 
     State.put_global(:project_compiled, proj.root, new_cache)
     State.put_global(:project_errors, proj.root, errors)
@@ -292,6 +280,66 @@ defmodule Lyn.Project do
       route_table: route_table,
       units: all_units
     }
+  end
+
+  # Symbols may be gone after a registry was reset
+  defp register_again(entry) do
+    mod = Module.concat([entry.unit.module_name])
+    if Code.ensure_loaded?(mod) and function_exported?(mod, :__lyn_register__, 0), do: mod.__lyn_register__()
+    entry
+  end
+
+  defp compile_entry(proj, compiled_dir, file, sig, signatures, cached) do
+    old = cached && cached.unit
+
+    try do
+      unit = FileCompiler.compile_source(File.read!(file), file: file, namespace: namespace_for_file(proj, file))
+      path = write_compiled_ex(compiled_dir, proj.root, file, unit.elixir_code)
+      load!(unit)
+      if old, do: forget_names(old, unit)
+      %{sig: sig, unit: unit, compiled_path: path}
+    rescue
+      e ->
+        # The Elixir compiler throws the old version away before it finds the mistake in the new one
+        if old && not Code.ensure_loaded?(Module.concat([old.module_name])), do: FileCompiler.load_compiled!(old)
+        %{sig: sig, others: signatures, unit: old, error: compile_error(e, file), compiled_path: (cached && cached.compiled_path) || ""}
+    end
+  end
+
+  # Loads a compiled file, and says what the Elixir compiler has against it, which it only logs otherwise
+  defp load!(unit) do
+    {result, diagnostics} =
+      Code.with_diagnostics([log: true], fn ->
+        try do
+          {:ok, FileCompiler.load_compiled!(unit)}
+        rescue
+          e -> {:error, e}
+        end
+      end)
+
+    with {:error, e} <- result do
+      case Enum.find(diagnostics, &(&1.severity == :error)) do
+        %{message: message} -> raise CompileError, message: message, file: unit.file, line: 1, column: 1
+        nil -> raise e
+      end
+    end
+  end
+
+  defp compile_error(%CompileError{} = e, _file), do: e
+  defp compile_error(e, file), do: %CompileError{message: Exception.message(e), file: file, line: 1, column: 1}
+
+  defp forget_names(old, new) do
+    for c <- old.components, not Enum.any?(new.components, &(&1.fqn == c.fqn)), do: ComponentRegistry.unregister(c.fqn, old.file)
+    for f <- old.server_functions, not Enum.any?(new.server_functions, &(&1.fqn == f.fqn)), do: ServerRegistry.unregister(f.fqn, old.file)
+    :ok
+  end
+
+  defp forget_file(unit) do
+    forget_names(unit, %{components: [], server_functions: []})
+    module = Module.concat([unit.module_name])
+    :code.purge(module)
+    :code.delete(module)
+    :ok
   end
 
   def route_table(%__MODULE__{root: root} = proj) do
@@ -318,6 +366,7 @@ defmodule Lyn.Project do
     State.get_global(:project_compiled, root, %{})
     |> Map.values()
     |> Enum.map(& &1.unit)
+    |> Enum.reject(&is_nil/1)
   end
 
   defp write_compiled_ex(compiled_dir, root, file, elixir_code) do

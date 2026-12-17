@@ -56,7 +56,6 @@ Handlers and changing expressions know a part of Elixir: see [Elixir in the Brow
 - Two functions or two components with the same name in one folder replace each other, without a warning. Calls from both pages go to the one that was loaded last.
 - A component has one definition, without patterns in its arguments and without `when`.
 - A `def` with `rescue` in its own body works as a function, but isn't a server function. Put `try` inside it.
-- After a file is moved or deleted, the running server still knows its components. Restart it.
 
 ## Database
 

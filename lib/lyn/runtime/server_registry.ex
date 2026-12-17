@@ -60,6 +60,21 @@ defmodule Lyn.Runtime.ServerRegistry do
     :ok
   end
 
+  @doc "Forgets a function that `file` no longer has. One with the same name from another file stays."
+  def unregister(fqn, file) when is_binary(fqn) do
+    key = String.downcase(fqn)
+
+    case State.get_global(@ns, {:fn, key}) do
+      %{file: ^file} ->
+        State.delete_global(@ns, {:fn, key})
+        for {{:fn_alias, _} = alias_key, ^key} <- State.list_global(@ns), do: State.delete_global(@ns, alias_key)
+        :ok
+
+      _ ->
+        :ok
+    end
+  end
+
   def get(fqn) when is_binary(fqn) do
     key = String.downcase(fqn)
 

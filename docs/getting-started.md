@@ -300,7 +300,6 @@ Before you open it to the world:
 | `Target directory '...' is not empty` | `lynx new` only writes into a new or empty folder |
 | `priv/lyn_sqlite_port binary not found. Run mix compile to build the SQLite port driver.` | There was no C compiler or no `libsqlite3` when Lyn was compiled. Install them and run `mix compile` again |
 | `No database connection registered for 'default'` | Nothing called `Lyn.Db.connect/2`. Check `bootstrap` in `lyn.json` |
-| `cannot compile module App.Ui.Pages.IndexLynx (errors have been logged)` | The Elixir compiler refused the file. The reason is in the terminal of `lynx serve` |
 | A page answers 404 | The component's name must match its file: `about_us.lynx` needs `def AboutUs()` |
 
 ## Next

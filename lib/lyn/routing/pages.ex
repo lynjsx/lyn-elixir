@@ -62,6 +62,11 @@ defmodule Lyn.Routing.Pages do
   end
 
   defp dispatch_page(pages, routes, req) do
+    # In development a file with a mistake in it shows, also when pages could go on with its last version
+    if pages.hmr_url != nil do
+      with [error | _] <- Project.broken_files(pages.project), do: raise(error)
+    end
+
     case RouteTable.match_page(routes, req.path) do
       {route, path_params} ->
         query_props = bind_query_props(route.component.params, path_params, req.query)
@@ -69,14 +74,6 @@ defmodule Lyn.Routing.Pages do
         render_with_layouts(pages, routes, route.component, route.layouts, props, req, 200, false)
 
       nil ->
-        # In dev mode, surface broken compile files if page didn't match
-        if pages.hmr_url != nil do
-          case Project.broken_files(pages.project) do
-            [err | _] -> raise err
-            [] -> :ok
-          end
-        end
-
         render_not_found(pages, routes, req)
     end
   end
