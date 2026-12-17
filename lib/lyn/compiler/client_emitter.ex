@@ -282,7 +282,7 @@ defmodule Lyn.Compiler.ClientEmitter do
       |> Enum.map(fn attr ->
         cond do
           Attribute.event_handler?(attr) ->
-            "#{JSON.encode!(attr.name)}: #{emit_handler(code_of(attr.value), env)}"
+            "#{JSON.encode!(attr.name)}: #{emit_handler(code_of(attr.value), env, returns: attr.name == "onMount")}"
 
           attr.kind == :bool ->
             "#{JSON.encode!(attr.name)}: true"

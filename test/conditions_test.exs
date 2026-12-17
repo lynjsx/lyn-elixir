@@ -254,6 +254,22 @@ defmodule Lyn.ConditionsTest do
     end
   end
 
+  test "onMount's function can give one that cleans up, as the runtime expects" do
+    src = """
+    def Clock() do
+      n = state(0)
+      <p onMount={fn _el ->
+        id = setInterval(fn -> n = n + 1 end, 1000)
+        fn -> clearInterval(id) end
+      end}>{n}{if n > 1, do: <b onMount={fn el -> fn -> el.remove() end end}>x</b>}</p>
+    end
+    """
+
+    js = FileCompiler.compile_source(src, file: "t.lynx").js_code
+    assert js =~ "return (() => (clearInterval(id)))"
+    assert js =~ "return (() => (el.remove()))"
+  end
+
   describe "strings in code" do
     test "a sigil's closing delimiter, a quote or a brace inside an interpolation" do
       src = """
