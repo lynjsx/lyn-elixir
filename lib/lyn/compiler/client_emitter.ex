@@ -148,6 +148,8 @@ defmodule Lyn.Compiler.ClientEmitter do
   def emit_handler(code_or_ast, env) do
     ast = if is_binary(code_or_ast), do: parse_expr!(code_or_ast), else: code_or_ast
     env = Map.merge(default_env(), env) |> Map.put(:mode, :handler)
+    # (the markup a handler is written in doesn't wait for the server because the handler does)
+    outer = Process.get(:lyn_ce_async, false)
     reset_flags()
 
     {param_names, body_ast} =
@@ -175,6 +177,7 @@ defmodule Lyn.Compiler.ClientEmitter do
 
     body_js = emit_statements(body_ast, env2)
     is_async = Process.get(:lyn_ce_async, false)
+    Process.put(:lyn_ce_async, outer)
     async_kw = if is_async, do: "async ", else: ""
 
     param_sig =

@@ -450,7 +450,7 @@ defmodule Lyn.Compiler.FileCompiler do
         c -> c
       end)
 
-    %{el | attributes: attributes, children: children}
+    %{el | attributes: attributes, children: children, line: source |> CompileError.line_col(el.offset) |> elem(0)}
   end
 
   defp parse_code!(code, line, column, file) do
@@ -907,11 +907,11 @@ defmodule Lyn.Compiler.FileCompiler do
     {"Lyn.Runtime.Html.fragment([#{Enum.join(child_codes, ", ")}])", st2}
   end
 
-  defp emit_interactive_jsx(%Element{tag: tag, is_component: true, attributes: attrs, children: children}, st) do
+  defp emit_interactive_jsx(%Element{tag: tag, is_component: true, attributes: attrs, children: children} = el, st) do
     stale = Enum.find(attrs, &(&1.kind == :expr and not Attribute.event_handler?(&1) and Flow.browser?(&1.value.ast, st.scope)))
 
     if stale do
-      emit_component_again(%Element{tag: tag, is_component: true, attributes: attrs, children: children}, st)
+      emit_component_again(el, st)
     else
       emit_component_once(tag, attrs, children, st)
     end

@@ -69,6 +69,7 @@ defmodule Lyn.Fixtures.Conditions do
       {"md_return_local", "page = if n > 1, do: <main>#{@buttons}<b>many</b></main>, else: <main>#{@buttons}few</main>\npage"},
       {"md_prop_return", "if admin do\n  <main>#{@buttons}<b>admin {n}</b></main>\nelse\n  <main>#{@buttons}<i>guest {n}</i></main>\nend"},
       {"md_prop_return_twice", "unless admin do\n  <main>#{@buttons}<i>guest {n}</i></main>\nelse\n  if n > 1, do: <main>#{@buttons}<b>many</b></main>, else: <main>#{@buttons}<b>few</b></main>\nend"},
+      {"md_rpc_in_list", "rows = Enum.map(Enum.take([1, 2, 3], n), fn i -> <li key={i}><button onClick={fn -> msg = can_see(i) end}>{i}</button></li> end)", "rows"},
       {"md_static_child", "", ~S'if admin do
         <p>{n}<Island note="a" /></p>
       else

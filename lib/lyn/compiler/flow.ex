@@ -487,9 +487,44 @@ defmodule Lyn.Compiler.Flow do
 
   defp statement1(stmt, a) do
     no_hooks(stmt)
+    lost_assignment(stmt, a.scope)
     a = keep(a, stmt)
     if page_calls(stmt) == [], do: a, else: %{a | page: [{stmt, a.scope, get(:line)} | a.page]}
   end
+
+  # if n > 0 do label = "some" end: in Elixir a branch can't change a name outside it, so this shows nothing
+  defp lost_assignment({kw, _, args} = stmt, sc) when kw in [:if, :unless, :cond, :case] and is_list(args) do
+    branches =
+      case List.last(args) do
+        [do: [{:->, _, _} | _] = clauses] -> Enum.map(clauses, fn {:->, _, [_, b]} -> b end)
+        blocks when is_list(blocks) -> Keyword.values(blocks)
+        _ -> []
+      end
+
+    for b <- branches do
+      last = if match?({:__block__, _, [_ | _]}, b), do: b |> elem(2) |> List.last(), else: b
+
+      case last do
+        {:=, m, [{name, _, ctx}, _]} when is_atom(name) and is_atom(ctx) ->
+          s = Atom.to_string(name)
+
+          if Map.has_key?(sc, s) and dynamic?(stmt, sc) do
+            at(m)
+            fail("#{s} = ... inside #{kw} doesn't change #{s} outside it: in Elixir a branch gives a value. Write #{s} = #{kw} ..., with the values in the branches")
+          end
+
+        {kw2, _, args2} when kw2 in [:if, :unless, :cond, :case] and is_list(args2) ->
+          if dynamic?(stmt, sc), do: lost_assignment(last, sc)
+
+        _ ->
+          :ok
+      end
+    end
+
+    :ok
+  end
+
+  defp lost_assignment(_, _), do: :ok
 
   defp add_states(a, names) do
     Enum.each(names, &taken(a, &1))
@@ -1859,6 +1894,7 @@ defmodule Lyn.Compiler.Flow do
   # A component in markup the browser renders: the browser gets its markup in its place. That works for one of this
   # file that has no state.
   defp component(%Element{tag: tag} = el, sc) do
+    at(line: el.line)
     decl = Map.get(get(:components), tag)
     why = "<#{tag}> is in markup the browser renders again when state changes, and "
 
@@ -1938,9 +1974,6 @@ defmodule Lyn.Compiler.Flow do
         {{:., _, [{:__aliases__, _, mod}, f]}, _, args} = node, acc when mod in [[:Page], [:Lyn, :Page]] and is_list(args) ->
           {node, if(f in (@page_kinds ++ [:meta, :status, :not_found]), do: [f | acc], else: acc)}
 
-        {:fn, _, _}, acc ->
-          {nil, acc}
-
         node, acc ->
           {node, acc}
       end)
@@ -1963,23 +1996,17 @@ defmodule Lyn.Compiler.Flow do
       Enum.reduce(stmts, {@none, false}, fn {ast, sc, line}, {so_far, dyn} ->
         set(:line, line)
 
-        case effect(ast, :title) do
-          {_, 0} ->
-            {so_far, dyn}
-
-          {src, _} ->
-            if dynamic?(src, sc) do
-              {replace_none(value(src, sc), so_far), true}
-            else
-              {replace_none(value(src, sc), so_far), dyn}
-            end
+        case effect(ast, :title, dynamic?(ast, sc)) do
+          {_, 0} -> {so_far, dyn}
+          {src, _} -> {replace_none(value(src, sc), so_far), dyn or dynamic?(src, sc)}
+          :server_only -> {{:__lyn_local__, [], [before, []]}, dyn}
         end
       end)
 
     titles = if dynamic, do: [{"title", replace_none(title, {:__lyn_local__, [], [before, []]})}], else: []
 
     others =
-      for {ast, sc, line} <- stmts, kind <- [:head, :redirect], i <- each_call(ast, kind) do
+      for {ast, sc, line} <- stmts, dynamic?(ast, sc), kind <- [:head, :redirect], i <- each_call(ast, kind) do
         set(:line, line)
         {src, _} = effect(ast, {kind, i})
         if dynamic?(src, sc), do: [{Atom.to_string(kind), replace_none(value(src, sc), nil)}], else: []
@@ -2025,9 +2052,12 @@ defmodule Lyn.Compiler.Flow do
   end
 
   # The statement as the value it gives the page, @none where it gives none, and how many calls were seen
-  defp effect(ast, which) do
-    {src, n} = effect(ast, which, @none, 0)
-    {src, n}
+  defp effect(ast, which, followed? \\ true) do
+    effect(ast, which, @none, 0)
+  catch
+    {:unfollowed, kind, other} ->
+      if followed?, do: fail("Page.#{kind}() can be inside if, unless, cond and case, not inside #{show(other)}: the browser couldn't follow it")
+      :server_only
   end
 
   defp effect(ast, which, otherwise, n) do
@@ -2064,9 +2094,7 @@ defmodule Lyn.Compiler.Flow do
       other ->
         kind = if is_tuple(which), do: elem(which, 0), else: which
 
-        if Enum.any?(page_calls(other), &(&1 == kind)) do
-          fail("Page.#{kind}() can be inside if, unless, cond and case, not inside #{show(other)}: the browser couldn't follow it")
-        end
+        if kind in page_calls(other), do: throw({:unfollowed, kind, other})
 
         {otherwise, n}
     end

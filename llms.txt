@@ -20,4 +20,6 @@
 - Declarative attributes: `@route`, `@auth`, `@rate_limit`, `@middleware`, `@permission`, `@admin`, `@service`.
 - Reactivity primitives: `state(init)`, `context("key", default)`, `live(init)` / `live("ch", init)`, `{data, status, error, loading, run, progress} = call(url_or_fn, opts)`.
 - Browser-compiled Elixir stdlib: `String.*`, `Enum.*`, `List.*`, `Map.*`, `Integer.to_string`, `Float.round`, `|>`, `"#{...}"`, `if`/`unless`/`case`/`cond`/`try`, `navigate()`, `Page.*`, `is_allowed()`, `z_index*()`.
+- Conditions on state (`if`/`unless`/`case`/`cond`/`with`, in locals, returns, attributes and `Page.title/head/redirect`) follow the state in the browser; what can't be followed is a compile error. A condition that reads no state is decided by the server, and data only its other branch reads isn't in the page. Assign from the `if` (`label = if n > 0, do: ..., else: ...`): a branch can't change a name outside it.
+- In markup that state chooses, components must be stateless and from the same file, and `{children}` can't be used: hide the element around them instead (`<div hidden={not open}>`).
 - Security baseline H-01..H-35 is enforced by default: see `feedback/hardening-baseline.md`.

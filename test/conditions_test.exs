@@ -1,0 +1,230 @@
+Code.require_file("fixtures/conditions.exs", __DIR__)
+
+defmodule Lyn.ConditionsTest do
+  @moduledoc """
+  What a component's conditions send to a visitor, and what they can't be. The same pages are clicked through in
+  test/js/test_conditions.mjs.
+  """
+  use ExUnit.Case, async: false
+
+  alias Lyn.Compiler.{CompileError, FileCompiler}
+  alias Lyn.Fixtures.Conditions
+  alias Lyn.Http.App
+  alias Lyn.Project
+  alias Lyn.Runtime.{ComponentRegistry, ServerRegistry}
+  alias Lyn.State
+  alias Lyn.Testing.{AppTester, TestResponse}
+
+  @secret "S3CRET"
+
+  setup do
+    reset = fn ->
+      State.reset_request_state()
+      ComponentRegistry.reset()
+      ServerRegistry.reset()
+      State.clear_global(:project)
+    end
+
+    reset.()
+    on_exit(reset)
+    :ok
+  end
+
+  defp app do
+    dir = Path.join(System.tmp_dir!(), "lyn_cond_test_#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(dir) end)
+    Conditions.write_app(dir)
+    proj = Project.from_dir(dir)
+    assert Project.boot(proj).errors == []
+    AppTester.new(App.new(proj))
+  end
+
+  defp page(t, name, admin, n) do
+    t |> AppTester.get("/#{String.replace(name, "_", "-")}?admin=#{admin}&start=#{n}") |> TestResponse.assert_ok!() |> TestResponse.body()
+  end
+
+  # These never show the secret to anyone: the page reads something next to it
+  @never ~w(g_part_unread g_map_unread g_field g_field_atom)
+
+  test "a guest's page doesn't hold what only an admin can come to see, whatever the state, and an admin's does" do
+    t = app()
+
+    for {:guarded, name, _} <- Conditions.all() do
+      for n <- 0..2, do: refute(page(t, name, false, n) =~ @secret, "#{name}: the guest's page has the secret at n = #{n}")
+      admin = page(t, name, true, 0)
+      if name in @never, do: refute(admin =~ @secret, name), else: assert(admin =~ @secret, "#{name}: the admin's page needs the secret")
+    end
+
+    for {:shown_to_all, name, _} <- Conditions.all(), do: assert(page(t, name, false, 0) =~ @secret, name)
+  end
+
+  defp island(html) do
+    [_, json] = Regex.run(~r/<script type="application\/json"[^>]*>(.*?)<\/script>/s, html)
+    JSON.decode!(json)
+  end
+
+  defp render(src, name, props) do
+    FileCompiler.compile_and_load!(src, file: "t.lynx", namespace: "Cond")
+    ComponentRegistry.render("Cond.#{name}", props).html
+  end
+
+  describe "what is sent" do
+    test "of a value, only the fields the browser reads, whether its keys are strings or atoms" do
+      src = """
+      def Fields(a, b) do
+        n = state(0)
+        <p>{if n > 0, do: a["name"], else: b.home.city}{b.home.zip <> to_string(n)}</p>
+      end
+      """
+
+      html = render(src, "Fields", %{"a" => %{"name" => "Ada", "pin" => "1234"}, "b" => %{home: %{city: "Cebu", zip: "6000", door: "x9"}, age: 41}})
+      assert island(html)["props"] == %{"a" => %{"name" => "Ada"}, "b" => %{"home" => %{"city" => "Cebu", "zip" => "6000"}}}
+    end
+
+    test "of a condition without state, only the answer" do
+      src = """
+      def Answer(user) do
+        n = state(0)
+        <p>{if user["plan"] == "gold" and n > 0, do: "perks", else: "none"}</p>
+      end
+      """
+
+      for {plan, answer} <- [{"gold", true}, {"iron", false}] do
+        html = render(src, "Answer", %{"user" => %{"plan" => plan}})
+        assert [^answer] = island(html)["props"] |> Map.values()
+        refute html =~ plan
+      end
+    end
+
+    test "a function in a branch the server ruled out doesn't run" do
+      src = """
+      def load(x) do
+        send(self(), :loaded)
+        x
+      end
+
+      defp secret_total(x), do: load(x)
+
+      def Report(admin) do
+        n = state(0)
+        <p>{if admin and n > 0, do: secret_total(7), else: "-"}</p>
+      end
+      """
+
+      render(src, "Report", %{"admin" => false})
+      refute_received :loaded
+      assert render(src, "Report", %{"admin" => true}) |> island() |> Map.get("props") |> Map.values() |> Enum.sort() == [7, true]
+      assert_received :loaded
+    end
+
+    test "permission= guards what is read inside it" do
+      src = """
+      def Panel(secret) do
+        n = state(0)
+        <div><section permission="panel.read">{secret <> to_string(n)}</section>{n}</div>
+      end
+      """
+
+      Lyn.Permissions.reset()
+      on_exit(fn -> Lyn.Permissions.reset() end)
+      refute render(src, "Panel", %{"secret" => @secret}) =~ @secret
+    end
+
+    test "a component without state stays without JavaScript, and a guest's choice of markup without state too" do
+      src = """
+      def Plain(admin) do
+        label = if admin, do: "a", else: "b"
+        if admin do
+          <b>{label}</b>
+        else
+          <i>{label}</i>
+        end
+      end
+      """
+
+      unit = FileCompiler.compile_source(src, file: "t.lynx", namespace: "Cond")
+      assert unit.js_code == ""
+      assert render(src, "Plain", %{"admin" => false}) == "<i>b</i>"
+    end
+  end
+
+  describe "what can't follow state is an error at its line" do
+    defp error(body) do
+      src = """
+      defp hidden(x), do: x
+
+      def Own(v) do
+        h = state(v)
+        <b>{h}</b>
+      end
+
+      def Broken(admin, children, on_close) do
+        n = state(0)
+      """
+
+      e = assert_raise CompileError, fn -> FileCompiler.compile_source(src <> body <> "\nend\n", file: "broken.lynx") end
+      assert e.file == "broken.lynx"
+      {e.line - 9, e.message}
+    end
+
+    test "changing state in the body" do
+      assert {1, "n is state, so n = ..." <> _} = error("  n = n + 1\n  <p>{n}</p>")
+    end
+
+    test "state() in a branch" do
+      assert {2, "state() has to be a statement of its own" <> _} = error("  if admin do\n    m = state(1)\n  end\n  <p>{n}</p>")
+    end
+
+    test "an assignment in a branch, which Elixir drops" do
+      body = "  label = \"zero\"\n  if n > 0 do\n    label = \"some\"\n  end\n  <p>{label}</p>"
+      assert {3, "label = ... inside if doesn't change label outside it" <> _} = error(body)
+    end
+
+    test "children in markup that changes" do
+      assert {2, "children is markup the server rendered" <> _} = error("  <div>\n    {if n > 0, do: children}\n  </div>")
+    end
+
+    test "a component with state, or from another file, in markup that changes" do
+      assert {2, "<Own> is in markup the browser renders again" <> _} = error("  <div>\n    {if n > 0, do: <Own v={1} />}\n  </div>")
+      assert {2, "<Own> is in markup the browser renders again" <> _} = error("  <div>\n    <Own v={n} />\n  </div>")
+      assert {2, "<Elsewhere> is in markup" <> rest} = error("  <div>\n    {if n > 0, do: <Elsewhere />}\n  </div>")
+      assert rest =~ "another file"
+    end
+
+    test "a parent's handler on an element that changes" do
+      assert {2, "on_close is a handler from the component's parent" <> _} = error("  <div>\n    {if n > 0, do: <button onClick={on_close}>x</button>}\n  </div>")
+    end
+
+    test "code only the server can run" do
+      assert {2, "The browser can't run String.jaro_distance/2" <> _} = error("  <p>\n    {String.jaro_distance(\"\#{n}\", \"1\")}\n  </p>")
+      assert {2, "hidden() is private (defp)" <> _} = error("  <p>\n    {hidden(n)}\n  </p>")
+      assert {2, "The browser can't run nothing/1" <> _} = error("  <p>\n    {nothing(n)}\n  </p>")
+      assert {1, "The browser can't run try" <> _} = error("  v = try do\n    n\n  rescue\n    _ -> 0\n  end\n  <p>{v}</p>")
+    end
+
+    test "the page's status, and a title set in a loop" do
+      assert {1, "Page.status() is part of the server's answer" <> _} = error("  if n > 3, do: Page.status(404)\n  <p>{n}</p>")
+      assert {1, "Page.title() can be inside if" <> _} = error("  Enum.each([1], fn i -> Page.title(\"\#{n + i}\") end)\n  <p>{n}</p>")
+    end
+
+    test "a syntax error in markup" do
+      assert {2, "syntax error" <> _} = error("  <div>\n    <p>{n +}</p>\n  </div>")
+    end
+  end
+
+  test "markup that follows state can't be given to a component with state of its own" do
+    src = """
+    def Box(children) do
+      open = state(true)
+      <div hidden={!open}>{children}</div>
+    end
+
+    def Around() do
+      n = state(0)
+      <main><Box><p>{n}</p></Box></main>
+    end
+    """
+
+    assert_raise RuntimeError, ~r/<Box> has state or handlers of its own/, fn -> render(src, "Around", %{}) end
+  end
+end

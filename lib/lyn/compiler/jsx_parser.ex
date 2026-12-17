@@ -7,7 +7,8 @@ defmodule Lyn.Compiler.JsxAst do
               is_component: false,
               attributes: [],
               children: [],
-              offset: 0
+              offset: 0,
+              line: nil
   end
 
   defmodule Attribute do
