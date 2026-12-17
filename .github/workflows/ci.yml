@@ -20,6 +20,8 @@ jobs:
         run: mix compile --warnings-as-errors
       - name: Run Elixir test suite
         run: mix test
+      - name: Click through the pages with conditions
+        run: node test/js/test_conditions.mjs
 
   browser-runtime:
     runs-on: ubuntu-latest
