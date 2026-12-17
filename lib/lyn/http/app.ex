@@ -186,6 +186,8 @@ defmodule Lyn.Http.App do
 
   defp dispatch_core(app, req) do
     Mesh.boot_from_env()
+    # Functions marked @admin ask the console who may call them, at every way in
+    if app.admin, do: State.pput(:lyn_admin_panel, app.admin)
     path = req.path
 
     cond do

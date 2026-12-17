@@ -261,6 +261,71 @@ defmodule Lyn.AdminAccessTest do
     end
   end
 
+  describe "a function marked @admin without a guard of its own" do
+    test "is refused to everyone but the console, over RPC and REST", %{project: project} do
+      production()
+      Env.set("LYN_ADMIN_PASSWORD", "a-good-password")
+      client = project |> App.new() |> App.admin() |> AppTester.new()
+
+      for c <- [client, signed_in(client, "mia"), signed_in(client, "root")] do
+        assert TestResponse.status(ops(c, "purge", [1])) in [401, 403]
+        assert TestResponse.status(AppTester.post(c, "/api/ops/purge", %{"days" => 1})) in [401, 403]
+        batch = AppTester.post(c, "/_lyn/rpc", %{"batch" => [%{"fn" => "AdmTest.Ui.Api.purge", "args" => [1]}]}, %{"x-lyn-rpc" => "1"})
+        assert [%{"ok" => false}] = TestResponse.json(batch)["results"]
+        assert c |> ops("ordinary") |> TestResponse.status() == 200
+        assert c |> ops("not_an_admin_function") |> TestResponse.status() == 200
+        assert c |> ops("status_page") |> TestResponse.status() == 200
+        assert c |> AppTester.get("/api/status") |> TestResponse.status() == 200
+      end
+
+      {200, admin} = login(client, "admin", "a-good-password")
+      assert %{"purged" => 2, "by" => "Admin"} = invoke(admin, "admin_rpc:AdmTest.Ui.Api.purge", %{"days" => 2})
+      rest = AppTester.post(admin, "/api/ops/purge", %{"days" => 3}, @admin_headers)
+      assert TestResponse.json(rest) == %{"purged" => 3}
+    end
+
+    test "is refused when there is no console at all", %{project: project} do
+      client = project |> App.new() |> AppTester.new()
+      assert client |> ops("purge", [1]) |> TestResponse.status() == 403
+      assert client |> signed_in("root") |> ops("purge", [1]) |> TestResponse.status() == 403
+    end
+
+    test "asks for its ability as well", %{project: project} do
+      Auth.define_gate("finance", fn user -> user["name"] == "root" end)
+      Auth.define_gate("console", fn user -> user["role"] != "member" end)
+      client = project |> App.new() |> App.admin(ability: "console") |> AppTester.new()
+
+      sam = signed_in(client, "sam")
+      refute TestResponse.body(schema(sam)) =~ "Finance"
+      assert sam |> ops("finance") |> TestResponse.status() == 403
+      root = signed_in(client, "root")
+      assert TestResponse.body(schema(root)) =~ "Finance"
+      assert invoke(root, "admin_rpc:AdmTest.Ui.Api.finance") == %{"ok" => true}
+    end
+
+    test "reaches a service only with the console's word for it", %{project: project} do
+      Env.set("INTERNAL_SERVICE_KEY", String.duplicate("s", 40))
+      client = project |> App.new() |> AppTester.new()
+      Lyn.Service.Mesh.configure("billing", %{})
+      payload = JSON.encode!(%{"fn" => "AdmTest.Ui.Api.purge", "args" => [1]})
+
+      call = fn opts ->
+        token = Lyn.Service.ServiceAuth.issue("billing", payload, [caller: "gateway"] ++ opts)
+        headers = %{"authorization" => "Bearer #{token}", "x-lyn-rpc" => "1", "content-type" => "application/json"}
+        client |> AppTester.post("/_lyn/rpc", payload, headers) |> TestResponse.status()
+      end
+
+      assert call.([]) == 403
+      assert call.(user: row("root")) == 403
+      assert call.(console: true) == 200
+    end
+
+    test "can still be called by the app's own code", %{project: project} do
+      Project.boot(project)
+      assert apply(AdmTest.Ui.Api.OpsLynx, :purge, [4])["purged"] == 4
+    end
+  end
+
   defp invoke(client, id, args \\ %{}) do
     response = AppTester.post(client, "/_lyn/admin/api/invoke", %{"id" => id, "args" => args}, @admin_headers)
     assert TestResponse.status(response) == 200, TestResponse.body(response)

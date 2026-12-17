@@ -2740,7 +2740,7 @@ async function executeItem(id, userTriggered) {
       for (const [k, v] of Object.entries(vals)) {
         if (!usedPath.has(k)) rest[k] = v;
       }
-      const fetchOpts = { method: it.method, headers: {} };
+      const fetchOpts = { method: it.method, headers: { 'X-Lyn-Admin': '1' } };
       if (it.method === 'GET' || it.method === 'DELETE') {
         const qs = new URLSearchParams();
         for (const [k, v] of Object.entries(rest)) {

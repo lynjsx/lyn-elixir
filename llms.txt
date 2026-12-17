@@ -77,9 +77,9 @@ end
 
 ## Admin console and permissions
 
-- `/_lyn/admin` shows functions marked `@admin`: types stats, table, chart, log, detail, form, import, action, custom. `@admin` doesn't protect a function; add `@auth "admin"`, with `Lyn.Auth.define_gate("admin", fn user -> user["role"] == "admin" end)`.
+- `/_lyn/admin` shows functions marked `@admin`: types stats, table, chart, log, detail, form, import, action, custom. Only the console can call such a function, unless it has `@auth`/`@permission` of its own, which then decide, or `@admin public: true`.
 - `Lyn.Admin.register("id", fn args -> ... end, opts)` makes one that only the console can call.
-- In production mount it with `Lyn.Http.App.admin(app, ability: "admin")`. Always pass `ability` or `guard`.
+- In production mount it with `Lyn.Http.App.admin(app, ability: "admin")`, with `Lyn.Auth.define_gate("admin", fn user -> user["role"] == "admin" end)`. Being signed in to the app isn't enough to enter.
 - Permission Objects are names such as `orders.refund`, given to roles and groups in the console. Check them with `permission="orders.refund"` on an element, `@permission "orders.refund"` above a function or component, and `is_allowed("orders.refund")` / `isAllowed(...)` in code. Wildcards: `*`, `orders.*`. Alternatives: `a|b`.
 
 ## Production

@@ -62,6 +62,7 @@ defmodule Lyn.Service.ServiceAuth do
         "exp" => now + @ttl
       }
       |> then(fn c -> if is_binary(ip) and Request.valid_ip?(ip), do: Map.put(c, "ip", ip), else: c end)
+      |> then(fn c -> if Keyword.get(opts, :console, false), do: Map.put(c, "console", true), else: c end)
       |> then(fn c ->
         if is_map(user) do
           clean = Auth.strip_password(user)
@@ -332,7 +333,7 @@ defmodule Lyn.Service.Mesh do
     target_service != self_name() and Map.has_key?(services(), target_service)
   end
 
-  def forward_rpc(target_service, fn_name, args, %Request{} = req) do
+  def forward_rpc(target_service, fn_name, args, %Request{} = req, opts \\ []) do
     hop = current_hop()
 
     if hop >= @max_hops do
@@ -345,22 +346,23 @@ defmodule Lyn.Service.Mesh do
       else
         ordered = rotate_round_robin(target_service, urls)
         body = JSON.encode!(%{"fn" => fn_name, "args" => args})
-        try_instances(ordered, target_service, body, hop + 1, req)
+        try_instances(ordered, target_service, body, hop + 1, req, opts)
       end
     end
   end
 
-  defp try_instances([], target_service, _body, _hop, _req) do
+  defp try_instances([], target_service, _body, _hop, _req, _opts) do
     {:error, 503, "All instances of service '#{target_service}' failed", nil}
   end
 
-  defp try_instances([base_url | rest], target_service, body, hop, req) do
+  defp try_instances([base_url | rest], target_service, body, hop, req, opts) do
     # H-18: Issue a fresh signed token (new jti) for EVERY attempt including failover retries!
     token =
       ServiceAuth.issue(target_service, body,
         caller: self_name() || "gateway",
         user: Auth.user(),
-        ip: req.ip
+        ip: req.ip,
+        console: Keyword.get(opts, :console, false)
       )
 
     url = "#{base_url}/_lyn/rpc"
@@ -391,7 +393,7 @@ defmodule Lyn.Service.Mesh do
         end
 
       _ ->
-        try_instances(rest, target_service, body, hop, req)
+        try_instances(rest, target_service, body, hop, req, opts)
     end
   end
 
