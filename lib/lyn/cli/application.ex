@@ -34,6 +34,10 @@ defmodule Lyn.Cli.Application do
   def run(argv) when is_list(argv) do
     {cmd, pos, flags} = parse_argv(argv)
     dispatch(cmd, pos, flags)
+  catch
+    {:cli_error, message} ->
+      IO.puts(:stderr, message)
+      1
   end
 
   def parse_argv([]), do: {"help", [], %{}}
@@ -160,12 +164,19 @@ defmodule Lyn.Cli.Application do
         if hot?, do: App.hot(app), else: app
       end
 
-    IO.puts("Lyn Elixir dev server listening on http://#{host}:#{port}")
-    if hot?, do: IO.puts("  Studio: http://#{host}:#{port}/_lyn/studio\n  Admin:  http://#{host}:#{port}/_lyn/admin")
+    case Server.start(app, host: host, port: port) do
+      {:ok, _srv} ->
+        IO.puts("Lyn Elixir dev server listening on http://#{host}:#{port}")
+        if hot?, do: IO.puts("  Studio: http://#{host}:#{port}/_lyn/studio\n  Admin:  http://#{host}:#{port}/_lyn/admin")
+        Process.sleep(:infinity)
+        0
 
-    {:ok, _srv} = Server.start(app, host: host, port: port)
-    Process.sleep(:infinity)
-    0
+      {:error, :eaddrinuse} ->
+        throw({:cli_error, "Port #{port} is in use. Choose another one with --port"})
+
+      {:error, reason} ->
+        throw({:cli_error, "Can't listen on #{host}:#{port}: #{:inet.format_error(reason)}"})
+    end
   end
 
   defp dispatch("check", pos, flags) do
@@ -463,10 +474,10 @@ defmodule Lyn.Cli.Application do
   defp caller_cwd, do: System.get_env("LYN_CALLER_CWD") || File.cwd!()
 
   defp load_project(target) do
-    if File.regular?(target) and Path.basename(target) == "lyn.json" do
-      Project.from_config(target)
-    else
-      Project.from_dir(target)
+    cond do
+      File.regular?(target) and Path.basename(target) == "lyn.json" -> Project.from_config(target)
+      File.dir?(target) -> Project.from_dir(target)
+      true -> throw({:cli_error, "There is no #{target}"})
     end
   end
 

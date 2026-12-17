@@ -32,9 +32,13 @@ defmodule Lyn.Integration.Plug do
   @moduledoc """
   Drop-in Plug adapter (`plug Lyn.Integration.Plug, app: my_app`) for embedding
   a Lyn Elixir app inside Phoenix or any Plug router without requiring Plug as a compile dependency.
+
+  It reads the body of the request itself, or takes what `Plug.Parsers` made of it, sends streams piece by piece, and
+  halts the connection: plugs after it don't run.
   """
 
-  alias Lyn.Http.{App, Request, Response}
+  alias Lyn.Http.{App, Request, Response, UploadedFile}
+  alias Lyn.Routing.Endpoints
 
   def init(opts), do: opts
 
@@ -46,9 +50,33 @@ defmodule Lyn.Integration.Plug do
         fun when is_function(fun, 0) -> fun.()
       end
 
-    headers =
-      Map.get(conn, :req_headers, [])
-      |> Map.new(fn {k, v} -> {String.downcase(to_string(k)), to_string(v)} end)
+    plug = Keyword.get(opts, :conn_module, Plug.Conn)
+    headers = request_headers(conn)
+
+    {conn, resp} =
+      case read_body(plug, conn, headers) do
+        {:ok, conn, body} -> {conn, App.handle(app, request(conn, headers, body))}
+        {:too_large, conn} -> {conn, Response.json(%{"error" => "Payload Too Large"}, 413)}
+      end
+
+    if Code.ensure_loaded?(plug) do
+      conn |> put_headers(plug, resp) |> send_answer(plug, resp) |> plug.halt()
+    else
+      %{conn | status: resp.status, resp_headers: Map.to_list(resp.headers), resp_body: resp.body}
+    end
+  end
+
+  # A header may come more than once: HTTP/2 sends each cookie in one of its own
+  defp request_headers(conn) do
+    Enum.reduce(Map.get(conn, :req_headers, []), %{}, fn {k, v}, acc ->
+      name = String.downcase(to_string(k))
+      Map.update(acc, name, to_string(v), &(&1 <> if(name == "cookie", do: "; ", else: ", ") <> to_string(v)))
+    end)
+  end
+
+  defp request(conn, headers, body) do
+    query = Map.get(conn, :query_string, "")
+    path = Map.get(conn, :request_path, "/")
 
     peer =
       case Map.get(conn, :remote_ip) do
@@ -56,37 +84,82 @@ defmodule Lyn.Integration.Plug do
         _ -> "127.0.0.1"
       end
 
-    qs = Map.get(conn, :query_string, "")
-    path = Map.get(conn, :request_path, "/")
-    uri = if qs != "", do: "#{path}?#{qs}", else: path
-    body = Map.get(conn, :body_raw, "")
-
-    req =
-      Request.new(
+    Request.new(
+      [
         method: Map.get(conn, :method, "GET"),
-        uri: uri,
+        uri: if(query != "", do: "#{path}?#{query}", else: path),
         headers: headers,
-        body: body,
         raw_peer: peer,
         https: Map.get(conn, :scheme) == :https
-      )
+      ] ++ body
+    )
+  end
 
-    %Response{} = resp = App.handle(app, req)
+  # What Request.new/1 should know about the body: its bytes, or what Plug.Parsers made of them when it came first
+  defp read_body(plug, conn, headers) do
+    type = Map.get(headers, "content-type", "")
 
-    if Code.ensure_loaded?(Plug.Conn) do
-      conn =
-        Enum.reduce(resp.headers, conn, fn {k, v}, c ->
-          apply(Plug.Conn, :put_resp_header, [c, String.downcase(k), v])
-        end)
-
-      conn =
-        Enum.reduce(resp.cookies, conn, fn cookie_hdr, c ->
-          apply(Plug.Conn, :put_resp_header, [c, "set-cookie", cookie_hdr])
-        end)
-
-      apply(Plug.Conn, :send_resp, [conn, resp.status, resp.body])
-    else
-      %{conn | status: resp.status, resp_headers: Map.to_list(resp.headers), resp_body: resp.body}
+    cond do
+      is_binary(Map.get(conn, :body_raw)) -> {:ok, conn, [body: conn.body_raw]}
+      is_map(Map.get(conn, :body_params)) and not is_struct(conn.body_params) -> {:ok, conn, parsed_body(conn.body_params, type)}
+      Code.ensure_loaded?(plug) -> read_pieces(plug, conn, Endpoints.max_body_bytes(type), [])
+      true -> {:ok, conn, []}
     end
   end
+
+  defp read_pieces(plug, conn, left, acc) do
+    case plug.read_body(conn, length: left, read_length: min(left, 1_000_000)) do
+      {_, piece, conn} when byte_size(piece) > left -> {:too_large, conn}
+      {:ok, piece, conn} -> {:ok, conn, [body: IO.iodata_to_binary(Enum.reverse([piece | acc]))]}
+      {:more, piece, conn} when byte_size(piece) == left -> {:too_large, conn}
+      {:more, piece, conn} -> read_pieces(plug, conn, left - byte_size(piece), [piece | acc])
+      {:error, _} -> {:ok, conn, []}
+    end
+  end
+
+  defp parsed_body(params, _type) when params == %{}, do: []
+
+  defp parsed_body(params, type) do
+    if String.contains?(type, "json") do
+      # Plug.Parsers puts a body that isn't an object under "_json"
+      [body: JSON.encode!(Map.get(params, "_json", params))]
+    else
+      {files, form} = Enum.split_with(params, fn {_, v} -> upload?(v) or (is_list(v) and v != [] and Enum.all?(v, &upload?/1)) end)
+      [form: Map.new(form), files: Map.new(files, fn {k, v} -> {k, v |> List.wrap() |> Enum.map(&uploaded_file/1)} end)]
+    end
+  end
+
+  defp upload?(value), do: match?(%{__struct__: Plug.Upload}, value)
+
+  defp uploaded_file(upload) do
+    UploadedFile.from_bytes(upload.filename || "upload.bin", File.read!(upload.path), upload.content_type || "application/octet-stream")
+  end
+
+  defp put_headers(conn, plug, resp) do
+    {cookies, headers} = Enum.split_with(resp.headers, fn {k, _} -> String.downcase(k) == "set-cookie" end)
+    conn = Enum.reduce(headers, conn, fn {k, v}, acc -> plug.put_resp_header(acc, String.downcase(k), v) end)
+
+    case Enum.map(cookies, &elem(&1, 1)) ++ resp.cookies do
+      [] -> conn
+      # One header for each: put_resp_header would keep only the last
+      all -> plug.prepend_resp_headers(conn, Enum.map(all, &{"set-cookie", &1}))
+    end
+  end
+
+  defp send_answer(conn, plug, %Response{stream_fn: stream} = resp) when is_function(stream, 1) do
+    conn = plug.send_chunked(conn, resp.status)
+    ref = make_ref()
+    Process.put(ref, conn)
+
+    stream.(fn data ->
+      case plug.chunk(Process.get(ref), data) do
+        {:ok, conn} -> Process.put(ref, conn); :ok
+        {:error, _} = error -> error
+      end
+    end)
+
+    Process.delete(ref)
+  end
+
+  defp send_answer(conn, plug, resp), do: plug.send_resp(conn, resp.status, resp.body)
 end

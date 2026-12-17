@@ -11,30 +11,25 @@ defmodule Lyn.Http.Server do
   alias Lyn.Http.{App, Request, Response}
   alias Lyn.Routing.Endpoints
 
+  @doc "Returns `{:ok, server}`, or `{:error, reason}` when the port can't be used (`:eaddrinuse`, `:eacces`)."
   def start(app_or_handler, opts \\ []) do
     host = Keyword.get(opts, :host, "127.0.0.1")
     port = Keyword.get(opts, :port, 8080)
     max_body_override = Keyword.get(opts, :max_body_bytes)
     {:ok, ip_tuple} = parse_bind_host(host)
 
-    {:ok, listen_sock} =
-      :gen_tcp.listen(port, [
-        :binary,
-        {:ip, ip_tuple},
-        {:packet, :raw},
-        {:active, false},
-        {:reuseaddr, true},
-        {:backlog, 256}
-      ])
+    options = [:binary, {:ip, ip_tuple}, {:packet, :raw}, {:active, false}, {:reuseaddr, true}, {:backlog, 256}]
 
-    {:ok, actual_port} = :inet.port(listen_sock)
+    with {:ok, listen_sock} <- :gen_tcp.listen(port, options) do
+      {:ok, actual_port} = :inet.port(listen_sock)
 
-    pid =
-      spawn_link(fn ->
-        accept_loop(listen_sock, app_or_handler, max_body_override)
-      end)
+      pid =
+        spawn_link(fn ->
+          accept_loop(listen_sock, app_or_handler, max_body_override)
+        end)
 
-    {:ok, %{pid: pid, socket: listen_sock, host: host, port: actual_port}}
+      {:ok, %{pid: pid, socket: listen_sock, host: host, port: actual_port}}
+    end
   end
 
   def stop(%{pid: pid, socket: sock}) do

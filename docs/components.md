@@ -1,34 +1,217 @@
-# Components & Reactivity (`.lynx`)
+# Components and State
 
-## Static vs. Interactive Islands
-
-- **Static components** (no `state()`, `context()`, `live()`, `call()`, or `on*` handlers) render pure HTML on the server and ship **0 bytes of JavaScript** to the browser.
-- **Interactive islands** compile their reactive expressions and event handlers to minimal JS targeting `window.__lyn`, hydrating in place with zero virtual-DOM takeover of surrounding static markup.
-
-## Component Syntax
-
-PascalCase `def Name(props...)` defines a JSX component; lowercase `def fn_name(args...)` defines a server function. The browser can call it over RPC when the code of some component does, in an event handler, in markup that follows state, or through `live()` or `call()`; any other function is out of reach from outside:
+A component is a function whose name starts with a capital letter. It returns markup:
 
 ```elixir
-def Counter(label \\ "Clicks", step \\ 1) do
-  count = state(0)
-  doubled = count * 2
-
-  <div>
-    <span>{label}: {count} (×2 = {doubled})</span>
-    <button onClick={fn -> count = count + step end}>+{step}</button>
-  </div>
+# ui/components/price_tag.lynx
+def PriceTag(amount, currency \\ "EUR") do
+  <span class="price">{currency} {number_format(amount, 2)}</span>
 end
 ```
 
-## Reactivity Primitives
+```html
+<PriceTag amount={12.5} />   <!-- <span class="price">EUR 12.50</span> -->
+```
 
-- `x = state(initial)` — reactive island state.
-- `theme = context("theme", "light")` — shared reactive context synced across islands (guarded by `Lyn.Context.define/3` policies & strict mode).
-- `rows = live("channel", query_fn())` or `rows = live(query_fn())` — live-updating server queries (table reads auto-tracked!).
-- `{data, status, error, loading, run, progress} = call("/api/...", method: :post, lazy: true)` — declarative async client calls & uploads with progress.
-- `z = z_index(:modal)` / `z_index_next(:modal)` — synchronized server + browser z-index stacking layers.
-- `permission="tasks.create"` / `is_allowed("tasks.create")` — server + browser Granular RBAC UI gating.
+A lowercase function in the same file is not a component: it is a [server function](#server-functions).
+
+## Static and interactive
+
+A component without state and without event handlers is **static**. The server renders it and the browser gets its HTML, and
+nothing else.
+
+A component becomes **interactive** (an island) when it uses `state()`, `context()`, `live()`, `call()` or an event handler
+such as `onClick`. The server still renders its HTML. The browser also gets a small script with that component's handlers
+and the expressions that can change, and only the runtime functions they use.
+
+Split a page so that the parts that react are small. A static page with one interactive button ships the code of the button.
+
+`lynx list` shows which is which.
+
+## Props
+
+Attributes become arguments, matched by name. Give optional ones a default with `\\`; a missing prop without a default is
+`nil`.
+
+```elixir
+def Badge(label, tone \\ "gray", big \\ false) do
+  <span class={["badge", "badge-" <> tone, if(big, do: "badge-big")]}>{label}</span>
+end
+
+def Example() do
+  <p>
+    <Badge label="New" />
+    <Badge label={"#{3} left"} tone="red" big />
+  </p>
+end
+```
+
+- `name="text"` passes a string, `name={expression}` the value of an Elixir expression, and `name` alone passes `true`.
+- What is between the tags arrives as the prop `children`.
+- There is no spread (`{...props}`): write each attribute out.
+- Types on a component's arguments (`amount :: integer`) are read for [pages](pages.md#parameters-from-the-address) only.
+
+```elixir
+def Panel(title, children) do
+  <section class="panel">
+    <h2>{title}</h2>
+    {children}
+  </section>
+end
+```
+
+### Where a component is found
+
+A component can use any other component of the project by its name, without an import. Lyn looks in the same file first,
+then in the whole project. When two files have a component with the same name, write the full name:
+`<App.Ui.Shop.Card />`. `lynx list` prints the full names.
+
+The full name is the namespace from `lyn.json`, the folders below it, and the component: `ui/shop/cards.lynx` with
+`def Card(...)` is `App.Ui.Shop.Card`. The file's name isn't part of it, so two files in one folder can't both have a
+`Card`: the one loaded last replaces the other.
+
+`defcomponent Card(title) do` and `def Card(title) do` mean the same.
+
+## Markup
+
+Markup is a value. It can stand wherever an expression can: returned, in a variable, in an `if`, in a `fn`.
+
+```elixir
+def Menu(items) do
+  empty = <p>Nothing here yet.</p>
+
+  <nav>
+    {if items == [], do: empty}
+    <ul>
+      {for item <- items do
+        <li><a href={item["url"]}>{item["title"]}</a></li>
+      end}
+    </ul>
+    {/* a comment, not sent to the browser */}
+  </nav>
+end
+```
+
+`{...}` holds one Elixir expression:
+
+| Value | Shows |
+| --- | --- |
+| a string or number | its text, escaped |
+| `nil`, `true`, `false` | nothing |
+| markup | the markup |
+| a list | its items, one after another |
+
+Text in markup is escaped, always. A line break between two pieces of text becomes a space. The entities `&amp;`, `&lt;`,
+`&gt;`, `&quot;`, `&apos;`, `&nbsp;`, `&times;`, `&minus;`, `&rarr;`, `&larr;`, `&hellip;`, `&mdash;`, `&ndash;` and `&copy;`
+are known; any other is shown as written, so type the character itself (`€`).
+
+`<>...</>` groups elements without adding one.
+
+### Attributes
+
+HTML attributes are written as in HTML. A few take Elixir values:
+
+| Attribute | Value |
+| --- | --- |
+| `class` | A string, a list (`nil`, `false` and `""` are left out), or a map of class to condition: `%{"on" => open}`. `className` works too |
+| `style` | A string, or a map: `%{"color" => "red", "top" => "4px"}` |
+| `disabled`, `checked`, `selected`, `hidden`, `readonly`, `required`, `multiple`, `open`, `autofocus`, `novalidate` | Present when the value is true |
+| `aria-*`, `draggable`, `spellcheck`, `contenteditable` | `true` and `false` are written out as text |
+| `value` on `<textarea>` and `<select>` | Sets the text, or selects the option |
+| `html` | Raw HTML for the inside of the element, see below |
+| `key` | Names a row of a list, see [Lists](#lists) |
+| anything else | `nil` and `false` leave it out, `true` writes the bare name |
+
+Links are checked: `href`, `src`, `action` and the like accept `http`, `https`, `mailto`, `tel`, `sms` and `blob` addresses and
+relative ones. Anything else, such as `javascript:`, becomes `about:blank`.
+
+### HTML you already have
+
+`html` puts a string into an element without escaping it. Only give it HTML that you made or cleaned yourself:
+
+```elixir
+def Article(body_html) do
+  <article html={body_html}></article>
+end
+```
+
+In a static component, `{raw_html("<b>bold</b>")}` does the same without an element around it.
+
+### Style and script elements
+
+`{` starts an expression in `<style>` and `<script>` too, so write CSS as a string, or keep it in `public/`:
+
+```elixir
+def Styles() do
+  <style>{".card { color: #334 }"}</style>
+end
+```
+
+## State
+
+`state(value)` makes a variable of the component that the browser keeps. Assign it in an event handler, and whatever reads
+it changes on the page:
+
+```elixir
+# ui/pages/index.lynx
+def Index() do
+  count = state(0)
+  name = state("")
+  double = count * 2
+
+  <main>
+    <p>{count} doubled is {double}</p>
+    <button disabled={count >= 10} onClick={fn -> count = count + 1 end}>Add one</button>
+    <input value={name} onInput={fn e -> name = e.target.value end} />
+    <p>Hello, {if name == "", do: "stranger", else: name}</p>
+  </main>
+end
+```
+
+- `x = state(...)` goes at the top level of the component, one per line.
+- The first value comes from the server: `state(list_tasks())` runs the query while the page renders.
+- A variable computed from state, like `double`, follows it. It is computed in the browser, so it can use what is in
+  [Elixir in the Browser](browser-stdlib.md).
+- Only the server runs the component's body. The browser runs the handlers and the expressions that read state.
+
+State holds what JSON can hold: strings, numbers, booleans, `nil`, lists, and maps. Maps arrive in the browser with string
+keys, so use string keys from the start: `task["title"]`. Atoms become strings. Tuples, dates and other structs are refused:
+
+```text
+state 'due' contains non-JSON-serializable value: ~D[2026-12-18]
+```
+
+Convert them first (`Date.to_iso8601(due)`). A row of a [model](database.md#models) is allowed, and goes without its `hidden` columns.
+
+### Lists and maps
+
+Elixir's data doesn't change in place. Assign a new value:
+
+```elixir
+def Shopping() do
+  items = state([%{"id" => 1, "name" => "Tea", "done" => false}])
+  draft = state("")
+
+  add = fn ->
+    items = items ++ [%{"id" => Enum.count(items) + 1, "name" => draft, "done" => false}]
+    draft = ""
+  end
+
+  toggle = fn id ->
+    items = Enum.map(items, fn item -> if item["id"] == id, do: %{item | "done" => !item["done"]}, else: item end)
+  end
+
+  <section>
+    <input value={draft} onInput={fn e -> draft = e.target.value end} />
+    <button onClick={add}>Add</button>
+    <ul>
+      {Enum.map(items, fn item ->
+        <li key={item["id"]} class={%{"done" => item["done"]}} onClick={fn -> toggle.(item["id"]) end}>{item["name"]}</li>
+      end)}
+    </ul>
+  </section>
+end
+```
 
 ## Conditions: `if`
 
@@ -160,9 +343,323 @@ computed value a name of its own, and change state in an event handler
 A component with state renders the markup inside it on its own, so `<Box><p>{n}</p></Box>` raises when the page renders if
 `Box` has state and `n` is the state of the component around it.
 
-## Security Guarantees
+## Lists
 
-- **H-24 (`sendOnly`)**: The compiler statically computes which captured server props/subkeys browser JS actually reads, and under which conditions, and strips everything else before serializing `<script data-pe-state>` (see [Branches for Some Visitors Only](#branches-for-some-visitors-only)).
-- **H-25**: Compile-time rejection of lowercase `onclick={}`, `srcdoc={}`, `{...spread}`, duplicate attributes, and `html={}` with children; runtime URL/srcset sanitization blocks `javascript:`, `vbscript:`, `data:text/html`, and `data:image/svg+xml`.
-- **H-26**: Browser stdlib (`runtime/dist/elixir.json`) guards dynamic property access (`ex_get`, `map_put`) against `__proto__`, `constructor`, and `prototype`.
-- **H-27**: Embedded `<script data-pe-state>` JSON escapes `<`, `>`, `&`, `'`, U+2028, U+2029, and invalid UTF-8 sequences.
+Use `Enum.map` for a list that can change. Give each row a `key` that stays with its data, usually the id, so that the browser
+moves and removes the right elements, and an input in a row keeps its focus and its text.
+
+`for` works in markup that never changes. The browser doesn't have it: see [Limits](limits.md#in-the-browser).
+
+## Event handlers
+
+Every DOM event has an attribute in camel case: `onClick`, `onInput`, `onChange`, `onSubmit`, `onKeyDown`, `onFocus`, `onBlur`,
+`onScroll`, `onDrop`. `onDoubleClick` is `dblclick`. A handler is a `fn`, with the browser's event as an optional argument:
+
+```elixir
+def Search(on_search_url \\ "/search") do
+  query = state("")
+
+  submit = fn e ->
+    e.preventDefault()
+    navigate(on_search_url <> "?q=" <> URI.encode_www_form(query))
+  end
+
+  <form onSubmit={submit}>
+    <input value={query} onInput={fn e -> query = e.target.value end}
+           onKeyDown={fn e -> if e.key == "Escape", do: query = "" end} />
+    <button>Search</button>
+  </form>
+end
+```
+
+- `submit = fn ... end` in the component's body names a handler. Other handlers can call it: `submit.(e)`. It exists in the
+  browser only, so markup can't call it.
+- Several statements go on their own lines, or after a `;`.
+- `(e) => query = e.target.value` is accepted as a short form of `fn e -> ... end`.
+- The browser's own objects are there: `window`, `document`, `console`, `localStorage`, `setTimeout`, `Math`, `JSON`, `Date`,
+  `FormData`, `File` and more. `Date.new()` makes a `new Date()`. `alert("Saved")` works.
+
+Handlers are compiled to JavaScript. [Elixir in the Browser](browser-stdlib.md) lists what they can use.
+
+A handler attribute in lowercase is an error when you compile:
+
+```text
+Lowercase event attribute 'onclick={...}' is forbidden on <button>; use camelCase 'onClick={...}'
+```
+
+### Handlers as props
+
+A component can take a handler as a prop and put it on its own element. The prop's name has to look like an event's, `on` and
+a capital letter:
+
+```elixir
+def ConfirmButton(label, onConfirm) do
+  <button class="confirm" onClick={onConfirm}>{label}</button>
+end
+
+def Danger() do
+  deleted = state(false)
+
+  <div>
+    <ConfirmButton label="Delete" onConfirm={fn -> deleted = true end} />
+    <p>{if deleted, do: "Gone", else: "Still here"}</p>
+  </div>
+end
+```
+
+With any other name (`on_confirm`), the button does nothing.
+
+### When an element appears
+
+`onMount` runs once when its element is on the page, with the element as its argument. Use it to start a chart or focus an input:
+
+```elixir
+def FocusedInput() do
+  <input onMount={fn el -> el.focus() end} />
+end
+```
+
+### Drag and drop
+
+The drag events work as in the browser:
+
+```elixir
+def Board() do
+  todo = state(["Write", "Test"])
+  done = state([])
+
+  <div>
+    <ul>
+      {Enum.map(todo, fn t ->
+        <li key={t} draggable={true} onDragStart={fn e -> e.dataTransfer.setData("text/plain", t) end}>{t}</li>
+      end)}
+    </ul>
+    <ul class="done" onDragOver={fn e -> e.preventDefault() end}
+        onDrop={fn e ->
+          e.preventDefault()
+          task = e.dataTransfer.getData("text/plain")
+          todo = Enum.reject(todo, fn t -> t == task end)
+          done = done ++ [task]
+        end}>
+      {Enum.map(done, fn t -> <li key={t}>{t}</li> end)}
+    </ul>
+  </div>
+end
+```
+
+## Server functions
+
+A lowercase `def` in a `.lynx` file can be called from a handler. The call is an HTTP request to the server; the handler goes on
+with the answer:
+
+```elixir
+# ui/pages/stock.lynx
+def reserve(sku :: string, amount :: integer \\ 1) do
+  if amount > 5, do: raise(RpcError.new("Only 5 left", 409, %{"left" => 5}))
+  %{"sku" => sku, "reserved" => amount}
+end
+
+def Stock() do
+  wanted = state(1)
+  message = state("")
+
+  <main>
+    <button onClick={fn -> wanted = wanted + 1 end}>{wanted}</button>
+    <button id="reserve" onClick={fn ->
+      try do
+        result = reserve("MUG-1", wanted)
+        message = "Reserved #{result["reserved"]}"
+      rescue
+        e -> message = "#{e.message} (#{e.status})"
+      end
+    end}>Reserve</button>
+    <p>{message}</p>
+  </main>
+end
+```
+
+There is no `await`: handlers wait by themselves.
+
+> **Every `def` in a `.lynx` file is public.** Anybody can call it at `/_lyn/rpc` with any arguments, also when no handler uses
+> it. Check who is asking and what they ask in the function itself, or with [`@auth` and `@permission`](auth-and-middleware.md#guards).
+> Make helpers private with `defp`, or keep them in an ordinary Elixir module.
+
+**Arguments** are checked against the types you write:
+
+| Type | Accepts |
+| --- | --- |
+| `string`, `binary` | a string |
+| `integer`, `int` | a whole number |
+| `float`, `number` | a number, as a float |
+| `boolean`, `bool` | `true` or `false` |
+| `list`, `array` | a list or a map |
+| `map`, `object` | a map |
+| none, or `any` | anything |
+
+`string | nil` accepts `nil` as well. A wrong argument answers with status 400: `Argument 'amount' must be an integer`. Without a
+type, the function gets whatever the caller sent, so write the types.
+
+**Results** go back as JSON. Maps get string keys, and a model row goes without its hidden columns.
+
+**Errors.** `raise RpcError.new(message, status, data)` reaches the handler's `rescue e ->` with `e.message`, `e.status` and `e.data`.
+A failed `validate!` arrives with status 422 and the messages in `e.data["errors"]`. Any other exception becomes
+`Server function App.Ui.Pages.reserve() failed` with status 500, and the real message stays on the server. (The development server
+sends the real message.) When nothing rescues the error, it goes to the console.
+
+Write `rescue e ->`. The form with a module, `rescue e in RpcError ->`, isn't supported in handlers: `e` is missing there.
+
+Two calls that run at the same time may finish in any order, and the last answer wins. Use [`call()`](#calling-urls-and-watching-progress) where only
+the newest one counts.
+
+### Functions in another file
+
+Each file becomes a module named after it, with `Lynx` at the end: `ui/actions/todos.lynx` is `App.Ui.Actions.TodosLynx`. Alias it, and
+call its functions in handlers and on the server alike:
+
+```elixir
+# ui/components/todo_list.lynx
+alias App.Ui.Actions.TodosLynx, as: Todos
+
+def TodoList() do
+  text = state("")
+  saved = state("")
+
+  <form onSubmit={fn e -> e.preventDefault(); saved = Todos.add(text)["title"] end}>
+    <input value={text} onInput={fn e -> text = e.target.value end} />
+    <p>{saved}</p>
+  </form>
+end
+```
+
+Server functions are known by folder and name, like components. Two files in one folder can't both have a `def load()`: the calls
+of both pages reach the one loaded last. Give them different names, or put the pages in different folders.
+
+### In markup
+
+A server function in markup that reads state is called again when the state changes. The old text stays until the answer is here:
+
+```elixir
+def shipping(total :: float) do
+  if total > 50, do: "free", else: "EUR 4.95"
+end
+
+def Cart() do
+  total = state(10)
+
+  <div>
+    <button onClick={fn -> total = total + 15 end}>Add a mug</button>
+    <p>Total {total}, shipping {shipping(total)}</p>
+  </div>
+end
+```
+
+## Calling URLs and watching progress
+
+`call()` wraps a request in state: what came back, whether it is running, and what went wrong.
+
+```elixir
+def Rates() do
+  {rates, status, error, loading, reload} = call("/api/rates", initial: %{"usd" => "-"})
+
+  <section>
+    <p>{status}: {rates["usd"]}</p>
+    <button disabled={loading} onClick={reload}>{if loading, do: "Loading...", else: "Reload"}</button>
+    {if error, do: <p class="error">{error}</p>}
+  </section>
+end
+```
+
+The tuple has up to six names. Use `_` for those you don't need, and leave out the last ones:
+
+| Position | Holds |
+| --- | --- |
+| 1 | The answer: JSON, or text. `initial` before the first one |
+| 2 | `"idle"`, `"loading"`, `"success"` or `"error"` |
+| 3 | The error's message, or `nil` |
+| 4 | `true` while a request runs |
+| 5 | A function that starts the request |
+| 6 | The upload's progress, 0 to 100 |
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `method` | `"GET"` | The HTTP method |
+| `body` | none | A map is sent as JSON, a `File` as an upload named `file`. May read state |
+| `headers` | none | A map of headers |
+| `initial` | `nil` | The first value of position 1 |
+| `lazy` | `false` | `true`: don't start by itself when the page opens |
+
+Starting a request again cancels the one before, and its answer is ignored.
+
+Start it with arguments to send something else: `run.(body)`, or `run.(url, body)`. The arguments of a handler go along when you write
+`onClick={run}` without a `fn`, which is fine for buttons.
+
+To wrap a server function, pass a `fn`. Its result isn't kept in position 1; assign it to state yourself:
+
+```elixir
+def sum(a :: integer, b :: integer) do
+  a + b
+end
+
+def Adder() do
+  total = state(0)
+  {_, status, _, loading, add} = call(fn a, b -> total = sum(a, b) end, lazy: true)
+
+  <button disabled={loading} onClick={fn -> add.(2, 3) end}>{total} ({status})</button>
+end
+```
+
+See [Uploads and Storage](uploads-and-storage.md) for a progress bar.
+
+## Permissions in markup
+
+Put `permission="tasks.delete"` on an element or a component, and visitors without that permission don't get it. In code, ask
+`is_allowed("tasks.delete")`. See [Admin and Permissions](admin.md#permission-objects).
+
+## What the page holds
+
+The state of an island is in the page's source as JSON. So are the props and variables that its browser code reads, and no others:
+a prop that only the server uses stays there.
+
+A value that is read is sent whole, also when the code reads one key of it. Don't pass a user's row to an island; pass what it shows:
+
+```elixir
+def Member(name, since) do
+  open = state(false)
+
+  <div>
+    <button onClick={fn -> open = !open end}>{name}</button>
+    {if open, do: <p>Member since {since}</p>}
+  </div>
+end
+```
+
+This page has `"props": {"since": "2024"}` in it. `name` is in markup that never changes, so the browser doesn't need it. With one `user`
+prop and `user["since"]`, the page would hold the whole row, with its email and its password hash.
+
+The code of handlers, with the text in them, can be read by anyone. Secrets belong on the server.
+
+## When something fails
+
+An error in a handler or in a part of the page is reported in the console, with the component's name. The rest of the page goes on.
+`window` also gets a `lyn:error` event, to send errors to your own log:
+
+```html
+<script>
+  addEventListener('lyn:error', (event) => {
+    const { error, component, where } = event.detail
+    navigator.sendBeacon('/api/browser-errors', JSON.stringify({ message: String(error), component, where }))
+  })
+</script>
+```
+
+## Common mistakes
+
+| What you see | Why |
+| --- | --- |
+| A list or a block disappears after a click, with `rendering failed: TypeError: ... .render is not a function` in the console | A component (`<Row />`) is in markup that the browser renders again. Write the elements themselves there: see [Limits](limits.md#components-in-markup-that-changes) |
+| `undefined variable "format"` from a `format = fn ... end` in the body | A `fn` in the body exists in the browser only. Use a `defp` for markup |
+| `{...}` shows nothing | There is a syntax error in it, such as `{n + }`. Neither `lynx check` nor the server reports it |
+| `undefined function state/1` | `state()` has to stand alone: `x = state(...)`, not inside another expression |
+| `Unknown Lyn component <Card>` | There is no such component, or there are two: use the full name |
+| `Duplicate attribute 'class' on <div>`, `Mismatched closing tag: expected </main>, got </div>` | The markup, at the line and column given |
+| The compiler never finishes | A handler takes a tuple or map apart: `{a, b} = pair`. Use `elem(pair, 0)` or `map["key"]` |

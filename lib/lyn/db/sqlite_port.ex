@@ -2,6 +2,10 @@ defmodule Lyn.Db.SqlitePort do
   @moduledoc """
   GenServer wrapping the zero-dependency `priv/lyn_sqlite_port` C worker process
   over `{:packet, 4}` length-prefixed binary framing.
+
+  All processes share the connection, so a transaction has it for itself: between `begin/2` and `finish/2` the statements
+  of other processes wait in line, up to 30 seconds. A task works inside the transaction of the process that started it
+  (its `$callers`). When the process that holds a transaction dies, it is rolled back.
   """
   use GenServer, restart: :temporary
 
@@ -9,6 +13,9 @@ defmodule Lyn.Db.SqlitePort do
   @op_exec_raw 2
   @op_query 3
   @op_close 4
+
+  # Milliseconds that a statement waits for the transaction of another process
+  @max_wait 30_000
 
   @type_null 0
   @type_int 1
@@ -20,13 +27,17 @@ defmodule Lyn.Db.SqlitePort do
     GenServer.start_link(__MODULE__, opts)
   end
 
-  def exec_raw(pid, sql, timeout \\ 30_000) do
-    GenServer.call(pid, {:exec_raw, sql}, timeout)
-  end
+  # The server answers within its own time limits, so callers don't need one
+  def exec_raw(pid, sql), do: GenServer.call(pid, {{:exec_raw, sql}, who()}, :infinity)
+  def query(pid, sql, bindings \\ []), do: GenServer.call(pid, {{:query, sql, bindings}, who()}, :infinity)
 
-  def query(pid, sql, bindings \\ [], timeout \\ 30_000) do
-    GenServer.call(pid, {:query, sql, bindings}, timeout)
-  end
+  @doc "Starts a transaction with `sql` (`BEGIN`) and keeps other processes out until `finish/2`."
+  def begin(pid, sql), do: GenServer.call(pid, {{:begin, sql}, who()}, :infinity)
+
+  @doc "Ends the transaction with `sql`. A `COMMIT` that fails leaves it open, for a `ROLLBACK`."
+  def finish(pid, sql), do: GenServer.call(pid, {{:finish, sql}, who()}, :infinity)
+
+  defp who, do: [self() | Process.get(:"$callers", [])]
 
   def close(pid) do
     if Process.alive?(pid) do
@@ -56,7 +67,7 @@ defmodule Lyn.Db.SqlitePort do
 
     case send_and_recv(port, frame) do
       {:ok, _} ->
-        {:ok, %{port: port, path: path}}
+        {:ok, %{port: port, path: path, owner: nil, waiting: :queue.new()}}
 
       {:error, reason} ->
         safe_close_port(port)
@@ -65,30 +76,98 @@ defmodule Lyn.Db.SqlitePort do
   end
 
   @impl true
-  def handle_call({:exec_raw, sql}, _from, %{port: port} = state) do
-    frame = <<@op_exec_raw, byte_size(sql)::big-unsigned-32, sql::binary>>
-    {:reply, send_and_recv(port, frame), state}
-  end
-
-  def handle_call({:query, sql, bindings}, _from, %{port: port} = state) do
-    encoded_params = encode_bindings(bindings)
-
-    frame =
-      IO.iodata_to_binary([
-        <<@op_query, byte_size(sql)::big-unsigned-32>>,
-        sql,
-        <<length(bindings)::big-unsigned-32>>,
-        encoded_params
-      ])
-
-    {:reply, send_and_recv(port, frame), state}
-  end
-
   def handle_call(:close, _from, %{port: port} = state) do
     _ = send_and_recv(port, <<@op_close>>)
     safe_close_port(port)
     {:stop, :normal, :ok, state}
   end
+
+  def handle_call({request, who}, from, state) do
+    if may_run?(state.owner, who) do
+      {reply, state} = run(request, who, state)
+      GenServer.reply(from, reply)
+      {:noreply, next(state)}
+    else
+      ref = make_ref()
+      timer = Process.send_after(self(), {:waited_too_long, ref}, @max_wait)
+      {:noreply, %{state | waiting: :queue.in({ref, timer, request, who, from}, state.waiting)}}
+    end
+  end
+
+  @impl true
+  def handle_info({:DOWN, monitor, :process, pid, _reason}, %{owner: {pid, monitor}} = state) do
+    _ = send_and_recv(state.port, raw_frame("ROLLBACK"))
+    {:noreply, next(%{state | owner: nil})}
+  end
+
+  def handle_info({:waited_too_long, ref}, state) do
+    {late, waiting} = Enum.split_with(:queue.to_list(state.waiting), &(elem(&1, 0) == ref))
+
+    for {_ref, _timer, _request, _who, from} <- late do
+      GenServer.reply(from, {:error, {-1, "Waited #{div(@max_wait, 1000)} seconds for the transaction of another process"}})
+    end
+
+    {:noreply, %{state | waiting: :queue.from_list(waiting)}}
+  end
+
+  def handle_info(_message, state), do: {:noreply, state}
+
+  defp may_run?(nil, _who), do: true
+  defp may_run?({owner, _monitor}, who), do: owner in who
+
+  # Lets those who waited have their turn, until one of them starts a transaction
+  defp next(%{owner: nil} = state) do
+    case :queue.out(state.waiting) do
+      {:empty, _} ->
+        state
+
+      {{:value, {_ref, timer, request, who, from}}, waiting} ->
+        Process.cancel_timer(timer)
+        {reply, state} = run(request, who, %{state | waiting: waiting})
+        GenServer.reply(from, reply)
+        next(state)
+    end
+  end
+
+  defp next(state), do: state
+
+  defp run({:exec_raw, sql}, _who, state), do: {send_and_recv(state.port, raw_frame(sql)), state}
+
+  defp run({:query, sql, bindings}, _who, state) do
+    frame =
+      IO.iodata_to_binary([
+        <<@op_query, byte_size(sql)::big-unsigned-32>>,
+        sql,
+        <<length(bindings)::big-unsigned-32>>,
+        encode_bindings(bindings)
+      ])
+
+    {send_and_recv(state.port, frame), state}
+  end
+
+  defp run({:begin, _sql}, _who, %{owner: {_, _}} = state) do
+    {{:error, {1, "cannot start a transaction here: this task already runs inside the transaction of the process that started it"}}, state}
+  end
+
+  defp run({:begin, sql}, [pid | _], state) do
+    case send_and_recv(state.port, raw_frame(sql)) do
+      {:ok, _} = ok -> {ok, %{state | owner: {pid, Process.monitor(pid)}}}
+      error -> {error, state}
+    end
+  end
+
+  defp run({:finish, sql}, _who, state) do
+    reply = send_and_recv(state.port, raw_frame(sql))
+
+    if state.owner != nil and (match?({:ok, _}, reply) or sql != "COMMIT") do
+      Process.demonitor(elem(state.owner, 1), [:flush])
+      {reply, %{state | owner: nil}}
+    else
+      {reply, state}
+    end
+  end
+
+  defp raw_frame(sql), do: <<@op_exec_raw, byte_size(sql)::big-unsigned-32, sql::binary>>
 
   @impl true
   def terminate(_reason, %{port: port}) do

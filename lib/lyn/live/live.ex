@@ -235,7 +235,8 @@ defmodule Lyn.Live.MercureTransport do
              {"Content-Type", "application/x-www-form-urlencoded"}
            ],
            body: URI.encode_query(form),
-           sender: m.http_sender
+           sender: m.http_sender,
+           allow_hosts: [m.hub_url]
          ) do
       {:ok, %{status: s}} when s in 200..299 ->
         buf = State.get_global(:mercure_ring, m.hub_url, [])
@@ -664,7 +665,8 @@ defmodule Lyn.Live do
           Lyn.Http.Outbound.request(:post, String.trim_trailing(url, "/") <> "/publish",
             headers: hdrs,
             body: JSON.encode!(%{"id" => id, "channel" => channel, "event" => event, "payload" => payload}),
-            timeout: 0.25
+            timeout: 0.25,
+            allow_hosts: [url]
           )
 
       _ ->

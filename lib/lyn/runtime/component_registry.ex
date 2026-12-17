@@ -27,6 +27,22 @@ defmodule Lyn.Runtime.ComponentRegistry do
     :ok
   end
 
+  @doc "Forgets a component that `file` no longer has. One with the same name from another file stays."
+  def unregister(fqn, file) when is_binary(fqn) do
+    key = String.downcase(fqn)
+
+    case State.get_global(@ns, {:comp, key}) do
+      %{file: ^file} ->
+        State.delete_global(@ns, {:comp, key})
+        short = fqn |> String.split(".") |> List.last() |> String.downcase()
+        shorts = State.get_global(@ns, :shorts, %{})
+        State.put_global(@ns, :shorts, Map.update(shorts, short, [], &List.delete(&1, key)))
+
+      _ ->
+        :ok
+    end
+  end
+
   def get(name) when is_binary(name) do
     key = String.downcase(name)
 

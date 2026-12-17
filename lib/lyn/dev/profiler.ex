@@ -60,6 +60,7 @@ defmodule Lyn.Dev.Profiler do
       "params" => %{
         "query" => redact_value(req.query, 0),
         "body" => redact_body(req),
+        "files" => describe_files(req),
         "rpc" => if(req.path == "/_lyn/rpc", do: redact_rpc(req.body), else: nil)
       },
       "headers" => redact_headers(req.headers),
@@ -72,7 +73,7 @@ defmodule Lyn.Dev.Profiler do
         "status" => resp.status,
         "size" => byte_size(resp.body),
         "headers" => redact_headers(resp.headers),
-        "preview" => String.slice(resp.body, 0, 512)
+        "preview" => excerpt(resp.body, 512)
       },
       "queryCount" => length(redacted_queries),
       "totalSqlMs" => total_sql_ms,
@@ -102,9 +103,36 @@ defmodule Lyn.Dev.Profiler do
   end
 
   defp append_entry(%__MODULE__{cache_dir: dir} = prof, entry) do
+    entry = writable(entry)
     updated = [entry | entries(prof)] |> Enum.take(@max_entries)
     write_atomic(Path.join(dir, "studio-profiler.json"), JSON.encode!(updated))
     entry
+  end
+
+  # Requests and answers hold files and other bytes that aren't text, which JSON has no place for
+  defp writable(s) when is_binary(s), do: if(String.valid?(s), do: s, else: "(#{byte_size(s)} bytes)")
+  defp writable(v) when is_number(v) or is_boolean(v) or is_nil(v), do: v
+  defp writable(a) when is_atom(a), do: Atom.to_string(a)
+  defp writable(l) when is_list(l), do: Enum.map(l, &writable/1)
+  defp writable(m) when is_map(m) and not is_struct(m), do: Map.new(m, fn {k, v} -> {writable(to_string(k)), writable(v)} end)
+  defp writable({:blob, b}) when is_binary(b), do: "(#{byte_size(b)} bytes)"
+  defp writable(other), do: inspect(other, limit: 20, printable_limit: 200)
+
+  # The start of a text, or nothing but its size when it isn't text. Cutting may split a character in two.
+  defp excerpt(bytes, max) do
+    start = binary_part(bytes, 0, min(byte_size(bytes), max * 4))
+
+    case :unicode.characters_to_binary(start) do
+      text when is_binary(text) -> String.slice(text, 0, max)
+      {:incomplete, text, _} -> String.slice(text, 0, max)
+      {:error, _, _} -> "(#{byte_size(bytes)} bytes)"
+    end
+  end
+
+  defp describe_files(req) do
+    for {field, files} <- req.files, file <- files do
+      %{"field" => field, "name" => file.name, "size" => file.size, "type" => file.mime_type}
+    end
   end
 
   defp write_atomic(path, data) do
@@ -132,7 +160,8 @@ defmodule Lyn.Dev.Profiler do
     cond do
       map_size(req.form) > 0 -> redact_value(req.form, 0)
       (j = Request.json(req)) != nil -> redact_value(j, 0)
-      req.body != "" -> String.slice(req.body, 0, @max_body_chars)
+      map_size(req.files) > 0 -> nil
+      req.body != "" -> excerpt(req.body, @max_body_chars)
       true -> nil
     end
   end

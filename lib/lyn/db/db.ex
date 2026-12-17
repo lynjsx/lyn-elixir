@@ -20,7 +20,7 @@ defmodule Lyn.Db do
     name = Keyword.get(opts, :name, "default") |> to_string()
     wal = Keyword.get(opts, :wal, false)
     disconnect(name)
-    State.put_global(@ns, {:config, name}, %{dsn: dsn, wal: wal, driver: parse_driver(dsn)})
+    State.put_global(@ns, {:config, name}, %{dsn: from_project(dsn), wal: wal, driver: parse_driver(dsn)})
     :ok
   end
 
@@ -230,40 +230,47 @@ defmodule Lyn.Db do
   end
 
   defp run_outer_transaction(fun, conn, max_attempts, immediate, try_num) do
-    drv = driver(conn)
-    begin_sql = if drv == "sqlite" and immediate, do: "BEGIN IMMEDIATE", else: "BEGIN"
+    begin_sql = if driver(conn) == "sqlite" and immediate, do: "BEGIN IMMEDIATE", else: "BEGIN"
 
-    try do
-      exec_raw(begin_sql, conn)
-      set_tx_level(conn, 1)
+    case attempt_transaction(fun, conn, begin_sql) do
+      {:ok, result} ->
+        run_after_commit_callbacks(take_after_commit(conn, 1))
+        result
 
-      result =
-        try do
-          res = fun.()
-          exec_raw("COMMIT", conn)
-          res
-        rescue
-          e ->
-            safe_rollback(conn, "ROLLBACK")
-            drop_after_commit(conn, 1)
-            set_tx_level(conn, 0)
-            reraise e, __STACKTRACE__
-        end
-
-      set_tx_level(conn, 0)
-      callbacks = take_after_commit(conn, 1)
-      run_after_commit_callbacks(callbacks)
-      result
-    rescue
-      e in Error ->
+      {:error, %Error{} = e, stacktrace} ->
         if try_num < max_attempts and retryable_lock_error?(e) do
           backoff_ms = min(250, 10 * Bitwise.bsl(1, try_num - 1) + :rand.uniform(10))
           Process.sleep(backoff_ms)
           run_outer_transaction(fun, conn, max_attempts, immediate, try_num + 1)
         else
-          reraise e, __STACKTRACE__
+          reraise e, stacktrace
         end
     end
+  end
+
+  # Whatever ends the function, also a throw or an exit, the transaction ends with it
+  defp attempt_transaction(fun, conn, begin_sql) do
+    control(&SqlitePort.begin/2, begin_sql, conn)
+    set_tx_level(conn, 1)
+
+    try do
+      result = fun.()
+      control(&SqlitePort.finish/2, "COMMIT", conn)
+      set_tx_level(conn, 0)
+      {:ok, result}
+    catch
+      kind, reason ->
+        undo(fn -> control(&SqlitePort.finish/2, "ROLLBACK", conn) end)
+        drop_after_commit(conn, 1)
+        set_tx_level(conn, 0)
+
+        case {kind, reason} do
+          {:error, %Error{} = e} -> {:error, e, __STACKTRACE__}
+          _ -> :erlang.raise(kind, reason, __STACKTRACE__)
+        end
+    end
+  rescue
+    e in Error -> {:error, e, __STACKTRACE__}
   end
 
   defp run_nested_savepoint(fun, conn, depth) do
@@ -285,23 +292,34 @@ defmodule Lyn.Db do
       bubble_after_commit(conn, next_depth, depth)
       set_tx_level(conn, depth)
       res
-    rescue
-      e ->
+    catch
+      kind, reason ->
         rb_sql =
           if drv == "sqlsrv",
             do: "ROLLBACK TRANSACTION #{sp}",
             else: "ROLLBACK TO SAVEPOINT #{sp}"
 
-        safe_rollback(conn, rb_sql)
-        if drv != "sqlsrv", do: safe_rollback(conn, "RELEASE SAVEPOINT #{sp}")
+        undo(fn -> exec_raw(rb_sql, conn) end)
+        if drv != "sqlsrv", do: undo(fn -> exec_raw("RELEASE SAVEPOINT #{sp}", conn) end)
         drop_after_commit(conn, next_depth)
         set_tx_level(conn, depth)
-        reraise e, __STACKTRACE__
+        :erlang.raise(kind, reason, __STACKTRACE__)
     end
   end
 
-  defp safe_rollback(conn, sql) do
-    exec_raw(sql, conn)
+  # BEGIN, COMMIT and ROLLBACK go to the port as such: it keeps other processes out in between
+  defp control(send, sql, conn_name) do
+    conn = ensure_connected!(conn_name)
+    t0 = System.monotonic_time(:microsecond)
+
+    case send.(conn.pid, sql) do
+      {:ok, res} -> record_query_log(conn_name, sql, [], t0, res.changes)
+      {:error, {code, msg}} -> raise Error, message: msg, code: code
+    end
+  end
+
+  defp undo(fun) do
+    fun.()
   rescue
     _ -> :ok
   end
@@ -526,6 +544,13 @@ defmodule Lyn.Db do
       _ -> "sqlite"
     end
   end
+
+  # sqlite:database/app.sqlite is a file in the app's folder
+  defp from_project("sqlite:" <> path = dsn) do
+    if path == "" or String.starts_with?(path, [":", "file:"]), do: dsn, else: "sqlite:" <> Lyn.Project.expand_path(path)
+  end
+
+  defp from_project(dsn), do: dsn
 
   defp sqlite_path(dsn) do
     case String.split(dsn, ":", parts: 2) do

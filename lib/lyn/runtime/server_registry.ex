@@ -8,6 +8,7 @@ defmodule Lyn.Runtime.ServerRegistry do
   no extra/unknown args, attribute guards, and microservice mesh delegation.
   """
 
+  alias Lyn.Admin.AdminPanel
   alias Lyn.Auth
   alias Lyn.Config.Env
   alias Lyn.Http.{Attributes, Request, Response}
@@ -62,6 +63,21 @@ defmodule Lyn.Runtime.ServerRegistry do
     end
 
     :ok
+  end
+
+  @doc "Forgets a function that `file` no longer has. One with the same name from another file stays."
+  def unregister(fqn, file) when is_binary(fqn) do
+    key = String.downcase(fqn)
+
+    case State.get_global(@ns, {:fn, key}) do
+      %{file: ^file} ->
+        State.delete_global(@ns, {:fn, key})
+        for {{:fn_alias, _} = alias_key, ^key} <- State.list_global(@ns), do: State.delete_global(@ns, alias_key)
+        :ok
+
+      _ ->
+        :ok
+    end
   end
 
   def get(fqn) when is_binary(fqn) do
@@ -195,6 +211,8 @@ defmodule Lyn.Runtime.ServerRegistry do
         {:ok, claims} ->
           if is_map(claims["user"]), do: Auth.set_propagated_user(claims["user"])
           if is_binary(claims["ip"]), do: Request.set_mesh_client_ip(claims["ip"])
+          # The caller checked the console's authorization, which only it can
+          if claims["console"] === true, do: State.pput(:lyn_admin_granted, true)
           :ok
 
         {:error, status, msg} ->
@@ -304,9 +322,10 @@ defmodule Lyn.Runtime.ServerRegistry do
     svc = Map.get(entry, :service)
 
     if is_binary(svc) and svc != "" and Code.ensure_loaded?(Mesh) and Mesh.should_forward?(svc) do
-      case Mesh.forward_rpc(svc, entry.fqn, args, req) do
-        {:ok, res} -> {:ok, res}
-        {:error, status, msg, data} -> {:error, status, msg, data}
+      case AdminPanel.check_call(entry, req) do
+        :ok -> Mesh.forward_rpc(svc, entry.fqn, args, req, console: AdminPanel.admin_only?(entry))
+        {:unauthenticated, _} -> {:error, 401, "Unauthenticated", nil}
+        {:forbidden, msg} -> {:error, 403, msg, nil}
       end
     else
       try do

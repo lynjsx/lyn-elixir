@@ -177,6 +177,7 @@ defmodule Lyn.Http.Attributes do
   `@permission`, and `@middleware` in exact order to Pages, Endpoints, and RPCs alike.
   """
 
+  alias Lyn.Admin.AdminPanel
   alias Lyn.Auth
   alias Lyn.Auth.RateLimiter
   alias Lyn.Http.{Pipeline, Request, Response}
@@ -190,6 +191,7 @@ defmodule Lyn.Http.Attributes do
     fn_key = Map.get(meta, :fqn) || Map.get(meta, :name) || "route"
 
     with {:ok, rl_headers} <- check_rate_limits(Map.get(meta, :rate_limits, []), fn_key, req, args),
+         :ok <- AdminPanel.check_call(meta, req),
          :ok <- check_auth(Map.get(meta, :auth)),
          :ok <- check_permissions(Map.get(meta, :permissions, [])) do
       mws = Map.get(meta, :middlewares, [])
@@ -236,6 +238,12 @@ defmodule Lyn.Http.Attributes do
 
       {:ok, _} ->
         :ok
+    end
+
+    case AdminPanel.check_call(meta, req) do
+      {:unauthenticated, _} -> raise RpcError.new("Unauthenticated", 401)
+      {:forbidden, msg} -> raise RpcError.new(msg, 403)
+      :ok -> :ok
     end
 
     case check_auth(Map.get(meta, :auth)) do

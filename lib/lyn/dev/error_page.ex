@@ -107,7 +107,7 @@ defmodule Lyn.Dev.ErrorPage do
       to = min(length(lines), (line || 1) + 8)
 
       body =
-        from..to
+        from..to//1
         |> Enum.map_join("\n", fn ln ->
           text = Enum.at(lines, ln - 1, "")
           row = "<span class=\"ln\">#{ln}</span>#{Html.escape(text)}"
