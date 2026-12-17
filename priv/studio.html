@@ -1168,6 +1168,7 @@ async function renderProfiler(sub) {
       <div class="card"><div class="card-head"><span>Route &amp; Query Params</span></div>
         ${kvTable({ ...(params.route || {}), ...(params.query || {}) })}
       </div>
+      ${(params.files || []).length ? `<div class="card"><div class="card-head"><span>Uploaded files</span></div><div class="pad"><pre>${esc(params.files.map(f => `${f.field}: ${f.name} (${f.type}, ${f.size} bytes)`).join('\n'))}</pre></div></div>` : ''}
       ${params.body !== null && params.body !== undefined ? `<div class="card"><div class="card-head"><span>Request Payload / RPC Args (secrets redacted)</span></div><div class="pad"><pre>${esc(typeof params.body === 'string' ? params.body : JSON.stringify(params.body, null, 2))}</pre></div></div>` : ''}
       <div class="card"><div class="card-head"><span>SQL Queries (${e.queryCount})</span><span>Total: ${e.totalSqlMs ?? 0} ms</span></div>
         <table><thead><tr><th>#</th><th>Query &amp; Bindings</th><th>Rows</th><th>Time</th></tr></thead><tbody>${qRows}</tbody></table>

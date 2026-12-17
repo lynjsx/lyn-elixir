@@ -52,5 +52,5 @@ With a guard, the rule about your own machine no longer holds, and `allowed_host
 
 - Values in `.env` are hidden when their name contains `SECRET`, `KEY`, `PASSWORD`, `PASS`, `TOKEN`, `AUTH`, `PRIVATE`, `CREDENTIAL`, `DSN` or `WEBHOOK`.
 - The Profiler keeps its list in `.lyn-cache/`, readable by you only. Passwords and the cookie and authorization headers are taken out.
-- Uploading an image, or any file that isn't text, breaks off the request while the Profiler is on: see [Uploads](uploads-and-storage.md#common-mistakes).
+- Of uploaded files, and of anything else that isn't text, it keeps the name and the size only.
 - Without hot reloading there is no Studio: `lynx serve --no-hot` has neither.

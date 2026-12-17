@@ -160,7 +160,6 @@ An address given as `localhost` or as a number of a private network, such as `ht
 
 | What you see | Why |
 | --- | --- |
-| `Network error`, or an empty answer, for an image under `lynx serve` | The development profiler can't record a binary request and takes the connection down. Text files work. Use `lynx serve --no-hot` to try uploads; production isn't affected |
 | `Missing required uploaded file 'avatar'` | The field has another name. `call()` always sends `file` |
 | `Unsupported Media Type` | The function has no argument of the type `UploadedFile`, or the request isn't `multipart/form-data` |
 | 413 `Payload Too Large` | More than 50 MB. Your reverse proxy has a limit of its own too |

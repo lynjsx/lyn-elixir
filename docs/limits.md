@@ -99,7 +99,6 @@ Jobs, schedules, live data and permissions are in the database.
 | Where | What | Around it |
 | --- | --- | --- |
 | Interactive components | `user["name"]` in browser code puts all of `user` in the page | [Pass single values](components.md#what-the-page-holds) |
-| `lynx serve` | Uploading an image breaks off the request | `--no-hot` |
 | Console forms | Numbers arrive as text; addresses with `{id}` don't work; buttons without `submit_label` are empty | See [Admin](admin.md#forms) |
 | `validate!` | A list checked with `items.*.name` comes back as a map | Use the original list |
 | `sprintf` in browser code | Wrong with more than one value | `number_format`, or put the text together |
