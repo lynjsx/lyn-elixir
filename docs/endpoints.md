@@ -111,7 +111,6 @@ def ticks() do
 end
 ```
 
-This works with Lyn's own server, not through the [Plug adapter](phoenix-and-plug.md).
 
 ## The request itself
 

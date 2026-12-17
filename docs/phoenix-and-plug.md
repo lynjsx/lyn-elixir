@@ -30,6 +30,7 @@ defmodule MyAppWeb.Lyn do
 
   def start do
     app = Lyn.app("lyn.json")
+    app = if Lyn.Config.Env.is_production?(), do: app, else: Lyn.Http.App.hot(app)
     Lyn.Project.boot(app.project)
     Lyn.Auth.configure(current_user_resolver: fn -> Process.get(:lyn_host_user) end)
     :persistent_term.put(__MODULE__, app)
@@ -40,13 +41,8 @@ defmodule MyAppWeb.Lyn do
 
   @impl true
   def call(%Plug.Conn{path_info: [first | _]} = conn, _opts) when first == "_lyn" or first in @prefixes do
-    {:ok, body, conn} = Plug.Conn.read_body(conn, length: 50_000_000)
     put_user(conn)
-
-    conn
-    |> Map.put(:body_raw, body)
-    |> Lyn.Integration.Plug.call(app: :persistent_term.get(__MODULE__))
-    |> Plug.Conn.halt()
+    Lyn.Integration.Plug.call(conn, app: :persistent_term.get(__MODULE__))
   end
 
   def call(conn, _opts), do: conn
@@ -70,7 +66,7 @@ def start(_type, _args) do
 end
 ```
 
-In `lib/my_app_web/endpoint.ex`, put the plug after the session and **before** `Plug.Parsers`, which would use up the body of the request. In a new Phoenix project the session comes last, so move it up:
+In `lib/my_app_web/endpoint.ex`, put the plug after the session, whose user it reads, and before `Plug.Parsers`. In a new Phoenix project the session comes last, so move it up:
 
 ```elixir
 plug Plug.Session, @session_options
@@ -85,6 +81,10 @@ plug MyAppWeb.Router
 ```
 
 In a plain Plug router, put `plug MyAppWeb.Lyn` before `plug :match`.
+
+Behind `Plug.Parsers` it works as well, with what that made of the body. Uploads are then limited by its settings, and `request.body` isn't the text that was sent, so signatures of [webhooks](endpoints.md#the-request-itself) don't fit.
+
+With `App.hot`, Lyn's pages reload when you save a `.lynx` file, and [Studio](studio.md) is at `/_lyn/studio`. Set `LYN_ENV=production` in production, where `App.hot` refuses to run.
 
 `mix` compiles the modules in `lib/`. The files in `ui/` are compiled by Lyn when the app starts, and again when they change.
 
@@ -169,19 +169,10 @@ def list_products() do
 end
 ```
 
-## What doesn't work through the adapter
-
-`Lyn.Integration.Plug` hands over whole answers:
-
-- `Response.sse` and hot reloading need an open connection. Reload the page by hand after a change. Don't call `App.hot` for an app inside Phoenix.
-- Of several cookies in one answer, only the last is sent. `OAuth.handle_callback` with `Auth.login` needs two, so use your app's own sign-in.
-- The body has to be in `conn.body_raw`, as in the plug above. The adapter doesn't read it: without it, every server function answers `Invalid JSON RPC body`.
-
 ## Common mistakes
 
 | What you see | Why |
 | --- | --- |
-| `Invalid JSON RPC body` | `Plug.Parsers` runs before `MyAppWeb.Lyn` and took the body |
 | `no session has been configured` or `cannot fetch session without a configured session plug` | `Plug.Session` has to come before `MyAppWeb.Lyn` |
 | 404 for `/_lyn/lyn.js`, and buttons do nothing | The plug isn't in the endpoint, or comes after the router |
 | The island's HTML shows as text | Use `raw` |
