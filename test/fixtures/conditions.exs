@@ -361,11 +361,11 @@ defmodule Lyn.Fixtures.Conditions do
   def path(name), do: name |> String.replace("_", "-") |> then(&"/#{&1}/#{&1}")
 
   @doc "Writes a page per case into an app folder, each in a folder of its own, as they share the names of their helpers."
-  def write_app(dir) do
+  def write_app(dir, groups \\ [:values, :markup, :guarded, :shown_to_all, :handlers]) do
     File.mkdir_p!(dir)
     File.write!(Path.join(dir, "lyn.json"), ~s({"sources": {"ui": "App.Ui"}, "cache": ".lyn-cache", "navigation": "ssr"}))
 
-    for {_, name, src} <- all() do
+    for {group, name, src} <- all(), group in groups do
       page = Path.join(dir, "ui/pages/#{name}")
       File.mkdir_p!(page)
       File.write!(Path.join(page, "#{name}.lynx"), src)

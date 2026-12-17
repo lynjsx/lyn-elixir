@@ -33,7 +33,7 @@ defmodule Lyn.ConditionsTest do
   defp app do
     dir = Path.join(System.tmp_dir!(), "lyn_cond_test_#{System.unique_integer([:positive])}")
     on_exit(fn -> File.rm_rf!(dir) end)
-    Conditions.write_app(dir)
+    Conditions.write_app(dir, [:guarded, :shown_to_all])
     proj = Project.from_dir(dir)
     assert Project.boot(proj).errors == []
     AppTester.new(App.new(proj))
@@ -251,6 +251,26 @@ defmodule Lyn.ConditionsTest do
 
     test "a syntax error in markup" do
       assert {2, "syntax error" <> _} = error("  <div>\n    <p>{n +}</p>\n  </div>")
+    end
+  end
+
+  describe "strings in code" do
+    test "a sigil's closing delimiter, a quote or a brace inside an interpolation" do
+      src = """
+      def Sigils(n) do
+        a = ~s(total \#{Enum.join([n, length([1, 2])], ")")})
+        b = ~s[x \#{Enum.at([n], 0)} {]
+        <p title={~s(it's \#{String.upcase("}" <> a)})}>{~s|{\#{b}}|}{~S(} \#{)}{Enum.join(~w[< > }], "")}{<<?", ?}>>}</p>
+      end
+      """
+
+      html = render(src, "Sigils", %{"n" => 1})
+      assert html == ~S|<p title="it&#039;s }TOTAL 1)2">{x 1 {}} #{&lt;&gt;}&quot;}</p>|
+    end
+
+    test "a heredoc in markup" do
+      src = "def Doc() do\n  <p>{\"\"\"\n  a \"}\" <b> <i\n  \"\"\"}</p>\nend\n"
+      assert render(src, "Doc", %{}) =~ "a &quot;}&quot; &lt;b&gt; &lt;i"
     end
   end
 
