@@ -50,7 +50,7 @@ These don't work in browser code:
 | `rescue e in RpcError ->` | `rescue e ->` |
 | `&String.upcase/1` | `&String.upcase(&1)` |
 | Sigils such as `~r/a/` and `~s(a)`, ranges such as `1..3` | text in quotes, a list |
-| A call to the server inside `case`, to the right of `\|\|` or `or`, or in the `fn` of an `Enum` function. The whole page's script then fails with a syntax error | Call it first and keep the result: `answer = save(text)`. `if`, `cond` and `&&` are fine |
+| A call to the server, to a named handler (`save.()`) or to the function of a `call()`, when it stands inside `case`, to the right of `\|\|` or `or`, or in a `fn` of its own: `setTimeout(fn -> save.() end, 100)`, `Enum.each(ids, fn id -> remove(id) end)`. The whole page's script then fails with `Unexpected identifier` | Call it first and keep the result: `answer = save(text)`. Inside `if`, `cond` and `&&` it is fine. The function of a `call()` can be passed by its name: `setTimeout(search, 250)`. For a list, write a server function that takes the list |
 | `raise` | Set a state variable that holds the error |
 
 ## String

@@ -92,8 +92,11 @@ defmodule Lyn.DocsTest do
     end
   end
 
-  # A block that declares functions at the left margin is a whole .lynx file
-  defp lynx_file?(code), do: Regex.match?(~r/^(def|defp|defcomponent) /m, code)
+  # A block that declares functions at the left margin is a whole .lynx file, unless they belong in a Plug or an OTP
+  # application
+  defp lynx_file?(code) do
+    Regex.match?(~r/^(def|defp|defcomponent) /m, code) and not Regex.match?(~r/\b(conn|Supervisor|deps)\b/, code)
+  end
 
   defp compile_lynx!(code, where) do
     name = "DocsBlock" <> Integer.to_string(:erlang.phash2({where, code}))
