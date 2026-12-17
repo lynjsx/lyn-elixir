@@ -100,5 +100,4 @@ Jobs, schedules, live data and permissions are in the database.
 | --- | --- | --- |
 | Interactive components | `user["name"]` in browser code puts all of `user` in the page | [Pass single values](components.md#what-the-page-holds) |
 | `sprintf` in browser code | Wrong with more than one value | `number_format`, or put the text together |
-| `lynx lsp` | Stops at characters such as `€` | [Start it with `LC_ALL=C`](editors.md#the-language-server) |
 | The Plug adapter | Sends one cookie for each answer, and no streams | See [Phoenix and Plug](phoenix-and-plug.md#what-doesnt-work-through-the-adapter) |

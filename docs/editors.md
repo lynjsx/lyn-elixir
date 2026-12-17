@@ -23,8 +23,6 @@ The folder `editors/` of the repository has settings for Neovim, Helix, Zed and 
 
 It knows one file at a time, and nothing about Elixir's own modules.
 
-> Start it with `LC_ALL=C` in its environment, as below. With a UTF-8 locale it stops at the first character such as `€`, and answers to a hover are garbled.
-
 ## Neovim
 
 Put this in your `init.lua`. It needs Neovim 0.10 or newer, and `lynx` on your `PATH`:
@@ -41,7 +39,6 @@ vim.api.nvim_create_autocmd("FileType", {
     vim.lsp.start({
       name = "lyn-elixir-lsp",
       cmd = { "lynx", "lsp" },
-      cmd_env = { LC_ALL = "C" },
       root_dir = vim.fs.root(ev.buf, { "lyn.json", "mix.exs", ".git" }),
     })
   end,
@@ -67,7 +64,6 @@ language-servers = ["lyn-elixir-lsp"]
 [language-server.lyn-elixir-lsp]
 command = "lynx"
 args = ["lsp"]
-environment = { LC_ALL = "C" }
 ```
 
 For colors, copy Elixir's queries: `mkdir -p ~/.config/helix/runtime/queries/lynx`, and put a `highlights.scm` there with the line `; inherits: elixir`. `hx --health lynx` shows whether
@@ -112,4 +108,4 @@ Restart VS Code. Typing `lyncomp` offers a component, and `lynadmin` an endpoint
 
 ## Another editor
 
-Any editor with a language client works. It starts `lynx lsp` with `LC_ALL=C`, for files that end in `.lynx`, in the folder that has `lyn.json`.
+Any editor with a language client works. It starts `lynx lsp` for files that end in `.lynx`, in the folder that has `lyn.json`.

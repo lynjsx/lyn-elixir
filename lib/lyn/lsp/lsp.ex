@@ -34,7 +34,7 @@ defmodule Lyn.Lsp.Analyzer do
     rescue
       e in CompileError ->
         line = max(0, (e.line || 1) - 1)
-        col = max(0, (e.column || 1) - 1)
+        col = text |> String.split("\n") |> Enum.at(line, "") |> utf16_column((e.column || 1) - 1)
 
         [
           %{
@@ -133,13 +133,35 @@ defmodule Lyn.Lsp.Analyzer do
 
   defp word_at(text, line, ch) do
     l = text |> String.split("\n") |> Enum.at(line, "")
-    len = String.length(l)
-    idx = min(max(0, ch), len)
-    before = String.slice(l, 0, idx)
-    after_s = String.slice(l, idx, len - idx)
+    {before, after_s} = split_utf16(l, ch)
     left = case Regex.run(~r/([@A-Za-z0-9_.]*)\z/, before) do [_, w] -> w; _ -> "" end
     right = case Regex.run(~r/^([A-Za-z0-9_?!]*)/, after_s) do [_, w] -> w; _ -> "" end
     left <> right
+  end
+
+  # Editors count UTF-16 units, the compiler bytes
+  defp utf16_column(line, bytes) do
+    line |> binary_part(0, min(max(0, bytes), byte_size(line))) |> utf16_length()
+  end
+
+  defp utf16_length(text) do
+    for <<byte <- text>>, reduce: 0 do
+      n when byte >= 0xF0 -> n + 2
+      n when byte < 0x80 or byte >= 0xC0 -> n + 1
+      n -> n
+    end
+  end
+
+  defp split_utf16(line, units) do
+    before =
+      line
+      |> String.codepoints()
+      |> Enum.reduce_while({"", max(0, units)}, fn c, {taken, left} ->
+        if left > 0, do: {:cont, {taken <> c, left - utf16_length(c)}}, else: {:halt, {taken, 0}}
+      end)
+      |> elem(0)
+
+    {before, binary_part(line, byte_size(before), byte_size(line) - byte_size(before))}
   end
 
   def uri_to_path("file://" <> rest), do: URI.decode(rest)
@@ -245,6 +267,8 @@ defmodule Lyn.Lsp.Server do
   end
 
   def run_stdio do
+    # Messages are bytes with their number in front. With any other encoding, Erlang converts them on the way.
+    :ok = :io.setopts(:standard_io, encoding: :latin1)
     loop(%{docs: %{}, shutdown: false, exit: false})
   end
 
@@ -272,16 +296,16 @@ defmodule Lyn.Lsp.Server do
       :eof -> :eof
       {:ok, len} when is_integer(len) and len > 0 ->
         case IO.binread(:stdio, len) do
-          :eof -> :eof
-          data when is_binary(data) -> {:ok, data}
+          data when is_binary(data) and byte_size(data) == len -> {:ok, data}
+          _ -> :eof
         end
       _ -> :eof
     end
   end
 
   defp read_headers(len) do
-    case IO.read(:stdio, :line) do
-      :eof ->
+    case IO.binread(:stdio, :line) do
+      end_or_error when not is_binary(end_or_error) ->
         :eof
 
       line ->
