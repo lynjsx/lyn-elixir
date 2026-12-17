@@ -150,7 +150,7 @@ Never let visitors upload into `public/`. An uploaded `.html` file there would r
 
 `temporary_url` gives a signed S3 address, valid for up to seven days. With the method `"PUT"`, a browser can upload straight to the bucket with it.
 
-An address given as `localhost` or as a number of a private network, such as `http://10.0.0.5:9000`, is refused by Lyn's HTTP client. Give a MinIO in your own network a host name.
+`endpoint` may be on your own machine or network, such as a MinIO at `http://localhost:9000`.
 
 ## In tests
 

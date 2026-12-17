@@ -65,8 +65,8 @@ With several addresses for a service, calls take turns. If one can't be reached 
 
 ### Addresses
 
-Give services host names. Addresses such as `http://127.0.0.1:4001` or `http://10.0.0.5:4001` are refused by Lyn's HTTP client, and end in the same 503. That includes what `split:plan` prints: replace the host. On your own machine, a line in
-`/etc/hosts` does it: `127.0.0.1 billing`.
+Lyn's HTTP client refuses addresses on this machine and in private networks, so that nobody can make your server call them. The addresses in `LYN_SPLIT_SERVICES` are let through, those exactly, with their scheme, host and port: write them as your services
+have them, for example `http://127.0.0.1:8081`, as `split:plan` prints it, `http://10.0.0.5:4001` or `http://billing:4001`. Only `169.254.0.0/16` stays closed, where clouds keep credentials.
 
 ## What is passed on, and what isn't
 
@@ -126,7 +126,7 @@ Used signatures are remembered in the memory of one node. If a service runs on s
 
 | What you see | Why |
 | --- | --- |
-| `All instances of service 'billing' failed` | It isn't running, or its address is a number or `localhost` |
+| `All instances of service 'billing' failed` | It isn't running at the address in `LYN_SPLIT_SERVICES` |
 | `INTERNAL_SERVICE_KEY is not configured`, `Invalid or expired service token` | Both sides need the same key, and clocks that agree to within half a minute |
 | `LYN_SPLIT_SERVICES` has no effect | It isn't valid JSON, or it names a service that no function has. Lyn reads it once, at the first request |
 | `Microservice mesh hop limit exceeded` | Two services send a call to each other. Check the names in `LYN_SERVICE` |

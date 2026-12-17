@@ -377,6 +377,8 @@ defmodule Lyn.Service.Mesh do
              {"Authorization", "Bearer #{token}"}
            ],
            body: body,
+           # Where services are is the operator's configuration: these addresses and no others
+           allow_hosts: [base_url],
            timeout: 15.0,
            sender: sender
          ) do

@@ -35,7 +35,7 @@ end
 | Paths such as `../../etc/passwd` | Refused in `public/` and in storage, through links too. Files that begin with a dot aren't served |
 | Uploads that pretend | The type comes from the content. Stored files get a random name and a harmless ending |
 | Large or deep requests | 1 MB, or 50 MB for uploads; JSON up to 64 levels deep |
-| Requests that Lyn makes | Certificates are checked, redirects aren't followed, and addresses in private networks are refused |
+| Requests that Lyn makes | Certificates are checked, redirects aren't followed. Addresses of this machine and of private networks are refused, except those that you configured for services, storage and live hubs. A host name that leads to such an address isn't noticed: check the URLs that visitors give you |
 | Development tools | Studio and hot reloading refuse to start in production. Studio answers only your own machine |
 
 ## Headers
