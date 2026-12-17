@@ -161,6 +161,102 @@ defmodule Lyn.Runtime.ComponentContext do
     Enum.each(map, fn {k, v} -> capture(ref, k, v) end)
   end
 
+  @doc """
+  The props the browser gets: of what its code can read, what this visitor's page can come to read
+  (`Lyn.Compiler.Flow`). `decisions` are the conditions that read no state, as functions: the answers are kept, and only
+  those the formulas ask for are computed. `nodes` are the formulas, `%{id => {decision, if true, if false}}`, with 1
+  for always and 0 for never.
+  """
+  def send_reads(ref, nodes, decisions, reads) do
+    name = get(ref).component_name
+
+    {props, _answers} =
+      Enum.reduce(reads, {%{}, %{}}, fn read, {props, answers} ->
+        {wanted, answers} = holds(elem(read, tuple_size(read) - 1), nodes, decisions, answers, name)
+
+        case read do
+          _ when not wanted ->
+            {props, answers}
+
+          {:decision, id, _} ->
+            {answer, answers} = answer(id, decisions, answers, name)
+            {Map.put(props, "?#{id}", {:all, if(answer in [nil, false], do: answer, else: true)}), answers}
+
+          {:value, key, fun, _} ->
+            {Map.put(props, key, {:all, attempt(fun, name, "value")}), answers}
+
+          {:local, key, path, value, _} ->
+            {Map.update(props, key, {path_spec(path), value}, fn {spec, v} -> {merge_spec(spec, path_spec(path)), v} end), answers}
+        end
+      end)
+
+    update(ref, fn ctx ->
+      captured = Map.new(props, fn {k, {spec, v}} -> {k, v |> only(spec) |> browser_form()} end)
+      %{ctx | captured: Map.merge(ctx.captured, captured), read_paths: nil}
+    end)
+
+    :ok
+  end
+
+  defp holds(1, _, _, answers, _), do: {true, answers}
+  defp holds(0, _, _, answers, _), do: {false, answers}
+
+  defp holds(node, nodes, decisions, answers, name) do
+    {id, yes, no} = Map.fetch!(nodes, node)
+    {a, answers} = answer(id, decisions, answers, name)
+    holds(if(a in [nil, false], do: no, else: yes), nodes, decisions, answers, name)
+  end
+
+  defp answer(id, decisions, answers, name) do
+    case answers do
+      %{^id => a} ->
+        {a, answers}
+
+      _ ->
+        a = attempt(Map.fetch!(decisions, id), name, "condition")
+        {a, Map.put(answers, id, a)}
+    end
+  end
+
+  # Code of a branch the page doesn't show yet. Where it can't run (user.role without a user), it counts as nil.
+  defp attempt(fun, name, what) do
+    fun.()
+  rescue
+    e ->
+      require Logger
+      Logger.debug("[Lyn] a #{what} in <#{name}> that a state change could ask for failed: #{Exception.message(e)}")
+      nil
+  end
+
+  defp path_spec([]), do: :all
+  defp path_spec([:none]), do: %{}
+  defp path_spec([k | rest]), do: %{k => path_spec(rest)}
+
+  defp merge_spec(:all, _), do: :all
+  defp merge_spec(_, :all), do: :all
+  defp merge_spec(a, b), do: Map.merge(a, b, fn _, x, y -> merge_spec(x, y) end)
+
+  # The fields of a map that are read, whether its keys are strings or atoms
+  defp only(value, :all), do: value
+  defp only(%Lyn.Db.Model{} = rec, spec), do: only(Lyn.Db.Model.to_map(rec), spec)
+
+  defp only(list, %{"*" => spec}) when is_list(list), do: Enum.map(list, &only(&1, spec))
+  # (a map whose pairs are walked)
+  defp only(map, %{"*" => _}), do: map
+
+  defp only(map, spec) when is_map(map) and not is_struct(map) do
+    for {k, v} <- map, is_binary(k) or is_atom(k), sub = Map.get(spec, to_string(k)), into: %{}, do: {k, only(v, sub)}
+  end
+
+  defp only(value, _spec), do: value
+
+  # The browser has no tuples or ranges: it gets lists
+  defp browser_form(t) when is_tuple(t), do: t |> Tuple.to_list() |> browser_form()
+  defp browser_form(%Range{} = r), do: Enum.to_list(r)
+  defp browser_form(l) when is_list(l), do: Enum.map(l, &browser_form/1)
+  defp browser_form(m) when is_map(m) and not is_struct(m), do: Map.new(m, fn {k, v} -> {k, browser_form(v)} end)
+  defp browser_form(v), do: v
+
   def handler(ref, id, captures \\ %{}) do
     capture_map(ref, captures)
     ctx = get(ref)

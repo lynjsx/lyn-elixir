@@ -7,7 +7,8 @@ defmodule Lyn.Compiler.JsxAst do
               is_component: false,
               attributes: [],
               children: [],
-              offset: 0
+              offset: 0,
+              line: nil
   end
 
   defmodule Attribute do
@@ -34,7 +35,8 @@ defmodule Lyn.Compiler.JsxAst do
   end
 
   defmodule Expr do
-    defstruct code: "", offset: 0, nested_jsx: %{}
+    # ast: the parsed code (see FileCompiler); resolved: it is what the browser computes (see Lyn.Compiler.Flow)
+    defstruct code: "", offset: 0, nested_jsx: %{}, ast: nil, resolved: false
   end
 end
 
@@ -94,6 +96,11 @@ defmodule Lyn.Compiler.JsxParser do
       # Single-quoted charlist
       c == ?' ->
         end_pos = skip_quoted(src, pos + 1, len, ?')
+        scan_elixir(end_pos, :after_value, [binary_part(src, pos, end_pos - pos) | out], st)
+
+      # A character: ?a ?" ?\\n
+      c == ?? and pos + 1 < len ->
+        end_pos = skip_char(src, pos, len)
         scan_elixir(end_pos, :after_value, [binary_part(src, pos, end_pos - pos) | out], st)
 
       # Sigil ~r/.../ ~s(...) etc.
@@ -487,6 +494,18 @@ defmodule Lyn.Compiler.JsxParser do
         end_pos = skip_to_eol(src, pos, len)
         scan_brace(end_pos, depth, ctx, [binary_part(src, pos, end_pos - pos) | out], nested, st, src, len, file)
 
+      c == ?" and pos + 2 < len and binary_part(src, pos, 3) == "\"\"\"" ->
+        end_pos = skip_heredoc(src, pos + 3, len, "\"\"\"")
+        scan_brace(end_pos, depth, :after_value, [binary_part(src, pos, end_pos - pos) | out], nested, st, src, len, file)
+
+      c == ?? and pos + 1 < len ->
+        end_pos = skip_char(src, pos, len)
+        scan_brace(end_pos, depth, :after_value, [binary_part(src, pos, end_pos - pos) | out], nested, st, src, len, file)
+
+      c == ?~ and pos + 2 < len and is_alpha(:binary.at(src, pos + 1)) ->
+        end_pos = skip_sigil(src, pos, len)
+        scan_brace(end_pos, depth, :after_value, [binary_part(src, pos, end_pos - pos) | out], nested, st, src, len, file)
+
       c == ?" ->
         end_pos = skip_quoted(src, pos + 1, len, ?")
         scan_brace(end_pos, depth, :after_value, [binary_part(src, pos, end_pos - pos) | out], nested, st, src, len, file)
@@ -668,43 +687,74 @@ defmodule Lyn.Compiler.JsxParser do
 
     cond do
       c == ?" -> skip_balanced_braces(src, skip_quoted(src, pos + 1, len, ?"), len, d)
+      c == ?? -> skip_balanced_braces(src, skip_char(src, pos, len), len, d)
+      c == ?~ and pos + 2 < len and is_alpha(:binary.at(src, pos + 1)) -> skip_balanced_braces(src, skip_sigil(src, pos, len), len, d)
       c == ?{ -> skip_balanced_braces(src, pos + 1, len, d + 1)
       c == ?} -> skip_balanced_braces(src, pos + 1, len, d - 1)
       true -> skip_balanced_braces(src, pos + 1, len, d)
     end
   end
 
+  # ?a, or ?\\n
+  defp skip_char(src, pos, len) do
+    size = if :binary.at(src, pos + 1) == ?\\, do: 3, else: 2
+    min(pos + size, len)
+  end
+
   defp skip_sigil(src, pos, len) do
-    delim_pos = pos + 2
+    # (~HTML(...): a name in capitals can be longer)
+    delim_pos = scan_letters(src, pos + 1, len)
+    raw? = :binary.at(src, pos + 1) in ?A..?Z
 
-    if delim_pos >= len do
-      len
-    else
-      open = :binary.at(src, delim_pos)
+    cond do
+      delim_pos >= len ->
+        len
 
-      close =
-        case open do
-          ?( -> ?)
-          ?[ -> ?]
-          ?{ -> ?}
-          ?< -> ?>
-          other -> other
-        end
+      delim_pos + 2 < len and binary_part(src, delim_pos, 3) in ["\"\"\"", "'''"] ->
+        end_p = skip_heredoc(src, delim_pos + 3, len, binary_part(src, delim_pos, 3))
+        skip_sigil_mods(src, end_p, len)
 
-      end_p = skip_sigil_body(src, delim_pos + 1, len, close)
-      skip_sigil_mods(src, end_p, len)
+      true ->
+        open = :binary.at(src, delim_pos)
+
+        close =
+          case open do
+            ?( -> ?)
+            ?[ -> ?]
+            ?{ -> ?}
+            ?< -> ?>
+            other -> other
+          end
+
+        end_p = skip_sigil_body(src, delim_pos + 1, len, close, raw?)
+        skip_sigil_mods(src, end_p, len)
     end
   end
 
-  defp skip_sigil_body(_src, pos, len, _close) when pos >= len, do: len
+  defp scan_letters(src, pos, len) when pos < len do
+    if is_alpha(:binary.at(src, pos)), do: scan_letters(src, pos + 1, len), else: pos
+  end
 
-  defp skip_sigil_body(src, pos, len, close) do
+  defp scan_letters(_src, pos, _len), do: pos
+
+  defp skip_sigil_body(_src, pos, len, _close, _raw?) when pos >= len, do: len
+
+  defp skip_sigil_body(src, pos, len, close, raw?) do
     c = :binary.at(src, pos)
 
     cond do
-      c == ?\\ -> skip_sigil_body(src, pos + 2, len, close)
-      c == close -> pos + 1
-      true -> skip_sigil_body(src, pos + 1, len, close)
+      c == ?\\ ->
+        skip_sigil_body(src, pos + 2, len, close, raw?)
+
+      # An interpolation can have the closing delimiter in it
+      not raw? and c == ?# and pos + 1 < len and :binary.at(src, pos + 1) == ?{ ->
+        skip_sigil_body(src, skip_balanced_braces(src, pos + 2, len, 1), len, close, raw?)
+
+      c == close ->
+        pos + 1
+
+      true ->
+        skip_sigil_body(src, pos + 1, len, close, raw?)
     end
   end
 

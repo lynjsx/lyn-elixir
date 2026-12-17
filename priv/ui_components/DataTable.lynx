@@ -5,6 +5,7 @@ def DataTable(rows, columns, per_page \\ 15, title \\ "", search_placeholder \\ 
   page = state(1)
   selected = state([])
 
+  first_key = List.first(columns)["key"]
   needle = query |> String.trim() |> String.downcase()
   filtered = Enum.filter(rows, fn row ->
     needle == "" or Enum.any?(columns, fn c ->
@@ -13,7 +14,8 @@ def DataTable(rows, columns, per_page \\ 15, title \\ "", search_placeholder \\ 
     end)
   end)
 
-  sorted = if sort_col != "", do: Enum.sort_by(filtered, fn r -> to_string(r[sort_col] || "") end, sort_dir), else: filtered
+  # Numbers by their size, text without regard to capitals
+  sorted = if sort_col != "", do: Enum.sort_by(filtered, fn r -> if is_binary(r[sort_col]), do: String.downcase(r[sort_col]), else: r[sort_col] end, sort_dir), else: filtered
   total = Enum.count(sorted)
   last_page = max(1, div(total + per_page - 1, per_page))
   slice = Enum.slice(sorted, (page - 1) * per_page, per_page)
@@ -43,7 +45,7 @@ def DataTable(rows, columns, per_page \\ 15, title \\ "", search_placeholder \\ 
       </thead>
       <tbody>
         {Enum.map(slice, fn row ->
-          <tr key={row["id"] || row[hd(columns)["key"]]}>
+          <tr key={row["id"] || row[first_key]}>
             {Enum.map(columns, fn col ->
               <td key={col["key"]} style="padding:8px;border-bottom:1px solid #e2e8f0">{row[col["key"]]}</td>
             end)}

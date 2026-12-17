@@ -5,8 +5,9 @@ defmodule Lyn.HttpRoutingServerTest do
   alias Lyn.Http.{App, Cors, Pipeline, Request, Response, SecurityHeaders, Server}
   alias Lyn.Integration.Islands
   alias Lyn.Project
-  alias Lyn.Runtime.{ComponentRegistry, ServerRegistry}
+  alias Lyn.Runtime.{BrowserRuntime, ComponentRegistry, ServerRegistry}
   alias Lyn.State
+  alias Lyn.Testing.{AppTester, TestResponse}
 
   setup do
     State.reset_request_state()
@@ -24,6 +25,34 @@ defmodule Lyn.HttpRoutingServerTest do
     end)
 
     :ok
+  end
+
+  describe "Browser runtime files: versioned links and caching" do
+    test "pages link each part with ?v=<hash>, and only that address is kept for good" do
+      dir = Path.join(System.tmp_dir!(), "lyn_rt_#{System.unique_integer([:positive])}")
+      File.mkdir_p!(Path.join(dir, "ui/pages"))
+      on_exit(fn -> File.rm_rf!(dir) end)
+      File.write!(Path.join(dir, "lyn.json"), ~s({"sources": {"ui": "App.Ui"}, "cache": ".lyn-cache", "navigation": "spa"}))
+      File.write!(Path.join(dir, "ui/pages/index.lynx"), "def Index() do\n  <p>hi</p>\nend\n")
+
+      t = dir |> Project.from_dir() |> App.new() |> App.hot() |> AppTester.new()
+      v = BrowserRuntime.version()
+      body = AppTester.get(t, "/") |> TestResponse.body()
+      links = Regex.scan(~r/src="([^"]*lyn\.js[^"]*)"/, body) |> Enum.map(fn [_, u] -> String.replace(u, "&amp;", "&") end)
+      assert links == ["/_lyn/lyn.js?v=#{v}", "/_lyn/lyn.js?part=nav&v=#{v}", "/_lyn/lyn.js?part=hmr&v=#{v}"]
+
+      cache = fn uri ->
+        r = AppTester.get(t, uri)
+        assert TestResponse.status(r) == 200
+        TestResponse.header(r, "Cache-Control")
+      end
+
+      for link <- links do
+        assert cache.(link) == "public, max-age=31536000, immutable"
+        assert cache.(String.replace(link, v, "000000000000")) == "no-cache"
+        assert cache.(String.replace(link, ~r/[?&]v=.*/, "")) == "no-cache"
+      end
+    end
   end
 
   describe "Request & Response security hardening" do

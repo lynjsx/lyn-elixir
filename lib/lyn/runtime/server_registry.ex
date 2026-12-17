@@ -1,11 +1,14 @@
 defmodule Lyn.Runtime.ServerRegistry do
   @moduledoc """
   Direct Server Function (RPC) registry & `POST /_lyn/rpc` dispatcher (H-02, H-06, H-07, H-13, H-18, H-24).
+  Answers only for the functions the browser code of some `.lynx` file calls (`register_calls/3`); any other function it
+  knows is for the app's own code, endpoints and the admin console, and unknown to a caller from outside.
   Enforces POST, JSON Content-Type, `X-Lyn-Rpc: 1`, `Sec-Fetch-Site`, `Origin` vs `Host`,
   body limit (1 MiB), JSON depth 64, batch max 100, strict parameter type checking & coercion,
   no extra/unknown args, attribute guards, and microservice mesh delegation.
   """
 
+  alias Lyn.Admin.AdminPanel
   alias Lyn.Auth
   alias Lyn.Config.Env
   alias Lyn.Http.{Attributes, Request, Response}
@@ -15,6 +18,7 @@ defmodule Lyn.Runtime.ServerRegistry do
   alias Lyn.Validation.ValidationError
 
   @ns :server_registry
+  @calls :server_calls
   @header "x-lyn-rpc"
   @max_batch 100
   @default_max_body 1_048_576
@@ -38,6 +42,8 @@ defmodule Lyn.Runtime.ServerRegistry do
     key = String.downcase(fqn)
     stored = Map.put(entry, :fqn, fqn)
     State.put_global(@ns, {:fn, key}, stored)
+    # find/1 and find/2 have one name, and are two functions
+    State.put_global(@ns, {:fn_arity, key, length(Map.get(entry, :params) || [])}, stored)
 
     # Also index by Elixir module name (`Mod.NameLynx.fn_name`) for aliased cross-file RPC calls
     if mod = Map.get(entry, :module) do
@@ -59,6 +65,21 @@ defmodule Lyn.Runtime.ServerRegistry do
     :ok
   end
 
+  @doc "Forgets a function that `file` no longer has. One with the same name from another file stays."
+  def unregister(fqn, file) when is_binary(fqn) do
+    key = String.downcase(fqn)
+
+    case State.get_global(@ns, {:fn, key}) do
+      %{file: ^file} ->
+        State.delete_global(@ns, {:fn, key})
+        for {{:fn_alias, _} = alias_key, ^key} <- State.list_global(@ns), do: State.delete_global(@ns, alias_key)
+        :ok
+
+      _ ->
+        :ok
+    end
+  end
+
   def get(fqn) when is_binary(fqn) do
     key = String.downcase(fqn)
 
@@ -74,6 +95,54 @@ defmodule Lyn.Runtime.ServerRegistry do
     end
   end
 
+  @doc """
+  Says which server functions the browser code of a compiled file calls: `[{name, number of arguments}]`. It replaces
+  what the same file said before, so a function that lost its last caller is closed again.
+  """
+  def register_calls(module, file, calls) when is_atom(module) and is_list(calls) do
+    State.put_global(@calls, module, %{file: file, on_disk: File.regular?(file), calls: calls})
+    :ok
+  end
+
+  @doc "The files whose browser code calls a function."
+  def callers(entry) do
+    names = names_of(entry)
+    params = Map.get(entry, :params) || []
+    given = Enum.count(params, &(not Map.get(&1, :optional, false)))..length(params)
+
+    for {_, %{calls: calls} = from} <- State.list_global(@calls),
+        Enum.any?(calls, fn {name, n} -> name in names and n in given end),
+        # (a file that is gone calls nothing)
+        not from.on_disk or File.regular?(from.file),
+        do: from.file
+  end
+
+  # The names browser code has for a function: by its folder, and by its module where that is aliased
+  defp names_of(entry) do
+    module = entry |> Map.get(:module) |> to_string() |> String.replace_prefix("Elixir.", "")
+    [entry.fqn, "#{module}.#{Map.get(entry, :name)}"]
+  end
+
+  @doc "Whether a function can be called over RPC."
+  def callable?(entry), do: callers(entry) != []
+
+  # The function an RPC may run under this very name, or nil. The console's own calls between services may run any.
+  defp callable(fn_name, args) do
+    with %{} = last <- get(fn_name), true <- fn_name in names_of(last) do
+      key = String.downcase(last.fqn)
+      same_name = for {{:fn_arity, ^key, n}, entry} <- State.list_global(@ns), entry.fqn == last.fqn, do: {n, entry}
+      open = for {n, entry} <- Enum.sort(same_name), State.pget(:lyn_admin_granted, false) or callable?(entry), do: {n, entry}
+      count = if is_list(args), do: length(args), else: map_size(args)
+
+      case Enum.find(open, List.last(open), fn {n, _} -> n >= count end) do
+        {_, entry} -> entry
+        nil -> nil
+      end
+    else
+      _ -> nil
+    end
+  end
+
   def all do
     State.list_global(@ns)
     |> Enum.filter(fn {k, _} -> match?({:fn, _}, k) end)
@@ -82,6 +151,7 @@ defmodule Lyn.Runtime.ServerRegistry do
 
   def reset do
     State.clear_global(@ns)
+    State.clear_global(@calls)
     :ok
   end
 
@@ -141,6 +211,8 @@ defmodule Lyn.Runtime.ServerRegistry do
         {:ok, claims} ->
           if is_map(claims["user"]), do: Auth.set_propagated_user(claims["user"])
           if is_binary(claims["ip"]), do: Request.set_mesh_client_ip(claims["ip"])
+          # The caller checked the console's authorization, which only it can
+          if claims["console"] === true, do: State.pput(:lyn_admin_granted, true)
           :ok
 
         {:error, status, msg} ->
@@ -220,7 +292,7 @@ defmodule Lyn.Runtime.ServerRegistry do
         {:error, 400, "RPC 'args' must be a list or object", nil}
 
       true ->
-        case get(fn_name) do
+        case callable(fn_name, args) do
           nil ->
             {:error, 404, "Server function '#{fn_name}' not found", nil}
 
@@ -250,9 +322,10 @@ defmodule Lyn.Runtime.ServerRegistry do
     svc = Map.get(entry, :service)
 
     if is_binary(svc) and svc != "" and Code.ensure_loaded?(Mesh) and Mesh.should_forward?(svc) do
-      case Mesh.forward_rpc(svc, entry.fqn, args, req) do
-        {:ok, res} -> {:ok, res}
-        {:error, status, msg, data} -> {:error, status, msg, data}
+      case AdminPanel.check_call(entry, req) do
+        :ok -> Mesh.forward_rpc(svc, entry.fqn, args, req, console: AdminPanel.admin_only?(entry))
+        {:unauthenticated, _} -> {:error, 401, "Unauthenticated", nil}
+        {:forbidden, msg} -> {:error, 403, msg, nil}
       end
     else
       try do

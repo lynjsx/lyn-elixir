@@ -374,7 +374,7 @@ defmodule Lyn.Storage.S3Disk do
     auth = "AWS4-HMAC-SHA256 Credential=#{d.access_key}/#{scope}, SignedHeaders=#{signed_headers}, Signature=#{sig}"
 
     send_hdrs = Map.put(all_hdrs, "authorization", auth) |> Map.to_list()
-    Outbound.request(method, full_url, headers: send_hdrs, body: body, timeout: d.timeout, sender: d.http_sender)
+    Outbound.request(method, full_url, headers: send_hdrs, body: body, timeout: d.timeout, sender: d.http_sender, allow_hosts: [full_url])
   end
 
   defp compute_sigv4(secret, date_stamp, region, amz_date, scope, canon_req) do
@@ -465,7 +465,7 @@ defmodule Lyn.Storage do
 
     case State.get_global(@ns, {:disk, k}) do
       nil ->
-        d = LocalDisk.new(Path.join(File.cwd!(), "storage"))
+        d = LocalDisk.new(Lyn.Project.expand_path("storage"))
         register(k, d)
         d
 

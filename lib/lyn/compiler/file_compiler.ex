@@ -8,6 +8,7 @@ defmodule Lyn.Compiler.CompiledFile do
             js_code: "",
             components: [],
             server_functions: [],
+            calls: [],
             endpoints: [],
             pages: [],
             permissions: [],
@@ -23,7 +24,7 @@ defmodule Lyn.Compiler.FileCompiler do
      for static components and inline V3 source maps for dev mode.
   """
 
-  alias Lyn.Compiler.{ClientEmitter, CompiledFile, CompileError, JsxParser, SourceMap}
+  alias Lyn.Compiler.{ClientEmitter, CompiledFile, CompileError, Flow, JsxParser, SourceMap}
   alias Lyn.Compiler.JsxAst.{Attribute, Element, Expr, Text}
 
   @doc "Compiles `.lynx` source string and returns `%CompiledFile{}`."
@@ -34,6 +35,7 @@ defmodule Lyn.Compiler.FileCompiler do
 
     # 1. Extract all JSX trees into __LYN_JSX_N__ placeholders (preserving line numbers!)
     {template, jsx_nodes} = JsxParser.extract(source, file)
+    jsx_nodes = parse_jsx_code(jsx_nodes, source, file)
 
     # 2. Rewrite PascalCase component definitions (`def Name(...)` / `defcomponent Name(...)`)
     {rewritten, comp_names_set} = rewrite_component_defs(template)
@@ -57,6 +59,8 @@ defmodule Lyn.Compiler.FileCompiler do
     # 5. Collect top-level declarations (components + server functions + imports/aliases) with attributes
     {decls, preamble_asts} = collect_declarations(body_stmts, comp_names_set, actual_ns, file)
 
+    refuse_same_names(decls, actual_ns, namespace, file)
+
     comp_map =
       decls
       |> Enum.filter(&(&1.kind == :component))
@@ -69,11 +73,19 @@ defmodule Lyn.Compiler.FileCompiler do
 
     module_aliases = extract_module_aliases(preamble_asts)
 
+    # What a component of this file needs to know about the others, and about the file's functions
+    known = %{
+      components: decls |> Enum.filter(&(&1.kind == :component)) |> Map.new(&{&1.name, describe_component(&1)}),
+      functions: decls |> Enum.filter(&(&1.kind == :function)) |> Map.new(&{&1.name, if(&1.visibility == :def, do: :public, else: :private)})
+    }
+
     # 6. Compile each declaration
+    ClientEmitter.reset_server_calls()
+
     compiled_decls =
       Enum.map(decls, fn decl ->
         case decl.kind do
-          :component -> compile_component(decl, jsx_nodes, comp_map, server_fn_map, module_aliases, source, file)
+          :component -> compile_component(decl, jsx_nodes, comp_map, server_fn_map, module_aliases, known, source, file)
           :function -> compile_function(decl, jsx_nodes, comp_map, actual_mod)
         end
       end)
@@ -82,16 +94,18 @@ defmodule Lyn.Compiler.FileCompiler do
     functions = Enum.filter(compiled_decls, &(&1.kind == :function))
 
     # 7. Emit runnable Elixir module source
-    elixir_code = emit_elixir_module(actual_mod, actual_ns, file, preamble_asts, components, functions)
-
     js_code =
       components
       |> Enum.map(& &1.js)
       |> Enum.reject(&(&1 == ""))
       |> Enum.join("\n")
 
+    calls = browser_calls(js_code, components)
+    elixir_code = emit_elixir_module(actual_mod, actual_ns, file, preamble_asts, components, functions, calls)
+
     %CompiledFile{
       file: file,
+      calls: calls,
       module_name: actual_mod,
       namespace: actual_ns,
       elixir_code: elixir_code,
@@ -112,7 +126,32 @@ defmodule Lyn.Compiler.FileCompiler do
 
   def load_compiled!(%CompiledFile{elixir_code: code, file: file}) do
     Code.compiler_options(ignore_module_conflict: true)
-    modules = Code.compile_string(code, file)
+
+    # (Elixir says where an error is in what it logs, not in what it raises)
+    {result, diagnostics} =
+      Code.with_diagnostics([log: true], fn ->
+        try do
+          {:ok, Code.compile_string(code, file)}
+        rescue
+          e -> {:error, e, __STACKTRACE__}
+        end
+      end)
+
+    modules =
+      case result do
+        {:ok, modules} ->
+          modules
+
+        {:error, e, stack} ->
+          case Enum.find(diagnostics, &(&1.severity == :error)) do
+            nil ->
+              reraise e, stack
+
+            %{message: message, position: position} ->
+              line = if is_tuple(position), do: elem(position, 0), else: position
+              reraise %CompileError{message: message, file: file, line: line, column: 1, offset: 0}, stack
+          end
+      end
 
     Enum.each(modules, fn {mod, _bin} ->
       if function_exported?(mod, :__lyn_register__, 0) do
@@ -371,9 +410,9 @@ defmodule Lyn.Compiler.FileCompiler do
     clean_head = strip_param_types(decl.head_ast) |> Macro.to_string()
 
     elixir_fn = """
-      #{decl.visibility} #{clean_head} do
+      lyn_at_line(#{decl.line}, #{decl.visibility} #{clean_head} do
         #{body_code}
-      end
+      end)
     """
 
     meta = %{
@@ -409,29 +448,161 @@ defmodule Lyn.Compiler.FileCompiler do
   defp strip_one_param_type({:"::", _, [var, _type_ast]}), do: var
   defp strip_one_param_type(other), do: other
 
-  defp compile_component(decl, jsx_nodes, comp_map, server_fn_map, module_aliases, raw_source, file) do
-    stmts = block_to_list(decl.body)
-    {body_stmts, return_ast} = split_return(stmts)
-    param_names = Enum.map(decl.params, & &1.name) |> MapSet.new()
+  # A component, or a function the browser can call, is known by its folder and its name: two of them would be one, the
+  # one whose file was loaded last, for pages of both files
+  defp refuse_same_names(decls, ns, folder_ns, file) do
+    public = Enum.filter(decls, &(&1.kind == :component or &1.visibility == :def))
+    components = Enum.filter(public, &(&1.kind == :component))
 
-    # Analyze top-level reactivity declarations: state, context, live, call, local handlers, derived vars, reactive Page.*
-    analysis = analyze_component_body(body_stmts, param_names, server_fn_map, module_aliases, jsx_nodes)
+    for {name, [first, second | _]} <- Enum.group_by(components, & &1.name) do
+      raise CompileError, message: "<#{name}> is already defined in this file, at line #{first.line}", file: file, line: second.line
+    end
+
+    if File.regular?(file) do
+      others =
+        for other <- file |> Path.dirname() |> Path.join("*.lynx") |> Path.wildcard(),
+            Path.expand(other) != Path.expand(file),
+            {other_ns, names} = names_in(other),
+            (other_ns || folder_ns) == ns,
+            name <- names,
+            into: %{},
+            do: {name, other}
+
+      for decl <- public, other = others[decl.name] do
+        what = if decl.kind == :component, do: "<#{decl.name}>", else: "#{decl.name}()"
+        hint = if decl.kind == :component, do: "Give one of them another name", else: "Give one of them another name, or make it private with defp"
+
+        raise CompileError,
+          message: "#{what} is also defined in #{Path.basename(other)}. Names are shared by the files of a folder, so one would replace the other. #{hint}",
+          file: file,
+          line: decl.line
+      end
+    end
+
+    :ok
+  end
+
+  # The namespace a file gives itself, if any, and the names it defines for others
+  defp names_in(path) do
+    case File.read(path) do
+      {:ok, source} ->
+        ns =
+          case Regex.run(~r/^\s*defmodule\s+([A-Z][\w.]*)\s+do\b/m, source) do
+            [_, mod] -> mod |> String.split(".") |> Enum.drop(-1) |> Enum.join(".") |> then(&if(&1 == "", do: mod, else: &1))
+            nil -> nil
+          end
+
+        # (the definitions of the file itself: those inside a test's or a doc's string are further in)
+        indent = if ns, do: "[ \\t]*", else: ""
+        names = Regex.scan(Regex.compile!("^#{indent}(?:def|defcomponent)[ \\t]+([A-Za-z_]\\w*[?!]?)", "m"), source)
+        {ns, names |> Enum.map(&List.last/1) |> Enum.uniq()}
+
+      _ ->
+        {nil, []}
+    end
+  end
+
+  defp describe_component(decl) do
+    {_, stateful} =
+      Macro.prewalk(decl.body, false, fn
+        {hook, _, args} = node, _ when hook in [:state, :use_state, :context, :live, :call] and is_list(args) -> {node, true}
+        node, found -> {node, found}
+      end)
+
+    %{stateful: stateful, guarded: decl.attrs.permissions != [], params: decl.params, body: decl.body}
+  end
+
+  # The code in {...}, parsed once, at its own line
+  defp parse_jsx_code(nodes, source, file) do
+    Map.new(nodes, fn {id, el} -> {id, parse_element_code(el, source, file)} end)
+  end
+
+  defp parse_element_code(%Element{} = el, source, file) do
+    parse = fn %Expr{code: code, offset: offset} = e ->
+      {line, column} = CompileError.line_col(source, offset)
+      %{e | ast: parse_code!(code, line, column, file)}
+    end
+
+    attributes =
+      Enum.map(el.attributes, fn
+        %Attribute{kind: :expr, value: %Expr{} = e} = a -> %{a | value: parse.(e)}
+        a -> a
+      end)
+
+    children =
+      Enum.map(el.children, fn
+        %Element{} = c -> parse_element_code(c, source, file)
+        %Expr{} = e -> parse.(e)
+        c -> c
+      end)
+
+    %{el | attributes: attributes, children: children, line: source |> CompileError.line_col(el.offset) |> elem(0)}
+  end
+
+  defp parse_code!(code, line, column, file) do
+    opts = [file: file, line: line, column: column, columns: true, emit_warnings: false]
+    code = ClientEmitter.preprocess_js_arrows(code)
+
+    with {:error, _} <- Code.string_to_quoted(code, opts),
+         {:error, {meta, err, token}} <- code |> String.replace(~r/\/\*[\s\S]*?\*\//, " ") |> Code.string_to_quoted(opts) do
+      raise CompileError,
+        message: format_syntax_error(err, token),
+        file: file,
+        line: Keyword.get(meta, :line, line),
+        column: Keyword.get(meta, :column, column)
+    else
+      {:ok, ast} -> ast
+    end
+  end
+
+  defp compile_component(decl, jsx_nodes, comp_map, server_fn_map, module_aliases, known, raw_source, file) do
+    compile_component!(decl, jsx_nodes, comp_map, server_fn_map, module_aliases, known, raw_source, file)
+  rescue
+    # (from where no line is known)
+    e in CompileError ->
+      known_line = if e.line in [nil, 1] and e.file in [nil, "<eval>"], do: decl.line, else: e.line
+      reraise %{e | file: file, line: known_line}, __STACKTRACE__
+  end
+
+  defp compile_component!(decl, jsx_nodes, comp_map, server_fn_map, module_aliases, known, raw_source, file) do
+    {body_stmts, return_ast} = decl.body |> block_to_list() |> split_return()
+    param_names = Enum.map(decl.params, & &1.name)
+
+    Flow.start(
+      file: file,
+      component: decl.name,
+      line: decl.line,
+      jsx_nodes: jsx_nodes,
+      components: known.components,
+      functions: known.functions,
+      module_aliases: module_aliases,
+      emit: &emit_server_ast(&1, jsx_nodes, comp_map, nil)
+    )
+
+    body = Flow.body(body_stmts, param_names)
+    scope = body.scope
+
+    lives =
+      Enum.map(body.lives, fn %{var: var, args: args} ->
+        init_ast = List.last(args)
+        {rpc_fqn, rpc_args} = detect_live_rpc(init_ast, server_fn_map, module_aliases)
+        %{var: var, channel_ast: if(length(args) == 2, do: hd(args)), init_ast: init_ast, rpc_fqn: rpc_fqn, rpc_args: rpc_args}
+      end)
+
+    analysis = %{lives: lives, calls: body.calls, scope: scope}
 
     interactive? =
-      MapSet.size(analysis.states) > 0 or
-        map_size(analysis.contexts) > 0 or
-        length(analysis.lives) > 0 or
-        length(analysis.calls) > 0 or
-        has_jsx_events?(return_ast, jsx_nodes)
+      MapSet.size(body.states) > 0 or body.contexts != %{} or lives != [] or body.calls != [] or
+        Flow.events?(return_ast, scope)
 
     ClientEmitter.reset_render_flags()
 
     ce_env = %{
-      states: analysis.states,
-      derived: analysis.derived,
-      locals: MapSet.union(param_names, analysis.locals),
-      local_handlers: MapSet.new(Map.keys(analysis.local_handlers)),
-      calls: analysis.call_runs,
+      states: body.states,
+      derived: %{},
+      locals: MapSet.new(),
+      local_handlers: MapSet.new(),
+      calls: body.call_runs,
       server_fns: server_fn_map,
       module_aliases: module_aliases,
       pure_helpers: %{},
@@ -442,34 +613,40 @@ defmodule Lyn.Compiler.FileCompiler do
       inlining: MapSet.new()
     }
 
-    # Build server-side body lines + JS bindings
+    # A function written in the component runs in the browser; the server keeps it when its own code calls it
+    server_code = [return_ast | for({stmt, _} <- body.items, not match?({:=, _, [_, {:fn, _, _}]}, stmt), do: stmt)]
+    keep_fn? = &Flow.server_calls?(&1, server_code)
+
     {server_body_lines, js_code, debug_js} =
       if interactive? do
         # Compile return JSX into a reactive island with element indices, events, texts, attrs, blocks!
         {server_ret_code, bindings} =
           compile_interactive_return(return_ast, jsx_nodes, comp_map, analysis, ce_env)
 
-        # Reactive Page.* effects
+        # Page.title(), Page.head() and Page.redirect() that depend on state
         page_effects =
-          Enum.map(analysis.reactive_page, fn {kind, arg_ast} ->
-            "{kind: #{JSON.encode!(kind)}, fn: (s, p) => (#{ClientEmitter.emit_ast(arg_ast, ce_env)})}"
+          Enum.map(Flow.page(body.page, "_title"), fn {kind, value} ->
+            Flow.read(value)
+            "{kind: #{JSON.encode!(kind)}, fn: (s, p) => (#{ClientEmitter.emit_ast(value, ce_env)})}"
           end)
 
         # Compile call() entries
         calls_js =
-          Enum.map(analysis.calls, fn c ->
+          Enum.map(body.calls, fn c ->
             vars_js = JSON.encode!(c.slots)
             lazy_js = if c.lazy, do: "true", else: "false"
 
             target_part =
               if c.is_fn do
-                "fn: #{ClientEmitter.emit_handler(c.target_ast, ce_env)}"
+                "fn: #{browser_handler(c.target_ast, scope, 1, ce_env, returns: true)}"
               else
-                url_js = ClientEmitter.emit_ast(c.target_ast, ce_env)
-                method_js = if c.method, do: ", method: (s, p) => (#{ClientEmitter.emit_ast(c.method, ce_env)})", else: ""
-                headers_js = if c.headers_ast, do: ", headers: (s, p) => (#{ClientEmitter.emit_ast(c.headers_ast, ce_env)})", else: ""
-                body_js = if c.body_ast, do: ", body: (s, p) => (#{ClientEmitter.emit_ast(c.body_ast, ce_env)})", else: ""
-                "url: (s, p) => (#{url_js})#{method_js}#{headers_js}#{body_js}"
+                part = fn
+                  _, nil -> ""
+                  name, ast -> ", #{name}: (s, p) => (#{browser_value(ast, scope, 1, ce_env)})"
+                end
+
+                "url: (s, p) => (#{browser_value(c.target_ast, scope, 1, ce_env)})" <>
+                  part.("method", c.method) <> part.("headers", c.headers_ast) <> part.("body", c.body_ast)
               end
 
             "{vars: #{vars_js}, lazy: #{lazy_js}, #{target_part}}"
@@ -481,17 +658,15 @@ defmodule Lyn.Compiler.FileCompiler do
         def_parts = if bindings.attrs != [], do: def_parts ++ ["attrs: [#{Enum.join(bindings.attrs, ", ")}]"], else: def_parts
         def_parts = if bindings.blocks != [], do: def_parts ++ ["blocks: {#{Enum.join(bindings.blocks, ", ")}}"], else: def_parts
         def_parts = if bindings.handlers != [], do: def_parts ++ ["handlers: {#{Enum.join(bindings.handlers, ", ")}}"], else: def_parts
-        def_parts = if map_size(analysis.contexts) > 0, do: def_parts ++ ["context: #{JSON.encode!(analysis.contexts)}"], else: def_parts
-        def_parts = if analysis.lives != [], do: def_parts ++ ["live: true"], else: def_parts
+        def_parts = if body.contexts != %{}, do: def_parts ++ ["context: #{JSON.encode!(body.contexts)}"], else: def_parts
+        def_parts = if lives != [], do: def_parts ++ ["live: true"], else: def_parts
         def_parts = if page_effects != [], do: def_parts ++ ["page: [#{Enum.join(page_effects, ", ")}]"], else: def_parts
         def_parts = if calls_js != [], do: def_parts ++ ["calls: [#{Enum.join(calls_js, ", ")}]"], else: def_parts
         def_parts = if ClientEmitter.take_nav_used?(), do: def_parts ++ ["nav: true"], else: def_parts
 
-        # Hoist local helper closures so handlers can call them (e.g. `execute_move.(tid, col_id, 0)`)
+        # Hoist the component's own functions that handlers call (e.g. `execute_move.(tid, col_id, 0)`)
         hoisted_js =
-          analysis.local_handlers
-          |> Enum.sort_by(&elem(&1, 0))
-          |> Enum.map(fn {hname, fn_ast} ->
+          Enum.map(Flow.used_handlers(), fn {hname, fn_ast} ->
             {async?, params_js, body_js} = ClientEmitter.emit_hoisted_helper(fn_ast, ce_env)
             prefix = if async?, do: "async ", else: ""
             args_sig = if params_js == "", do: "s, p", else: "s, p, #{params_js}"
@@ -509,53 +684,42 @@ defmodule Lyn.Compiler.FileCompiler do
 
         dbg = SourceMap.debug_code(js, "#{Path.basename(file)}.#{decl.name}.js", raw_source, file)
 
-        # Emit server-side statements with state/context/live/call rewrites & local-handler stripping
-        read_paths = ClientEmitter.take_read_paths()
-        capture_names = MapSet.union(param_names, analysis.locals) |> MapSet.delete("children") |> MapSet.to_list()
+        # What the browser gets besides the state: each value under the conditions it is read in
+        sends = Flow.sends()
 
-        server_stmts =
-          emit_component_server_stmts(body_stmts, analysis, jsx_nodes, comp_map, server_fn_map)
+        send_line =
+          "Lyn.Runtime.ComponentContext.send_reads(lyn_pe, #{sends.nodes}, #{sends.decisions}, #{sends.reads})"
 
-        capture_line =
-          if capture_names != [] do
-            pairs = Enum.map_join(capture_names, ", ", fn n -> "#{JSON.encode!(n)} => #{n}" end)
-            "Lyn.Runtime.ComponentContext.capture_map(lyn_pe, %{#{pairs}})"
-          else
-            ""
-          end
-
-        send_only_line = "Lyn.Runtime.ComponentContext.send_only(lyn_pe, #{full_inspect(read_paths)})"
+        server_stmts = emit_component_server_stmts(body.items, analysis, jsx_nodes, comp_map, keep_fn?)
 
         # Silence unused-variable warnings for client-only state/call/param variables
         ignore_vars =
-          (MapSet.to_list(analysis.states) ++
-             Map.keys(analysis.call_runs) ++
-             Map.keys(analysis.derived) ++
-             MapSet.to_list(param_names))
+          (MapSet.to_list(body.states) ++
+             Map.keys(body.call_runs) ++
+             param_names ++
+             for({{:=, _, [pat, rhs]}, _} <- body.items, not match?({:fn, _, _}, rhs), n <- Flow.pattern_vars(pat), do: n) ++
+             for({_, copies} <- body.items, {_, key} <- copies, Flow.used?(key), do: Flow.server_name(key)) ++
+             for(n <- param_names, Flow.used?(n), do: Flow.server_name(n)))
           |> Enum.uniq()
           |> Enum.reject(&(&1 in ["", "_"] or String.starts_with?(&1, "_")))
 
-        ignore_line =
-          if ignore_vars != [] do
-            "_ = {#{Enum.join(ignore_vars, ", ")}}"
-          else
-            ""
-          end
+        ignore_line = if ignore_vars != [], do: "_ = {#{Enum.join(ignore_vars, ", ")}}", else: ""
 
         lines =
           [
             "Lyn.Runtime.ComponentContext.mark_interactive(lyn_pe)",
+            if(Flow.used?("_title"), do: "#{Flow.server_name("_title")} = Lyn.Page.current_title()", else: ""),
+            Enum.map_join(param_names, "\n    ", fn n -> if Flow.used?(n), do: "#{Flow.server_name(n)} = #{n}", else: "" end),
             server_stmts,
             ignore_line,
-            capture_line,
-            send_only_line,
+            send_line,
             server_ret_code
           ]
-          |> Enum.reject(&(&1 == ""))
+          |> Enum.reject(&(String.trim(&1) == ""))
 
         {lines, js, dbg}
       else
-        server_stmts = emit_component_server_stmts(body_stmts, analysis, jsx_nodes, comp_map, server_fn_map)
+        server_stmts = emit_component_server_stmts(body.items, analysis, jsx_nodes, comp_map, keep_fn?)
         server_ret = emit_server_ast(return_ast, jsx_nodes, comp_map, nil)
         lines = [server_stmts, server_ret] |> Enum.reject(&(&1 == ""))
         {lines, "", ""}
@@ -577,11 +741,11 @@ defmodule Lyn.Compiler.FileCompiler do
       end)
 
     elixir_fn = """
-      def __lyn_comp_#{decl.name}(lyn_props, lyn_children, lyn_pe) do
+      lyn_at_line(#{decl.line}, def __lyn_comp_#{decl.name}(lyn_props, lyn_children, lyn_pe) do
         _ = {lyn_props, lyn_children, lyn_pe}
         #{param_bindings}
         #{Enum.join(server_body_lines, "\n    ")}
-      end
+      end)
     """
 
     meta = %{
@@ -598,143 +762,22 @@ defmodule Lyn.Compiler.FileCompiler do
       line: decl.line
     }
 
-    %{kind: :component, elixir_fn: elixir_fn, js: js_code, debug_js: debug_js, meta: meta}
+    live_calls = for %{rpc_fqn: fqn, rpc_args: args} when is_binary(fqn) <- lives, do: {fqn, length(args)}
+    %{kind: :component, elixir_fn: elixir_fn, js: js_code, debug_js: debug_js, live_calls: live_calls, meta: meta}
   end
 
-  defp analyze_component_body(stmts, param_names, server_fn_map, module_aliases, _jsx_nodes) do
-    acc = %{
-      states: MapSet.new(),
-      contexts: %{},
-      lives: [],
-      calls: [],
-      call_runs: %{},
-      local_handlers: %{},
-      derived: %{},
-      locals: MapSet.new(),
-      reactive_page: [],
-      reactive_vars: MapSet.new()
-    }
-
-    Enum.reduce(stmts, acc, fn stmt, a ->
-      case stmt do
-        # `x = state(init)` / `x = use_state(init)`
-        {:=, _, [{var, _, nil}, {hook, _, [_init]}]} when is_atom(var) and hook in [:state, :use_state] ->
-          vn = Atom.to_string(var)
-          %{a | states: MapSet.put(a.states, vn), reactive_vars: MapSet.put(a.reactive_vars, vn)}
-
-        # `x = context("key", default)`
-        {:=, _, [{var, _, nil}, {:context, _, [key, _def]}]} when is_atom(var) and is_binary(key) ->
-          vn = Atom.to_string(var)
-
-          %{
-            a
-            | states: MapSet.put(a.states, vn),
-              contexts: Map.put(a.contexts, vn, key),
-              reactive_vars: MapSet.put(a.reactive_vars, vn)
-          }
-
-        # `x = live(init)` or `x = live("ch", init)`
-        {:=, _, [{var, _, nil}, {:live, _, live_args}]} when is_atom(var) and length(live_args) in [1, 2] ->
-          vn = Atom.to_string(var)
-          init_ast = List.last(live_args)
-          {rpc_fqn, rpc_args} = detect_live_rpc(init_ast, server_fn_map, module_aliases)
-          ch_ast = if length(live_args) == 2, do: hd(live_args), else: nil
-
-          %{
-            a
-            | states: MapSet.put(a.states, vn),
-              lives: a.lives ++ [%{var: vn, channel_ast: ch_ast, init_ast: init_ast, rpc_fqn: rpc_fqn, rpc_args: rpc_args}],
-              reactive_vars: MapSet.put(a.reactive_vars, vn)
-          }
-
-        # `{data, status, error, loading, run, progress} = call(target, opts)` or `[...] = call(...)`
-        {:=, _, [lhs, {:call, _, call_args}]} when is_list(call_args) and call_args != [] ->
-          slot_vars = extract_call_slots(lhs)
-          idx = length(a.calls)
-          target_ast = hd(call_args)
-          opts = if length(call_args) > 1 and is_list(Enum.at(call_args, 1)), do: Enum.at(call_args, 1), else: []
-          is_fn = match?({:fn, _, _}, target_ast)
-
-          slots =
-            %{
-              "data" => Enum.at(slot_vars, 0),
-              "status" => Enum.at(slot_vars, 1),
-              "error" => Enum.at(slot_vars, 2),
-              "loading" => Enum.at(slot_vars, 3),
-              "progress" => Enum.at(slot_vars, 5)
-            }
-            |> Enum.reject(fn {_, v} -> is_nil(v) or v == "_" end)
-            |> Map.new()
-
-          run_var = Enum.at(slot_vars, 4)
-
-          state_names = Map.values(slots) |> MapSet.new()
-
-          call_entry = %{
-            idx: idx,
-            slots: slots,
-            run_var: run_var,
-            target_ast: target_ast,
-            is_fn: is_fn,
-            initial_ast: Keyword.get(opts, :initial),
-            method: Keyword.get(opts, :method),
-            headers_ast: Keyword.get(opts, :headers),
-            body_ast: Keyword.get(opts, :body),
-            lazy: Keyword.get(opts, :lazy, false)
-          }
-
-          call_runs = if run_var && run_var != "_", do: Map.put(a.call_runs, run_var, idx), else: a.call_runs
-
-          %{
-            a
-            | states: MapSet.union(a.states, state_names),
-              reactive_vars: MapSet.union(a.reactive_vars, state_names),
-              calls: a.calls ++ [call_entry],
-              call_runs: call_runs
-          }
-
-        # Local handler `inc = fn -> ... end`
-        {:=, _, [{var, _, nil}, {:fn, _, _} = fn_ast]} when is_atom(var) ->
-          vn = Atom.to_string(var)
-          %{a | local_handlers: Map.put(a.local_handlers, vn, fn_ast)}
-
-        # Reactive Page.title / Page.head / Page.redirect
-        {{:., _, [{:__aliases__, _, mod_parts}, pfn]}, _, [arg | _]}
-        when mod_parts in [[:Page], [:Lyn, :Page]] and pfn in [:title, :head, :redirect] ->
-          if references_any?(arg, a.reactive_vars) do
-            %{a | reactive_page: a.reactive_page ++ [{Atom.to_string(pfn), arg}]}
-          else
-            a
-          end
-
-        # Derived state or server-captured local `x = expr`
-        {:=, _, [{var, _, nil}, rhs]} when is_atom(var) ->
-          vn = Atom.to_string(var)
-
-          cond do
-            vn == "_" or MapSet.member?(param_names, vn) ->
-              a
-
-            references_any?(rhs, a.reactive_vars) ->
-              %{a | derived: Map.put(a.derived, vn, rhs), reactive_vars: MapSet.put(a.reactive_vars, vn)}
-
-            true ->
-              %{a | locals: MapSet.put(a.locals, vn)}
-          end
-
-        _ ->
-          a
-      end
-    end)
+  # JavaScript for an expression the browser computes, read when `guard` holds
+  defp browser_value(ast, scope, guard, ce_env) do
+    v = Flow.value(ast, scope)
+    Flow.read(v, guard)
+    ClientEmitter.emit_ast(v, ce_env)
   end
 
-  defp extract_call_slots({:{}, _, list}), do: Enum.map(list, &slot_var_name/1)
-  defp extract_call_slots({a, b}), do: [slot_var_name(a), slot_var_name(b)]
-  defp extract_call_slots(list) when is_list(list), do: Enum.map(list, &slot_var_name/1)
-  defp extract_call_slots(single), do: [slot_var_name(single)]
-
-  defp slot_var_name({name, _, nil}) when is_atom(name), do: Atom.to_string(name)
-  defp slot_var_name(_), do: nil
+  defp browser_handler(ast, scope, guard, ce_env, opts \\ []) do
+    h = Flow.handler(ast, scope)
+    Flow.read_handler(h, guard)
+    ClientEmitter.emit_handler(h, ce_env, opts)
+  end
 
   defp detect_live_rpc({fn_atom, _, args}, server_fn_map, _module_aliases) when is_atom(fn_atom) and is_list(args) do
     fname = Atom.to_string(fn_atom)
@@ -777,9 +820,9 @@ defmodule Lyn.Compiler.FileCompiler do
     end)
   end
 
-  defp emit_component_server_stmts(stmts, analysis, jsx_nodes, comp_map, _server_fn_map) do
+  defp emit_component_server_stmts(items, analysis, jsx_nodes, comp_map, keep_fn?) do
     {lines, _call_i} =
-      Enum.map_reduce(stmts, 0, fn stmt, call_i ->
+      Enum.map_reduce(items, 0, fn {stmt, copies}, call_i ->
         case stmt do
           # `x = state(init)` -> `x = Lyn.Runtime.ComponentContext.state(lyn_pe, "x", init)`
           {:=, _, [{var, _, nil}, {hook, _, [init]}]} when is_atom(var) and hook in [:state, :use_state] ->
@@ -811,7 +854,7 @@ defmodule Lyn.Compiler.FileCompiler do
 
           # `{...} = call(...)`
           {:=, _, [lhs, {:call, _, _}]} ->
-            vars = extract_call_slots(lhs)
+            vars = Flow.call_slots(lhs)
             entry = Enum.at(analysis.calls, call_i) || hd(analysis.calls)
             init_code = if entry.initial_ast, do: emit_server_ast(entry.initial_ast, jsx_nodes, comp_map, nil), else: "nil"
 
@@ -824,12 +867,13 @@ defmodule Lyn.Compiler.FileCompiler do
 
           # Local handler `inc = fn -> ... end` -> blanked on server!
           {:=, _, [{var, _, nil}, {:fn, _, _}]} when is_atom(var) ->
-            vn = Atom.to_string(var)
-            code = if Map.has_key?(analysis.local_handlers, vn), do: "", else: emit_server_ast(stmt, jsx_nodes, comp_map, nil)
+            code = if keep_fn?.(Atom.to_string(var)), do: emit_server_ast(stmt, jsx_nodes, comp_map, nil), else: ""
             {code, call_i}
 
           other ->
-            {emit_server_ast(other, jsx_nodes, comp_map, nil), call_i}
+            # Later code may give the name another value: what the browser gets is the value it had here
+            kept = for {name, key} <- copies, Flow.used?(key), do: "#{Flow.server_name(key)} = #{name}"
+            {Enum.join([emit_server_ast(other, jsx_nodes, comp_map, nil) | kept], "\n    "), call_i}
         end
       end)
 
@@ -854,7 +898,10 @@ defmodule Lyn.Compiler.FileCompiler do
       jsx_nodes: jsx_nodes,
       comp_map: comp_map,
       analysis: analysis,
-      ce_env: ce_env
+      ce_env: ce_env,
+      scope: analysis.scope,
+      # when the code being read is on the page at all (see Flow)
+      guard: 1
     }
 
     {code, st2} = emit_interactive_ast(return_ast, st)
@@ -870,25 +917,76 @@ defmodule Lyn.Compiler.FileCompiler do
     {code, bindings}
   end
 
-  defp emit_interactive_ast({var_atom, _, nil}, st) when is_atom(var_atom) do
-    name = Atom.to_string(var_atom)
+  defp emit_interactive_ast(ast, st) do
+    cond do
+      el = Flow.jsx_of(ast) ->
+        emit_interactive_jsx(el, st)
 
-    if String.starts_with?(name, "__LYN_JSX_") and String.ends_with?(name, "__") do
-      id = name |> String.replace_prefix("__LYN_JSX_", "") |> String.replace_suffix("__", "") |> String.to_integer()
-      node = Map.fetch!(st.jsx_nodes, id)
-      emit_interactive_jsx(node, st)
-    else
-      {emit_server_ast({var_atom, [], nil}, st.jsx_nodes, st.comp_map, nil), st}
+      not Flow.browser?(ast, st.scope) ->
+        {emit_server_ast(ast, st.jsx_nodes, st.comp_map, nil), st}
+
+      choice = server_choice(ast, st.scope) ->
+        # Only the server decides: each branch is written as if it were there on its own, so components in it work
+        emit_server_choice(choice, st)
+
+      true ->
+        emit_binding(ast, st)
     end
   end
 
-  defp emit_interactive_ast(other_ast, st) do
-    # Return expression is conditional/dynamic (e.g., `if ok, do: <div/>, else: <span/>`) -> wrap whole return in reactive block!
-    bid = st.block_idx
-    js_block = ClientEmitter.emit_ast(other_ast, st.ce_env)
-    server_inner = emit_server_ast(other_ast, st.jsx_nodes, st.comp_map, :in_block)
-    st2 = %{st | block_idx: bid + 1, blocks: ["#{bid}: (s, p) => (#{js_block})" | st.blocks]}
-    {"Lyn.Runtime.ComponentContext.reactive_block(lyn_pe, #{bid}, #{server_inner})", st2}
+  # `if admin do ... else ... end` with a condition that reads no state: {test, then, else}
+  defp server_choice(ast, scope) do
+    case ast do
+      {:__block__, _, [one]} -> server_choice(one, scope)
+      {:if, _, [test, blocks]} when is_list(blocks) -> decided(test, blocks[:do], blocks[:else], scope)
+      {:unless, _, [test, blocks]} when is_list(blocks) -> decided(test, blocks[:else], blocks[:do], scope)
+      {op, _, [test, then]} when op in [:and, :&&] -> if Flow.markup?(then, scope), do: decided(test, then, nil, scope)
+      {:cond, m, [[do: [{:->, _, [[test], body]} | rest]]]} -> decided(test, body, if(rest != [], do: {:cond, m, [[do: rest]]}), scope)
+      _ -> nil
+    end
+  end
+
+  defp decided(test, then, otherwise, scope) do
+    {_, assigns?} =
+      Macro.prewalk(test, false, fn
+        {:=, _, _} = n, _ -> {n, true}
+        n, found -> {n, found}
+      end)
+
+    if not assigns? and not Flow.browser?(test, scope) and not Flow.markup?(test, scope), do: {test, then, otherwise}
+  end
+
+  defp emit_server_choice({test, then, otherwise}, st) do
+    condition = Flow.condition(test, st.scope)
+    {then_code, st2} = emit_interactive_ast(then, %{st | guard: Flow.both_hold(st.guard, condition)})
+    {else_code, st3} = emit_interactive_ast(otherwise, %{st2 | guard: Flow.fails(st.guard, condition)})
+    test_code = emit_server_ast(test, st.jsx_nodes, st.comp_map, nil)
+    {"(if #{test_code}, do: (#{then_code}), else: (#{else_code}))", %{st3 | guard: st.guard}}
+  end
+
+  # A place whose content the browser computes again: text, or a block when it can be markup
+  defp emit_binding(ast, st) do
+    js = browser_value(ast, st.scope, st.guard, st.ce_env)
+
+    if Flow.markup?(ast, st.scope) do
+      bid = st.block_idx
+      server_val = emit_server_ast(ast, st.jsx_nodes, st.comp_map, :in_block)
+      st2 = %{st | block_idx: bid + 1, blocks: ["#{bid}: (s, p) => (#{js})" | st.blocks]}
+      {"Lyn.Runtime.ComponentContext.reactive_block(lyn_pe, #{bid}, (#{server_val}))", st2}
+    else
+      tid = st.text_idx
+      server_val = emit_server_ast(ast, st.jsx_nodes, st.comp_map, nil)
+      st2 = %{st | text_idx: tid + 1, texts: ["#{tid}: (s, p) => (#{js})" | st.texts]}
+      {"Lyn.Runtime.ComponentContext.reactive_text(lyn_pe, #{tid}, (#{server_val}))", st2}
+    end
+  end
+
+  # What is inside permission="x" is on the page of those who have it
+  defp permitted(nil, st), do: st
+
+  defp permitted(%Attribute{kind: kind, value: v}, st) do
+    perm = if kind == :string, do: v, else: v.ast
+    %{st | guard: Flow.both_hold(st.guard, Flow.permission_condition(perm, st.scope))}
   end
 
   defp emit_interactive_jsx(%Element{is_fragment: true, children: children}, st) do
@@ -896,54 +994,30 @@ defmodule Lyn.Compiler.FileCompiler do
     {"Lyn.Runtime.Html.fragment([#{Enum.join(child_codes, ", ")}])", st2}
   end
 
-  defp emit_interactive_jsx(%Element{tag: tag, is_component: true, attributes: attrs, children: children}, st) do
-    fqn = Map.get(st.comp_map, tag, tag)
-    perm_attr = Enum.find(attrs, &(&1.name == "permission"))
+  defp emit_interactive_jsx(%Element{tag: tag, is_component: true, attributes: attrs, children: children} = el, st) do
+    stale = Enum.find(attrs, &(&1.kind == :expr and not Attribute.event_handler?(&1) and Flow.browser?(&1.value.ast, st.scope)))
 
-    {prop_pairs, st2} =
-      attrs
-      |> Enum.reject(&(&1.name in ["key", "permission"]))
-      |> Enum.map_reduce(st, fn attr, acc ->
-        case attr do
-          %Attribute{kind: :bool} ->
-            {"#{JSON.encode!(attr.name)} => true", acc}
-
-          %Attribute{kind: :string, value: s} ->
-            {"#{JSON.encode!(attr.name)} => #{inspect(s)}", acc}
-
-          %Attribute{kind: :expr, value: %Expr{code: c}} ->
-            if Attribute.event_handler?(attr) do
-              hid = acc.handler_idx
-              h_ast = resolve_handler_ast(c, acc.analysis)
-              h_js = ClientEmitter.emit_handler(h_ast, acc.ce_env)
-              acc2 = %{acc | handler_idx: hid + 1, handlers: ["#{hid}: #{h_js}" | acc.handlers]}
-              {"#{JSON.encode!(attr.name)} => Lyn.Runtime.ComponentContext.handler(lyn_pe, #{hid})", acc2}
-            else
-              code_s = emit_server_expr_code(c, acc.jsx_nodes, acc.comp_map, nil)
-              {"#{JSON.encode!(attr.name)} => #{code_s}", acc}
-            end
-        end
-      end)
-
-    {child_codes, st3} = Enum.map_reduce(children, st2, &emit_interactive_child/2)
-    children_arg = if child_codes == [], do: "nil", else: "[#{Enum.join(child_codes, ", ")}]"
-    render_call = "Lyn.Runtime.ComponentRegistry.render(#{JSON.encode!(fqn)}, %{#{Enum.join(prop_pairs, ", ")}}, #{children_arg})"
-
-    wrapped = wrap_server_permission(perm_attr, render_call, st3.jsx_nodes, st3.comp_map)
-    {wrapped, st3}
+    if stale do
+      emit_component_again(el, st)
+    else
+      emit_component_once(tag, attrs, children, st)
+    end
   end
+
 
   defp emit_interactive_jsx(%Element{tag: tag, is_component: false, attributes: attrs, children: children}, st) do
     perm_attr = Enum.find(attrs, &(&1.name == "permission"))
     non_perm_attrs = Enum.reject(attrs, &(&1.name == "permission"))
+    outer = st.guard
+    st = permitted(perm_attr, st)
 
     # Does this element have any events or reactive attributes?
     event_attrs = Enum.filter(non_perm_attrs, &Attribute.event_handler?/1)
 
     reactive_val_attrs =
       Enum.filter(non_perm_attrs, fn
-        %Attribute{kind: :expr, value: %Expr{code: c}} = a ->
-          not Attribute.event_handler?(a) and expr_is_reactive?(c, st.analysis)
+        %Attribute{kind: :expr, value: %Expr{ast: ast}} = a ->
+          not Attribute.event_handler?(a) and Flow.browser?(ast, st.scope)
 
         _ ->
           false
@@ -962,17 +1036,14 @@ defmodule Lyn.Compiler.FileCompiler do
     {forwarded_handlers, st3} =
       Enum.reduce(event_attrs, {[], st2}, fn attr, {fwd, acc} ->
         ev = Attribute.event_name(attr)
-        %Attribute{value: %Expr{code: c}} = attr
-        trimmed = String.trim(c)
+        %Attribute{value: %Expr{ast: ast}} = attr
 
         # Check if this is a forwarded handler prop (e.g., onClick={on_advance})
-        if Regex.match?(~r/^[a-z_][A-Za-z0-9_]*\z/, trimmed) and
-             not Map.has_key?(acc.analysis.local_handlers, trimmed) and
-             not Map.has_key?(acc.analysis.call_runs, trimmed) do
-          {fwd ++ [{trimmed, ev}], acc}
+        if fwd_name = Flow.prop_name(ast, acc.scope) do
+          {fwd ++ [{fwd_name, ev}], acc}
         else
-          h_ast = resolve_handler_ast(c, acc.analysis)
-          h_js = ClientEmitter.emit_handler(h_ast, acc.ce_env)
+          # (what onMount's function gives is run when the element goes)
+          h_js = browser_handler(ast, acc.scope, acc.guard, acc.ce_env, returns: ev == "mount")
           ev_entry = "{el: #{el_id}, event: #{JSON.encode!(ev)}, fn: #{h_js}}"
           {fwd, %{acc | events: [ev_entry | acc.events]}}
         end
@@ -980,7 +1051,7 @@ defmodule Lyn.Compiler.FileCompiler do
 
     st4 =
       Enum.reduce(reactive_val_attrs, st3, fn attr, acc ->
-        js_fn = ClientEmitter.emit_render_expr(attr.value.code, acc.ce_env)
+        js_fn = browser_value(attr.value.ast, acc.scope, acc.guard, acc.ce_env)
         a_entry = "{el: #{el_id}, attr: #{JSON.encode!(attr.name)}, fn: (s, p) => (#{js_fn})}"
         %{acc | attrs: [a_entry | acc.attrs]}
       end)
@@ -992,7 +1063,7 @@ defmodule Lyn.Compiler.FileCompiler do
       |> Enum.map(fn
         %Attribute{name: n, kind: :bool} -> "{#{JSON.encode!(n)}, true}"
         %Attribute{name: n, kind: :string, value: s} -> "{#{JSON.encode!(n)}, #{inspect(s)}}"
-        %Attribute{name: n, kind: :expr, value: %Expr{code: c}} -> "{#{JSON.encode!(n)}, #{emit_server_expr_code(c, st4.jsx_nodes, st4.comp_map, nil)}}"
+        %Attribute{name: n, kind: :expr, value: %Expr{ast: ast}} -> "{#{JSON.encode!(n)}, #{emit_server_ast(ast, st4.jsx_nodes, st4.comp_map, nil)}}"
       end)
 
     attr_tuples =
@@ -1015,128 +1086,70 @@ defmodule Lyn.Compiler.FileCompiler do
 
     # If permission attribute is dynamic or static on an interactive element, wrap in server permission check
     wrapped = wrap_server_permission(perm_attr, el_code, st5.jsx_nodes, st5.comp_map)
-    {wrapped, st5}
+    {wrapped, %{st5 | guard: outer}}
+  end
+
+  # A component whose props depend on state: the browser renders it again with them
+  defp emit_component_again(el, st) do
+    v = Flow.markup(el, st.scope)
+    Flow.read(v, st.guard)
+    bid = st.block_idx
+    server_val = emit_static_server_jsx(el, st.jsx_nodes, st.comp_map, :in_block)
+    block = "#{bid}: (s, p) => (#{ClientEmitter.emit_ast(v, st.ce_env)})"
+    {"Lyn.Runtime.ComponentContext.reactive_block(lyn_pe, #{bid}, (#{server_val}))", %{st | block_idx: bid + 1, blocks: [block | st.blocks]}}
+  end
+
+  defp emit_component_once(tag, attrs, children, st) do
+    fqn = Map.get(st.comp_map, tag, tag)
+    perm_attr = Enum.find(attrs, &(&1.name == "permission"))
+    outer = st.guard
+    st = permitted(perm_attr, st)
+
+    {prop_pairs, st2} =
+      attrs
+      |> Enum.reject(&(&1.name in ["key", "permission"]))
+      |> Enum.map_reduce(st, fn attr, acc ->
+        case attr do
+          %Attribute{kind: :bool} ->
+            {"#{JSON.encode!(attr.name)} => true", acc}
+
+          %Attribute{kind: :string, value: s} ->
+            {"#{JSON.encode!(attr.name)} => #{inspect(s)}", acc}
+
+          %Attribute{kind: :expr, value: %Expr{ast: ast}} ->
+            if Attribute.event_handler?(attr) do
+              hid = acc.handler_idx
+              h_js = browser_handler(ast, acc.scope, acc.guard, acc.ce_env)
+              acc2 = %{acc | handler_idx: hid + 1, handlers: ["#{hid}: #{h_js}" | acc.handlers]}
+              {"#{JSON.encode!(attr.name)} => Lyn.Runtime.ComponentContext.handler(lyn_pe, #{hid})", acc2}
+            else
+              code_s = emit_server_ast(ast, acc.jsx_nodes, acc.comp_map, nil)
+              {"#{JSON.encode!(attr.name)} => #{code_s}", acc}
+            end
+        end
+      end)
+
+    {child_codes, st3} = Enum.map_reduce(children, st2, &emit_interactive_child/2)
+    children_arg = if child_codes == [], do: "nil", else: "[#{Enum.join(child_codes, ", ")}]"
+    # A child with state of its own takes over the markup inside it: what this component's state changes there would be lost
+    kids = %Element{tag: "", is_fragment: true, children: children}
+    opts = if children != [] and Flow.live_markup?(kids, st.scope), do: ", live_children: true", else: ""
+    render_call = "Lyn.Runtime.ComponentRegistry.render(#{JSON.encode!(fqn)}, %{#{Enum.join(prop_pairs, ", ")}}, #{children_arg}#{opts})"
+
+    wrapped = wrap_server_permission(perm_attr, render_call, st3.jsx_nodes, st3.comp_map)
+    {wrapped, %{st3 | guard: outer}}
   end
 
   defp emit_interactive_child(%Text{value: v}, st), do: {full_inspect(v), st}
 
   defp emit_interactive_child(%Element{} = el, st), do: emit_interactive_jsx(el, st)
 
-  defp emit_interactive_child(%Expr{code: c, nested_jsx: nested}, st) do
-    has_nested_jsx = map_size(nested) > 0
-
-    nested_reactive? =
-      has_nested_jsx and
-        Enum.any?(Map.values(nested), &element_is_reactive?(&1, st.analysis, st.jsx_nodes))
-
-    reactive? = expr_is_reactive?(c, st.analysis) or nested_reactive?
-
-    cond do
-      reactive? and has_nested_jsx ->
-        bid = st.block_idx
-        js_expr = ClientEmitter.emit_render_expr(c, st.ce_env)
-        server_val = emit_server_expr_code(c, st.jsx_nodes, st.comp_map, :in_block)
-        st2 = %{st | block_idx: bid + 1, blocks: ["#{bid}: (s, p) => (#{js_expr})" | st.blocks]}
-        {"Lyn.Runtime.ComponentContext.reactive_block(lyn_pe, #{bid}, #{server_val})", st2}
-
-      reactive? ->
-        tid = st.text_idx
-        js_expr = ClientEmitter.emit_render_expr(c, st.ce_env)
-        server_val = emit_server_expr_code(c, st.jsx_nodes, st.comp_map, nil)
-        st2 = %{st | text_idx: tid + 1, texts: ["#{tid}: (s, p) => (#{js_expr})" | st.texts]}
-        {"Lyn.Runtime.ComponentContext.reactive_text(lyn_pe, #{tid}, #{server_val})", st2}
-
-      true ->
-        {emit_server_expr_code(c, st.jsx_nodes, st.comp_map, nil), st}
-    end
-  end
-
-  defp element_is_reactive?(%Element{attributes: attrs, children: children}, analysis, jsx_nodes) do
-    Enum.any?(attrs, fn
-      %Attribute{kind: :expr, value: %Expr{code: c}} = a ->
-        Attribute.event_handler?(a) or expr_is_reactive?(c, analysis)
-
-      _ ->
-        false
-    end) or
-      Enum.any?(children, fn
-        %Element{} = c ->
-          element_is_reactive?(c, analysis, jsx_nodes)
-
-        %Expr{code: c, nested_jsx: n} ->
-          expr_is_reactive?(c, analysis) or
-            Enum.any?(Map.values(n), &element_is_reactive?(&1, analysis, jsx_nodes))
-
-        _ ->
-          false
-      end)
-  end
-
-  defp resolve_handler_ast(code, analysis) do
-    trimmed = String.trim(code)
-
-    case Map.get(analysis.local_handlers, trimmed) do
-      nil -> ClientEmitter.parse_expr!(code)
-      fn_ast -> fn_ast
-    end
-  end
-
-  defp expr_is_reactive?(code, analysis) do
-    try do
-      ast = ClientEmitter.parse_expr!(code)
-      references_any?(ast, analysis.reactive_vars) or references_page_path?(ast)
-    rescue
-      _ -> false
-    end
-  end
-
-  defp has_jsx_events?(ast, jsx_nodes) do
-    found_ids =
-      ast
-      |> Macro.prewalk([], fn
-        {var, _, nil} = node, acc when is_atom(var) ->
-          s = Atom.to_string(var)
-
-          if String.starts_with?(s, "__LYN_JSX_") and String.ends_with?(s, "__") do
-            id = s |> String.replace_prefix("__LYN_JSX_", "") |> String.replace_suffix("__", "") |> String.to_integer()
-            {node, [id | acc]}
-          else
-            {node, acc}
-          end
-
-        node, acc ->
-          {node, acc}
-      end)
-      |> elem(1)
-
-    Enum.any?(found_ids, fn id ->
-      case Map.get(jsx_nodes, id) do
-        nil -> false
-        el -> element_has_events?(el, jsx_nodes)
-      end
-    end)
-  end
-
-  defp element_has_events?(%Element{attributes: attrs, children: children}, jsx_nodes) do
-    Enum.any?(attrs, &Attribute.event_handler?/1) or
-      Enum.any?(children, fn
-        %Element{} = c -> element_has_events?(c, jsx_nodes)
-        %Expr{nested_jsx: n} -> Enum.any?(Map.values(n), &element_has_events?(&1, jsx_nodes))
-        _ -> false
-      end)
-  end
+  defp emit_interactive_child(%Expr{ast: ast}, st), do: emit_interactive_ast(ast, st)
 
   # --- Server-side Elixir AST -> Elixir Code Emitter ---
 
-  defp emit_server_expr_code(code, jsx_nodes, comp_map, block_mode) do
-    case Code.string_to_quoted(ClientEmitter.preprocess_js_arrows(code)) do
-      {:ok, ast} -> emit_server_ast(ast, jsx_nodes, comp_map, block_mode)
-      {:error, _} -> "nil"
-    end
-  end
-
   defp emit_server_ast(ast, jsx_nodes, comp_map, block_mode) do
-    code = Macro.to_string(ast)
+    code = ast |> with_lines(nil) |> Macro.to_string()
 
     Regex.replace(~r/\b__LYN_JSX_(\d+)__\b/, code, fn _, id_str ->
       id = String.to_integer(id_str)
@@ -1144,6 +1157,65 @@ defmodule Lyn.Compiler.FileCompiler do
       emit_static_server_jsx(node, jsx_nodes, comp_map, block_mode)
     end)
   end
+
+  # The code the server runs is written out again from what was parsed, so its lines aren't those of the .lynx file.
+  # lyn_at_line(12, code) (Lyn.Runtime.Helpers) gives them back to Elixir, for its errors and stack traces: around
+  # statements, the bodies of branches and functions, and arguments on a line of their own.
+  defp with_lines(ast, cur) do
+    case ast do
+      {:__block__, m, stmts} when is_list(stmts) ->
+        {:__block__, m, Enum.map(stmts, &with_lines(&1, cur))}
+
+      {_, m, _} when is_list(m) ->
+        line = m[:line]
+        if line in [nil, cur], do: lines_inside(ast, cur), else: {:lyn_at_line, [], [line, lines_inside(ast, line)]}
+
+      _ ->
+        lines_inside(ast, cur)
+    end
+  end
+
+  defp lines_inside(ast, cur) do
+    go = &with_lines(&1, cur)
+
+    case ast do
+      {op, m, [left, right]} when op in [:=, :<-] -> {op, m, [left, go.(right)]}
+      {:->, m, [head, body]} -> {:->, m, [head, go.(body)]}
+      {:|>, m, [left, right]} -> {:|>, m, [go.(left), lines_inside(right, cur)]}
+      {:fn, m, clauses} -> {:fn, m, Enum.map(clauses, &lines_inside(&1, cur))}
+      {{:., _, [{:__aliases__, _, _}, _]} = f, m, args} -> {f, m, Enum.map(args, &argument_lines(&1, cur))}
+      {:%{}, m, [{:|, um, [base, updates]}]} -> {:%{}, m, [{:|, um, [go.(base), argument_lines(updates, cur)]}]}
+      {f, m, args} when f in [:%{}, :{}] -> {f, m, Enum.map(args, &argument_lines(&1, cur))}
+      {op, m, [a, b]} when op in [:+, :-, :*, :/, :<>, :++, :&&, :||, :and, :or, :==, :!=, :>, :<, :>=, :<=] -> {op, m, [go.(a), go.(b)]}
+      # if, case, cond, for, with, and macros of the app: only what is in their do ... end
+      {f, m, args} when is_atom(f) and is_list(args) and args != [] -> {f, m, List.update_at(args, -1, &body_lines(&1, cur))}
+      list when is_list(list) -> argument_lines(list, cur)
+      _ -> ast
+    end
+  end
+
+  defp argument_lines(arg, cur) do
+    case arg do
+      list when is_list(list) -> Enum.map(list, &argument_lines(&1, cur))
+      {:|, m, [head, tail]} -> {:|, m, [with_lines(head, cur), with_lines(tail, cur)]}
+      {k, v} -> {k, with_lines(v, cur)}
+      other -> with_lines(other, cur)
+    end
+  end
+
+  defp body_lines(blocks, cur) when is_list(blocks) and blocks != [] do
+    if Keyword.keyword?(blocks) and Keyword.has_key?(blocks, :do) do
+      Enum.map(blocks, fn
+        {k, [{:->, _, _} | _] = clauses} -> {k, Enum.map(clauses, &lines_inside(&1, cur))}
+        {k, body} when k in [:do, :else, :rescue, :after, :catch] -> {k, with_lines(body, cur)}
+        pair -> pair
+      end)
+    else
+      blocks
+    end
+  end
+
+  defp body_lines(other, _cur), do: other
 
   defp emit_static_server_jsx(%Element{is_fragment: true, children: children}, jsx_nodes, comp_map, block_mode) do
     kids = Enum.map_join(children, ", ", &emit_static_child(&1, jsx_nodes, comp_map, block_mode))
@@ -1160,11 +1232,11 @@ defmodule Lyn.Compiler.FileCompiler do
       |> Enum.map_join(", ", fn
         %Attribute{name: n, kind: :bool} -> "#{JSON.encode!(n)} => true"
         %Attribute{name: n, kind: :string, value: s} -> "#{JSON.encode!(n)} => #{inspect(s)}"
-        %Attribute{name: n, kind: :expr, value: %Expr{code: c}} ->
+        %Attribute{name: n, kind: :expr, value: %Expr{ast: c}} ->
           if Attribute.event_handler?(%Attribute{name: n}) do
             "#{JSON.encode!(n)} => nil"
           else
-            "#{JSON.encode!(n)} => #{emit_server_expr_code(c, jsx_nodes, comp_map, block_mode)}"
+            "#{JSON.encode!(n)} => #{emit_server_ast(c, jsx_nodes, comp_map, block_mode)}"
           end
       end)
 
@@ -1184,7 +1256,7 @@ defmodule Lyn.Compiler.FileCompiler do
       |> Enum.map_join(", ", fn
         %Attribute{name: n, kind: :bool} -> "{#{JSON.encode!(n)}, true}"
         %Attribute{name: n, kind: :string, value: s} -> "{#{JSON.encode!(n)}, #{inspect(s)}}"
-        %Attribute{name: n, kind: :expr, value: %Expr{code: c}} -> "{#{JSON.encode!(n)}, #{emit_server_expr_code(c, jsx_nodes, comp_map, block_mode)}}"
+        %Attribute{name: n, kind: :expr, value: %Expr{ast: c}} -> "{#{JSON.encode!(n)}, #{emit_server_ast(c, jsx_nodes, comp_map, block_mode)}}"
       end)
 
     kids = Enum.map_join(children, ", ", &emit_static_child(&1, jsx_nodes, comp_map, block_mode))
@@ -1194,7 +1266,7 @@ defmodule Lyn.Compiler.FileCompiler do
 
   defp emit_static_child(%Text{value: v}, _jsx_nodes, _comp_map, _bm), do: full_inspect(v)
   defp emit_static_child(%Element{} = el, jsx_nodes, comp_map, bm), do: emit_static_server_jsx(el, jsx_nodes, comp_map, bm)
-  defp emit_static_child(%Expr{code: c}, jsx_nodes, comp_map, bm), do: emit_server_expr_code(c, jsx_nodes, comp_map, bm)
+  defp emit_static_child(%Expr{ast: c}, jsx_nodes, comp_map, bm), do: emit_server_ast(c, jsx_nodes, comp_map, bm)
 
   defp wrap_server_permission(nil, code, _jsx_nodes, _comp_map), do: code
 
@@ -1202,13 +1274,29 @@ defmodule Lyn.Compiler.FileCompiler do
     "(if Lyn.Permissions.allowed?(#{inspect(perm)}), do: #{code}, else: Lyn.Runtime.RawHtml.new(\"\"))"
   end
 
-  defp wrap_server_permission(%Attribute{kind: :expr, value: %Expr{code: c}}, code, jsx_nodes, comp_map) do
-    pcode = emit_server_expr_code(c, jsx_nodes, comp_map, nil)
+  defp wrap_server_permission(%Attribute{kind: :expr, value: %Expr{ast: c}}, code, jsx_nodes, comp_map) do
+    pcode = emit_server_ast(c, jsx_nodes, comp_map, nil)
     "(if Lyn.Permissions.allowed?(#{pcode}), do: #{code}, else: Lyn.Runtime.RawHtml.new(\"\"))"
   end
 
-  defp emit_elixir_module(mod_name, _ns, _file, preambles, components, functions) do
-    preamble_code = Enum.map_join(preambles, "\n  ", &Macro.to_string/1)
+  # The server functions the emitted JavaScript calls, and those live() reads again. Only these are open to RPC, so they
+  # are read from the code itself. (In a string of the code, the quote after the parenthesis is escaped.)
+  defp browser_calls(js_code, components) do
+    in_code =
+      ~r/window\.__lyn\.(?:callServer|serverValue)\(("(?:[^"\\]|\\.)*")/
+      |> Regex.scan(js_code)
+      |> MapSet.new(fn [_, name] -> JSON.decode!(name) end)
+
+    called = Enum.filter(ClientEmitter.server_calls(), fn {name, _} -> name in in_code end)
+    (called ++ Enum.flat_map(components, & &1.live_calls)) |> Enum.uniq() |> Enum.sort()
+  end
+
+  defp emit_elixir_module(mod_name, _ns, file, preambles, components, functions, calls) do
+    preamble_code =
+      Enum.map_join(preambles, "\n  ", fn
+        {f, m, _} = ast when f != :alias and is_list(m) -> "lyn_at_line(#{m[:line] || 1}, #{Macro.to_string(ast)})"
+        ast -> Macro.to_string(ast)
+      end)
     comp_fns_code = Enum.map_join(components, "\n", & &1.elixir_fn)
     serv_fns_code = Enum.map_join(functions, "\n", & &1.elixir_fn)
 
@@ -1282,6 +1370,7 @@ defmodule Lyn.Compiler.FileCompiler do
       def __lyn_register__ do
         #{comp_regs}
         #{fn_regs}
+        Lyn.Runtime.ServerRegistry.register_calls(__MODULE__, #{full_inspect(file)}, #{full_inspect(calls)})
         :ok
       end
     end
@@ -1294,34 +1383,6 @@ defmodule Lyn.Compiler.FileCompiler do
 
   defp split_return([]), do: {[], nil}
   defp split_return(list), do: {Enum.drop(list, -1), List.last(list)}
-
-  defp references_any?(ast, var_set) do
-    if MapSet.size(var_set) == 0 do
-      false
-    else
-      ast
-      |> Macro.prewalk(false, fn
-        {var, _, nil} = node, found when is_atom(var) ->
-          {node, found or MapSet.member?(var_set, Atom.to_string(var))}
-
-        node, found ->
-          {node, found}
-      end)
-      |> elem(1)
-    end
-  end
-
-  defp references_page_path?(ast) do
-    ast
-    |> Macro.prewalk(false, fn
-      {{:., _, [{:__aliases__, _, parts}, :path]}, _, _} = node, found when parts in [[:Page], [:Lyn, :Page]] ->
-        {node, true or found}
-
-      node, found ->
-        {node, found}
-    end)
-    |> elem(1)
-  end
 
   defp eval_literal({:__aliases__, _, parts}), do: Module.concat(parts)
   defp eval_literal(lit) when is_binary(lit) or is_number(lit) or is_boolean(lit) or is_nil(lit) or is_atom(lit), do: lit

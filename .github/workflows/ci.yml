@@ -20,6 +20,8 @@ jobs:
         run: mix compile --warnings-as-errors
       - name: Run Elixir test suite
         run: mix test
+      - name: Click through the pages with conditions
+        run: node test/js/test_conditions.mjs
 
   browser-runtime:
     runs-on: ubuntu-latest
@@ -28,6 +30,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      # (the last test serves the Kanban example)
+      - uses: erlef/setup-beam@v1
+        with:
+          elixir-version: "1.18"
+          otp-version: "27"
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - run: mix compile
       - run: npm ci
       - run: npm run build
       - run: node test/js/test_browser_js_runtime.mjs

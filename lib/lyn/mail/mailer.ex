@@ -494,7 +494,6 @@ defmodule Lyn.Mail.Mailer do
   end
 
   def queue(%Message{} = msg, opts \\ []) do
-    ensure_queue_handler()
     msg = apply_default_from(msg)
     Queue.dispatch(@queue_handler, Message.to_map(msg), Keyword.put_new(opts, :queue, "mail"))
   end
@@ -519,13 +518,13 @@ defmodule Lyn.Mail.Mailer do
     :ok
   end
 
-  defp ensure_queue_handler do
-    Queue.register(@queue_handler, fn payload, job ->
-      Queue.Job.progress(job, 30, "Sending email")
-      id = send(Message.from_map(payload))
-      Queue.Job.progress(job, 100, "Delivered", %{"messageId" => id})
-      %{"messageId" => id}
-    end)
+  @doc false
+  # What every worker does with a job of `queue/2`, see Lyn.Queue
+  def deliver_queued(payload, job) do
+    Queue.Job.progress(job, 30, "Sending email")
+    id = send(Message.from_map(payload))
+    Queue.Job.progress(job, 100, "Delivered", %{"messageId" => id})
+    %{"messageId" => id}
   end
 
   defp apply_default_from(%Message{from: nil} = msg) do

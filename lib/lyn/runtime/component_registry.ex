@@ -27,6 +27,22 @@ defmodule Lyn.Runtime.ComponentRegistry do
     :ok
   end
 
+  @doc "Forgets a component that `file` no longer has. One with the same name from another file stays."
+  def unregister(fqn, file) when is_binary(fqn) do
+    key = String.downcase(fqn)
+
+    case State.get_global(@ns, {:comp, key}) do
+      %{file: ^file} ->
+        State.delete_global(@ns, {:comp, key})
+        short = fqn |> String.split(".") |> List.last() |> String.downcase()
+        shorts = State.get_global(@ns, :shorts, %{})
+        State.put_global(@ns, :shorts, Map.update(shorts, short, [], &List.delete(&1, key)))
+
+      _ ->
+        :ok
+    end
+  end
+
   def get(name) when is_binary(name) do
     key = String.downcase(name)
 
@@ -119,6 +135,7 @@ defmodule Lyn.Runtime.ComponentRegistry do
         ctx = ComponentContext.get(ctx_ref)
 
         if ctx.interactive do
+          if Keyword.get(opts, :live_children, false), do: refuse_live_children(entry)
           mark_used(entry.fqn)
         end
 
@@ -138,6 +155,13 @@ defmodule Lyn.Runtime.ComponentRegistry do
         ComponentContext.cleanup(ctx_ref)
       end
     end
+  end
+
+  # An island owns the markup inside it, so its parent's bindings and handlers there would never run
+  defp refuse_live_children(entry) do
+    raise RuntimeError,
+          "<#{entry.name}> has state or handlers of its own, so the markup given to it as children can't follow the state of " <>
+            "the component around it. Put that markup next to <#{entry.name}>, or give the state to a component inside it"
   end
 
   def used_components do

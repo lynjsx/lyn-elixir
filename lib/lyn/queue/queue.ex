@@ -71,6 +71,9 @@ defmodule Lyn.Queue do
   @progress_table "_lyn_job_progress"
   @max_payload_bytes 1_048_576
 
+  # Jobs of Lyn's own, which every worker knows. An app may register another handler for them.
+  @builtin_handlers %{"_lyn_mail_send" => &Lyn.Mail.Mailer.deliver_queued/2}
+
   def ensure_tables(connection \\ nil) do
     conn = connection || default_connection()
 
@@ -407,7 +410,7 @@ defmodule Lyn.Queue do
 
     try do
       handler =
-        Map.get(handlers, job.name) ||
+        Map.get(handlers, job.name) || Map.get(@builtin_handlers, job.name) ||
           raise RuntimeError, "No queue handler registered for job '#{job.name}'"
 
       res =

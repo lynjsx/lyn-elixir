@@ -56,6 +56,10 @@ defmodule Lyn.Http.Outbound do
   Sends an HTTP request without following redirects and with strict TLS verification.
   Returns `{:ok, %{status: int, headers: map, body: binary}}` or `{:error, reason}`.
   Supports injectable `:sender` callback for deterministic tests.
+
+  Addresses on this machine and in private networks are refused, so that a URL that a visitor gives can't reach them.
+  `allow_hosts: ["http://10.0.0.5:9000"]` lets through exactly these (scheme, host and port). Pass addresses from your
+  own configuration there, never one that came with a request.
   """
   def request(method, url, opts \\ []) when is_binary(url) do
     method_atom = normalize_method(method)
@@ -68,8 +72,6 @@ defmodule Lyn.Http.Outbound do
       raise ArgumentError, "Outgoing URL contains control characters"
     end
 
-    allow_private = Keyword.get(opts, :allow_private, false)
-
     cond do
       is_function(sender, 4) ->
         sender.(method_atom, url, headers, body)
@@ -78,7 +80,7 @@ defmodule Lyn.Http.Outbound do
         sender.(%{method: method_atom, url: url, headers: Map.new(headers), body: body})
 
       true ->
-        case validate_url(url, allow_private: allow_private) do
+        case validate_url(url, Keyword.take(opts, [:allow_private, :allow_hosts])) do
           {:error, reason} ->
             {:error, reason}
 
@@ -131,9 +133,8 @@ defmodule Lyn.Http.Outbound do
 
   @doc "H-29: SSRF URL validator refusing non-HTTP(S) schemes and private/loopback/metadata IPs unless `allow_private: true`."
   def validate_url(url, opts \\ []) when is_binary(url) do
-    allow_private = Keyword.get(opts, :allow_private, false)
     uri = URI.parse(url)
-    host = (uri.host || "") |> String.downcase() |> String.trim()
+    host = plain_host(uri)
 
     cond do
       uri.scheme not in ["http", "https"] ->
@@ -142,10 +143,17 @@ defmodule Lyn.Http.Outbound do
       host == "" ->
         {:error, :missing_host}
 
-      allow_private ->
+      Keyword.get(opts, :allow_private, false) ->
         :ok
 
-      host in ["localhost", "localhost.localdomain", "metadata.google.internal"] ->
+      host == "metadata.google.internal" or link_local?(host) ->
+        # Where clouds hand out credentials: nobody's service is there
+        {:error, {:private_host, host}}
+
+      origin(uri) in Enum.map(Keyword.get(opts, :allow_hosts, []), &origin(URI.parse(&1))) ->
+        :ok
+
+      host in ["localhost", "localhost.localdomain"] or String.ends_with?(host, ".localhost") ->
         {:error, {:private_host, host}}
 
       private_ip_host?(host) ->
@@ -156,20 +164,38 @@ defmodule Lyn.Http.Outbound do
     end
   end
 
-  defp private_ip_host?(host) do
-    clean = host |> String.trim_leading("[") |> String.trim_trailing("]")
+  defp plain_host(%URI{host: host}) do
+    (host || "") |> String.trim() |> String.downcase() |> String.trim_leading("[") |> String.trim_trailing("]") |> String.trim_trailing(".")
+  end
 
-    case :inet.parse_address(String.to_charlist(clean)) do
-      {:ok, {127, _, _, _}} -> true
-      {:ok, {10, _, _, _}} -> true
-      {:ok, {169, 254, _, _}} -> true
-      {:ok, {192, 168, _, _}} -> true
-      {:ok, {172, b, _, _}} when b in 16..31 -> true
-      {:ok, {0, _, _, _}} -> true
-      {:ok, {0, 0, 0, 0, 0, 0, 0, 1}} -> true
-      {:ok, {0, 0, 0, 0, 0, 0, 0, 0}} -> true
-      {:ok, {a, _, _, _, _, _, _, _}} when a >= 0xFC00 and a <= 0xFDFF -> true
-      {:ok, {a, _, _, _, _, _, _, _}} when a >= 0xFE80 and a <= 0xFEBF -> true
+  defp origin(uri), do: {uri.scheme, plain_host(uri), uri.port}
+
+  # An address as a tuple, whichever way it is written (127.1, 0x7f000001, ::ffff:127.0.0.1), or nil for a name
+  defp address(host) do
+    case :inet.parse_address(String.to_charlist(host)) do
+      {:ok, {0, 0, 0, 0, 0, 0xFFFF, high, low}} -> {div(high, 256), rem(high, 256), div(low, 256), rem(low, 256)}
+      {:ok, address} -> address
+      _ -> nil
+    end
+  end
+
+  defp link_local?(host) do
+    case address(host) do
+      {169, 254, _, _} -> true
+      {a, _, _, _, _, _, _, _} when a in 0xFE80..0xFEBF -> true
+      _ -> false
+    end
+  end
+
+  defp private_ip_host?(host) do
+    case address(host) do
+      nil -> false
+      {a, _, _, _} when a in [0, 10, 127] -> true
+      {192, 168, _, _} -> true
+      {172, b, _, _} when b in 16..31 -> true
+      {100, b, _, _} when b in 64..127 -> true
+      {0, 0, 0, 0, 0, 0, 0, last} when last in [0, 1] -> true
+      {a, _, _, _, _, _, _, _} when a in 0xFC00..0xFDFF -> true
       _ -> false
     end
   end

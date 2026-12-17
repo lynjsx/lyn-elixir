@@ -1,7 +1,7 @@
 defmodule Lyn.MixProject do
   use Mix.Project
 
-  @version "0.8.1"
+  @version "0.1.0"
 
   def project do
     [
@@ -10,6 +10,7 @@ defmodule Lyn.MixProject do
       elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
+      test_ignore_filters: [~r"^test/fixtures/"],
       compilers: [:lyn_sqlite] ++ Mix.compilers(),
       deps: deps(),
       aliases: aliases(),

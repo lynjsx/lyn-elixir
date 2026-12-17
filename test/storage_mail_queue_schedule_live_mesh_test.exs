@@ -190,6 +190,7 @@ defmodule Lyn.StorageMailQueueScheduleLiveMeshTest do
 
   describe "Live Realtime & ServiceAuth/Mesh" do
     test "H-19: Live denies channels by default, tracks auto table reads, supports Redis RESP2 & Mercure JWT" do
+      Db.connect("sqlite::memory:")
       refute Live.can_subscribe?("secret", nil)
       Live.channel("public", fn _ -> true end)
       assert Live.can_subscribe?("public", nil)

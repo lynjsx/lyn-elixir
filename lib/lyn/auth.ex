@@ -163,9 +163,12 @@ defmodule Lyn.Auth do
   end
 
   def logout do
+    # A token is only looked at when somebody asks for the user, which nobody may have done yet
+    _ = user()
+
     if jti = State.pget(:lyn_auth_stateless_jti) do
-      {id_val, exp} = jti
-      revoke_token(id_val, exp)
+      {id_val, exp, secret} = jti
+      revoke_token(id_val, exp, secret)
       State.pdelete(:lyn_auth_stateless_jti)
     end
 
@@ -192,6 +195,15 @@ defmodule Lyn.Auth do
       State.pput(:lyn_auth_propagated, strip_password(user))
     end
 
+    :ok
+  end
+
+  @doc "Makes `user` the one who is asking, until this request ends. Nothing is written to the session."
+  def act_as(user) when is_map(user) do
+    State.pdelete(:lyn_auth_propagated)
+    State.pput(:lyn_auth_user, strip_password(user))
+    State.pput(:lyn_auth_user_loaded, true)
+    if Code.ensure_loaded?(Lyn.Permissions), do: Lyn.Permissions.clear_cache()
     :ok
   end
 
@@ -260,8 +272,11 @@ defmodule Lyn.Auth do
     State.put_global(@ns, :gates, Map.put(gates, to_string(ability), callback))
   end
 
-  def can?(ability, args \\ []) do
-    case user() do
+  def can?(ability, args \\ []), do: user_can?(user(), ability, args)
+
+  @doc "Like `can?/2`, for a user who isn't the one signed in to this request."
+  def user_can?(user, ability, args \\ []) do
+    case user do
       nil ->
         false
 
@@ -419,7 +434,7 @@ defmodule Lyn.Auth do
 
             claims ->
               if jti = claims["jti"] do
-                State.pput(:lyn_auth_stateless_jti, {jti, claims["exp"] || System.system_time(:second) + 60})
+                State.pput(:lyn_auth_stateless_jti, {jti, claims["exp"] || System.system_time(:second) + 60, secret})
               end
 
               claims

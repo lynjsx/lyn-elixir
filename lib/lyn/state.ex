@@ -36,6 +36,8 @@ defmodule Lyn.State do
     :lyn_perm_cache,
     :lyn_mesh_hop,
     :lyn_mesh_client_ip,
+    :lyn_admin_panel,
+    :lyn_admin_granted,
     :lyn_z_stacks
   ]
 

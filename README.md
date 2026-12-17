@@ -1,78 +1,127 @@
-# Lyn Elixir (`lyn-elixir` · `.lynx`)
+# Lyn Elixir
 
-**Zero-dependency full-stack Elixir + JSX web framework** — a complete Elixir/BEAM port of [Lyn PHP (`phpeir`)](https://lynjsx.com/php) featuring `.lynx` reactive components, zero `async`/`await` direct server RPCs, realtime `live()` subscriptions (SQL/ETag/SSE/Redis/Mercure), durable background job queues with live progress, Cron scheduler, Local + AWS SigV4 S3/R2 storage, Mailer (SMTP STARTTLS/SMTPS, Resend/Postmark/Mailgun), OAuth 2.0 PKCE, ActiveRecord ORM, Granular RBAC Permission Objects, `--split` microservices with HMAC/Ed25519 + replay protection, built-in LSP 3.17 (`lynx lsp`), native BEAM SSE HMR, **Lyn Studio (`/_lyn/studio`)**, **Application Admin Console (`/_lyn/admin`)**, and all **7 standard showcase demo apps**.
-
-Requires **Elixir 1.18+ / OTP 27+** and system `libsqlite3` (zero Hex dependencies, zero Node.js required to run apps).
+A web framework for Elixir. You write pages, components and the server functions they call in `.lynx` files: Elixir with markup in it. The server sends finished HTML, and JavaScript only for the parts that react to the visitor.
 
 ```elixir
 # ui/pages/index.lynx
-@auth "member"
-@rate_limit max: 60, decay: 60
-def add_to_cart(sku :: string, qty :: integer) do
-  count = (Lyn.Auth.Session.get("cart_count", 0) || 0) + qty
-  Lyn.Auth.Session.put("cart_count", count)
-  count
+def list_notes() do
+  db("notes") |> Query.order_by("id", "DESC") |> Query.limit(50) |> Query.get()
 end
 
-def ProductCard(sku, name, price) do
-  qty = state(1)
-  in_cart = state(0)
-  total = qty * price
+@rate_limit max: 30, decay: 60
+def save_note(body :: string) do
+  clean = validate!(%{"body" => body}, %{"body" => "required|min:2|max:140"})
+  db("notes") |> Query.insert(clean)
+  true
+end
 
-  <article>
-    <h2>{name}</h2>
-    <p>{qty} × {number_format(price, 2)} = <b>{number_format(total, 2)}</b></p>
-    <button onClick={fn -> qty = max(1, qty - 1) end}>−</button>
-    <button onClick={fn -> qty = qty + 1 end}>+</button>
-    <button onClick={fn -> in_cart = add_to_cart(sku, qty) end}>Add to cart</button>
-    {if in_cart > 0, do: <p>{in_cart} in your cart</p>, else: nil}
-  </article>
+def Index() do
+  notes = live("notes", list_notes())
+  draft = state("")
+  error = state("")
+  Page.title("Notes (#{Enum.count(notes)})")
+
+  add = fn e ->
+    e.preventDefault()
+
+    try do
+      save_note(draft)
+      draft = ""
+      error = ""
+    rescue
+      e -> error = e.message
+    end
+  end
+
+  <main>
+    <form onSubmit={add}>
+      <input value={draft} onInput={fn e -> draft = e.target.value end} />
+      <button>Add</button>
+      <small>{error}</small>
+    </form>
+    <ul>
+      {Enum.map(notes, fn note -> <li key={note["id"]}>{note["body"]}</li> end)}
+    </ul>
+  </main>
 end
 ```
 
----
+- The list is in the HTML that arrives, so it is there at once and search engines see it.
+- `save_note` runs on the server. The handler calls it as an ordinary function, without a route or a `fetch`.
+- `live` updates the list for everyone who has the page open.
+- A page without state ships none of its own JavaScript.
+
+Version 0.1.0 is a preview: read [Limits](docs/limits.md) before you rely on it. Lyn also exists for [PHP, Rails, Python, Go and other languages](https://lynjsx.com).
 
 ## Quickstart
 
+You need Elixir 1.18 with Erlang/OTP 27, a C compiler, and the SQLite library. There are no Hex packages to fetch, and no Node.js.
+
 ```bash
-# Compile Elixir + native SQLite port driver
-mix compile
+git clone https://github.com/lynjsx/lyn-elixir
+cd lyn-elixir && mix compile
+export PATH="$PWD/bin:$PATH"
 
-# Run any standard showcase app with HMR, Studio (/_lyn/studio), and Admin Console (/_lyn/admin)
-./bin/lynx serve examples/kanban --port=8080
+cd .. && lynx new my-app && cd my-app
+lynx serve
+```
 
-# Scaffold a new project (presets: default, --minimal, --api, --saas)
-./bin/lynx new my-app --saas
+Open `http://127.0.0.1:8080`. [Getting Started](docs/getting-started.md) goes on from here, to production.
 
-# Static diagnostics & route table
-./bin/lynx check examples/kanban
-./bin/lynx list examples/kanban
+Or look at an example: `lynx serve examples/kanban`.
 
-# Run Elixir ExUnit test suite + JS browser runtime test suite
+| Example | Shows |
+| --- | --- |
+| `examples/kanban` | A board with drag and drop, uploads, jobs, permissions and an admin console |
+| `examples/roster` | Shifts for a hospital: filters, live updates, an export in the background |
+| `examples/coop` | A cooperative's accounts: forms, approvals, a JSON API |
+| `examples/forum` | Questions and answers, with search and moderation |
+| `examples/site` | A small shop with a shared cart, and a page without JavaScript of its own |
+| `examples/board` | Components made of components |
+| `examples/app.lynx` | One file |
+
+## What is in it
+
+| | |
+| --- | --- |
+| [Components](docs/components.md) | State, events, server functions, requests with progress, drag and drop |
+| [Pages](docs/pages.md) | Addresses from files, layouts, navigation without full page loads |
+| [Endpoints](docs/endpoints.md) | JSON, forms, webhooks, and validation |
+| [Database](docs/database.md) | SQLite, a query builder, models, migrations |
+| [Live data](docs/live.md) | Lists that update for everyone; Redis and Mercure for several servers |
+| [Jobs and schedules](docs/queue-and-schedule.md) | A queue in your database, with progress, and cron |
+| [Auth](docs/auth-and-middleware.md) | Sessions, tokens, OAuth, guards, middleware |
+| [Admin console](docs/admin.md) | `/_lyn/admin`: your functions as tables, charts and forms, with roles and Permission Objects |
+| [Uploads](docs/uploads-and-storage.md) and [mail](docs/mail.md) | Local disks and S3; SMTP, Resend, Postmark, Mailgun |
+| [Studio](docs/studio.md) | `/_lyn/studio`: routes, queries, database and requests while you work |
+| [Hot reloading](docs/hot-reloading.md) | Changes show at once, and the page keeps its state |
+| [Testing](docs/testing.md) | Requests, uploads, mail and jobs without a network |
+
+It all works with Elixir's and Erlang's own libraries.
+
+## Documentation
+
+Start: [Getting Started](docs/getting-started.md) · [Snippets](docs/snippets.md) · [Command Line](docs/cli.md)
+
+Pages: [Components](docs/components.md) · [Pages](docs/pages.md) · [Shared State](docs/context.md) · [Elixir in the Browser](docs/browser-stdlib.md) · [Ready-Made Components](docs/ui-components.md)
+
+Server: [Endpoints](docs/endpoints.md) · [Database](docs/database.md) · [Caching](docs/cache.md) · [Uploads and Storage](docs/uploads-and-storage.md) · [Mail](docs/mail.md) · [Auth and Middleware](docs/auth-and-middleware.md) · [Admin and Permissions](docs/admin.md)
+
+Background: [Live Data](docs/live.md) · [Jobs and Schedules](docs/queue-and-schedule.md) · [Microservices](docs/microservices.md) · [Phoenix and Plug](docs/phoenix-and-plug.md)
+
+Tools: [Hot Reloading](docs/hot-reloading.md) · [Studio](docs/studio.md) · [Editors](docs/editors.md) · [Testing](docs/testing.md)
+
+Before you go online: [Security](docs/security.md) · [Limits](docs/limits.md)
+
+For AI assistants there is [llms.txt](llms.txt).
+
+## Work on Lyn itself
+
+```bash
 mix test
 node test/js/test_browser_js_runtime.mjs
 ```
 
----
+`test/docs_test.exs` compiles the code in the guides and checks their links.
 
-## Highlights & Parity with Lyn PHP (`phpeir`)
-
-- **`.lynx` JSX-in-Elixir Compiler**: Extracts JSX cleanly while parsing Elixir with `Code.string_to_quoted`, compiles components & server functions to native BEAM bytecode, compiles reactive state/derived expressions/Elixir pipes (`|>`)/`"#{...}"` interpolation/event handlers to minimal tree-shaken JS (`runtime/dist/elixir.json`), emits **0 bytes of component JS** on static pages, and builds inline V3 VLQ source maps in dev mode.
-- **Full Common Hardening Baseline (H-01 to H-35)**: Default `SecurityHeaders` (CSP, COOP, XFO, nosniff, Referrer-Policy, HTTPS HSTS), strict CSRF/Origin/`Sec-Fetch-Site` enforcement on RPC/endpoints/Studio/Admin, loopback + DNS-rebinding guards on Studio/HMR, fail-closed production Admin, 32-byte production secret checks, PBKDF2-HMAC-SHA256 (600,000 iterations) with timing-safe dummy verification and rehash-on-login, bounded rate limiting, single-use replay-protected `ServiceAuth` (HMAC & Ed25519), H-25 URL/`srcset`/`srcdoc`/`on*` sanitization, H-26 prototype-pollution guards, H-27 embedded JSON escaping, H-28 SMTP smuggling + mandatory STARTTLS + cert verification, H-29 magic-byte upload sniffing & filename sanitization, H-30 symlink-contained storage & `0600`/`0700` files, and H-31 no-redirect TLS-verified outbound HTTP.
-- **Lyn Studio (`/_lyn/studio`)**: Dark & light developer dashboard with 7 tabs (Overview + masked `.env`, Routes/RPC/Services/Playground, Account Impersonation + Middleware Audit Matrix, Database Browser + SQL Runner + Migrations + Queue Monitor, UI Kit + Online Explorer + CRUD Generator + Export/Install, Request & SQL Profiler, Diagnostics).
-- **Application Admin Console (`/_lyn/admin`)**: Auto-discovers `@admin` endpoints/RPCs and `Lyn.Admin.register/3` handlers into grouped tabs with all **9 typed renderers** (`stats`, `table`, `chart`, `log`, `detail`, `form`, `import` CSV with RFC-4180 preview & template download, `action`, `custom`), built-in rate-limited login + Localhost Dev Quick Admin Sign-In, contextual Tab Docs, fixed 9-guide Documentation dock, and full **Granular RBAC** (`#rbac/roles`, `#rbac/groups`, `#rbac/permissions`, `#rbac/inspect`).
-- **Native BEAM HTTP + SSE Server & Plug/Islands Integration**: Zero-dep concurrent `:gen_tcp` server with native push SSE for `/_lyn/hmr` and `/_lyn/live?stream=1`, plus `Lyn.Integration.Plug` & `Lyn.Integration.Islands`.
-
----
-
-## Standard Demo Applications (`examples/`)
-
-- `examples/kanban` — **SprintFlow**: Flagship HTML5 DnD Kanban board, WIP alerts, `call()` multipart uploads (`$progress`), durable Queue auto-balancer, queued Mailer digest, Cron schedule, Granular RBAC Roles/Groups/Permission Objects, and full `/_lyn/admin` (4 groups + CSV Import).
-- `examples/roster` — **ShiftGrid**: Hospital shift roster, department/overtime filters, live updates, durable Queue payroll export, dark/light context, and `z_index_next(:modal)` modal.
-- `examples/coop` — **BayaniCoop**: Cooperative balances, interactive loan calculator, officer approvals, and REST v1 API.
-- `examples/forum` — **LynForum**: SQLite Q&A discussions, upvotes, search, and JSON API.
-- `examples/site` — **Leaf & Elixir Tea House**: Multi-page SPA with shared `context("cart")` & `context("theme")` and a 0-byte-JS static About page.
-- `examples/board` — **Minimal Sprint Board**: Composable `<Avatar>`, `<Pill>`, `<TaskCard>` board.
-- `examples/app.lynx` — Single-file starter showcase.
-
-MIT Licensed.
+MIT licensed. Report security problems as [SECURITY.md](SECURITY.md) says.

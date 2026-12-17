@@ -4,12 +4,14 @@ defmodule Lyn.Routing.Pages do
   hierarchical `<lyn-slot>` layouts, `Page` metadata, `<meta name="lyn-*">`, and zero-JS static pages.
   """
 
+  alias Lyn.Auth
   alias Lyn.Http.{Attributes, Request, Response}
   alias Lyn.Page
   alias Lyn.Permissions
   alias Lyn.Project
   alias Lyn.Routing.{NotFound, Redirect, RouteTable}
-  alias Lyn.Runtime.{BrowserRuntime, ComponentRegistry, Html}
+  alias Lyn.Runtime.{BrowserRuntime, ComponentRegistry, Html, RpcError}
+  alias Lyn.Validation.ValidationError
 
   defstruct project: nil,
             rpc_path: "/_lyn/rpc",
@@ -60,6 +62,11 @@ defmodule Lyn.Routing.Pages do
   end
 
   defp dispatch_page(pages, routes, req) do
+    # In development a file with a mistake in it shows, also when pages could go on with its last version
+    if pages.hmr_url != nil do
+      with [error | _] <- Project.broken_files(pages.project), do: raise(error)
+    end
+
     case RouteTable.match_page(routes, req.path) do
       {route, path_params} ->
         query_props = bind_query_props(route.component.params, path_params, req.query)
@@ -67,14 +74,6 @@ defmodule Lyn.Routing.Pages do
         render_with_layouts(pages, routes, route.component, route.layouts, props, req, 200, false)
 
       nil ->
-        # In dev mode, surface broken compile files if page didn't match
-        if pages.hmr_url != nil do
-          case Project.broken_files(pages.project) do
-            [err | _] -> raise err
-            [] -> :ok
-          end
-        end
-
         render_not_found(pages, routes, req)
     end
   end
@@ -129,14 +128,26 @@ defmodule Lyn.Routing.Pages do
 
         _ in NotFound ->
           _ = Page.finish()
+          not_found(pages, routes, req, is_404?)
 
-          if is_404? do
-            Response.text("404 Not Found", 404)
-          else
-            render_not_found(pages, routes, req)
-          end
+        # An error meant for the visitor, as find_or_fail!, authorize! and validate! raise it
+        e in [RpcError, ValidationError] ->
+          _ = Page.finish()
+          visitor_error(e, pages, routes, req, is_404?)
       end
     end)
+  end
+
+  defp not_found(_pages, _routes, _req, true), do: Response.text("404 Not Found", 404)
+  defp not_found(pages, routes, req, false), do: render_not_found(pages, routes, req)
+
+  defp visitor_error(e, pages, routes, req, is_404?) do
+    cond do
+      Request.expects_json?(req) -> Response.json(%{"error" => e.message}, e.status)
+      e.status == 404 -> not_found(pages, routes, req, is_404?)
+      e.status == 401 and canonical_path(Request.path_of(Auth.login_redirect())) != req.path -> Response.redirect(Auth.login_redirect(), 302)
+      true -> Response.text(e.message, e.status)
+    end
   end
 
   defp run_wrapped([], _req, _props, leaf), do: leaf.()

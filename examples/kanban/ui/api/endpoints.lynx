@@ -8,6 +8,7 @@ defmodule Kanban.Ui.Api.Endpoints do
          type: "stats",
          title: "Workspace Health",
          description: "Live database record counts and queue depth",
+         public: true,
          order: 1
   @route "/api/health"
   def health do
@@ -27,6 +28,7 @@ defmodule Kanban.Ui.Api.Endpoints do
          type: "stats",
          title: "Project Metrics & WIP",
          description: "Story-point completion, overdue counts, and per-column WIP status",
+         public: true,
          order: 2,
          fields: %{"project" => %{"type" => "select", "label" => "Project", "options" => ["SFL", "API", "MOB"]}}
   @route "/api/projects/metrics"
