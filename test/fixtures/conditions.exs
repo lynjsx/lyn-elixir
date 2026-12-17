@@ -61,6 +61,7 @@ defmodule Lyn.Fixtures.Conditions do
       {"md_list", "rows = for i <- Enum.take([1, 2, 3], n), do: <li key={i}>{i}</li>", "rows"},
       {"md_button", "reset = <button id=\"x\" onClick={fn -> n = 0 end}>{n}</button>", "reset"},
       {"md_component", "", ~S'if n > 0, do: <Tag text={"t#{n}"} />, else: <Tag text="none" />'},
+      {"md_component_rows", "rows = state([%{\"id\" => 1, \"t\" => \"a\"}, %{\"id\" => 2, \"t\" => \"b\"}])", "Enum.map(Enum.take(rows, n), fn r -> <Tag key={r[\"id\"]} text={r[\"t\"]}><i>{n}</i></Tag> end)"},
       {"md_component_prop", "", ~S'<Tag text={if n > 1, do: "many", else: "few"}><i>{n}</i></Tag>'},
       {"md_return_if", "if n > 1 do\n  <main>#{@buttons}<b id=\"out\">many {n}</b></main>\nelse\n  <section>#{@buttons}<i id=\"out\">few</i></section>\nend"},
       {"md_return_cond", "cond do\n  n > 2 -> <main>#{@buttons}<b>many</b></main>\n  n > 0 -> <main>#{@buttons}<i>some</i></main>\n  true -> <main>#{@buttons}zero</main>\nend"},

@@ -185,6 +185,7 @@ defmodule Lyn.ConditionsTest do
     defp error(body) do
       src = """
       defp hidden(x), do: x
+      def ask(x), do: x
 
       def Own(v) do
         h = state(v)
@@ -197,7 +198,7 @@ defmodule Lyn.ConditionsTest do
 
       e = assert_raise CompileError, fn -> FileCompiler.compile_source(src <> body <> "\nend\n", file: "broken.lynx") end
       assert e.file == "broken.lynx"
-      {e.line - 9, e.message}
+      {e.line - 10, e.message}
     end
 
     test "changing state in the body" do
@@ -233,6 +234,14 @@ defmodule Lyn.ConditionsTest do
       assert {2, "hidden() is private (defp)" <> _} = error("  <p>\n    {hidden(n)}\n  </p>")
       assert {2, "The browser can't run nothing/1" <> _} = error("  <p>\n    {nothing(n)}\n  </p>")
       assert {1, "The browser can't run try" <> _} = error("  v = try do\n    n\n  rescue\n    _ -> 0\n  end\n  <p>{v}</p>")
+    end
+
+    test "functions of the standard library the browser doesn't have, in markup and in handlers" do
+      assert {2, "The browser can't run Enum.zip/2" <> _} = error("  <p>\n    {Enum.join(Enum.zip([n], [1]), \"\")}\n  </p>")
+      assert {2, "The browser can't run Map.fetch!/2" <> _} = error("  <p>\n    {Map.fetch!(%{1 => 2}, n)}\n  </p>")
+      assert {2, "The browser can't run List.keyfind/3" <> _} = error("  <button onClick={fn ->\n    n = List.keyfind([{1, 2}], n, 0) end}>x</button>")
+      assert {1, "The browser can't run a for with into:" <> _} = error("  m = for i <- [n], into: %{}, do: {i, i}\n  <p>{m[0]}</p>")
+      assert {3, "A function given to Enum.filter in the browser can't wait for the server" <> _} = error("  <button\n    onClick={fn ->\n      n = Enum.filter([1], fn v -> ask(v) end) end}>x</button>")
     end
 
     test "the page's status, and a title set in a loop" do
