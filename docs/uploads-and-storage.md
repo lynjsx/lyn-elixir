@@ -88,7 +88,7 @@ To send fields along from the browser, make the form yourself: `form = FormData.
 
 ## Storage
 
-`Storage` keeps files on a disk. Without any setup that is the folder `storage/` where you started Lyn. Name your disks in the bootstrap file:
+`Storage` keeps files on a disk. Without any setup that is the folder `storage/` of your app. Name your disks in the bootstrap file:
 
 ```elixir
 alias Lyn.Storage.{LocalDisk, S3Disk}

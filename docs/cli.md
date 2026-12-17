@@ -7,8 +7,6 @@ lynx serve                 # the app in this folder
 lynx serve examples/site   # another one
 ```
 
-Run commands inside the app's folder when the app has relative paths in its settings: they count from where you are.
-
 | Command | Does |
 | --- | --- |
 | [`new <folder>`](#new) | Makes an app |
@@ -53,7 +51,7 @@ lynx serve --host=0.0.0.0 --port=4000
 
 It is a server for development: error pages show your code. In production use a [script of your own](getting-started.md#production).
 
-A port that is taken stops it with `no match of right hand side value: {:error, :eaddrinuse}`.
+`Port 8080 is in use. Choose another one with --port` stops it when something else listens there.
 
 ## check
 

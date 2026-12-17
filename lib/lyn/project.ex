@@ -105,9 +105,18 @@ defmodule Lyn.Project do
     }
   end
 
-  def run_bootstrap(%__MODULE__{bootstrap: nil} = proj), do: proj
+  def run_bootstrap(%__MODULE__{} = proj) do
+    # Relative paths in the app's settings are meant from its folder, wherever the command was started
+    State.put_global(:project, :root, proj.root)
+    eval_bootstrap(proj)
+  end
 
-  def run_bootstrap(%__MODULE__{bootstrap: boot} = proj) do
+  @doc "The path as the app means it: from the folder of the project that was started last, or from the current one."
+  def expand_path(path) when is_binary(path), do: Path.expand(path, State.get_global(:project, :root) || File.cwd!())
+
+  defp eval_bootstrap(%__MODULE__{bootstrap: nil} = proj), do: proj
+
+  defp eval_bootstrap(%__MODULE__{bootstrap: boot} = proj) do
     key = {:bootstrapped, boot}
 
     if not State.get_global(:project, key, false) and File.regular?(boot) do

@@ -61,8 +61,8 @@ Lyn Elixir dev server listening on http://127.0.0.1:8080
 Open `http://127.0.0.1:8080/`. Save a file and the page updates, with the state it had (see
 [Hot Reloading](hot-reloading.md)).
 
-Run `lynx` inside the app's folder. The database path in `.env` is relative, so from another folder the database is
-created there.
+`lynx serve my-app` does the same from outside. Relative paths in the app's settings, such as the database in `.env`, count from
+the app's folder.
 
 `lynx new` has four presets:
 

@@ -20,7 +20,7 @@ defmodule Lyn.Db do
     name = Keyword.get(opts, :name, "default") |> to_string()
     wal = Keyword.get(opts, :wal, false)
     disconnect(name)
-    State.put_global(@ns, {:config, name}, %{dsn: dsn, wal: wal, driver: parse_driver(dsn)})
+    State.put_global(@ns, {:config, name}, %{dsn: from_project(dsn), wal: wal, driver: parse_driver(dsn)})
     :ok
   end
 
@@ -544,6 +544,13 @@ defmodule Lyn.Db do
       _ -> "sqlite"
     end
   end
+
+  # sqlite:database/app.sqlite is a file in the app's folder
+  defp from_project("sqlite:" <> path = dsn) do
+    if path == "" or String.starts_with?(path, [":", "file:"]), do: dsn, else: "sqlite:" <> Lyn.Project.expand_path(path)
+  end
+
+  defp from_project(dsn), do: dsn
 
   defp sqlite_path(dsn) do
     case String.split(dsn, ":", parts: 2) do

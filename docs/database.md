@@ -326,4 +326,4 @@ Load relations with `with` when you show a list. Loaded relations are in `Model.
 | `SQL binding cannot be a list or map` | Use `where_in` for a list, and `json_encode` for a map |
 | `where() value cannot be a list or map; use where_in()` | |
 | `Database driver 'pgsql' requires an external adapter` | Only `sqlite:` is built in |
-| The database is in another folder than you expected | `sqlite:database/app.sqlite` is relative to where you started `lynx`. Build the path from `__DIR__` |
+| The database is in another folder than you expected | A relative path counts from the folder of `lyn.json` |

@@ -465,7 +465,7 @@ defmodule Lyn.Storage do
 
     case State.get_global(@ns, {:disk, k}) do
       nil ->
-        d = LocalDisk.new(Path.join(File.cwd!(), "storage"))
+        d = LocalDisk.new(Lyn.Project.expand_path("storage"))
         register(k, d)
         d
 
