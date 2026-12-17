@@ -36,6 +36,11 @@ defmodule Lyn.Compiler.Flow do
   @comparisons [:==, :===, :!=, :!==, :<, :>, :<=, :>=]
   @none {:__lyn_none__, [], []}
 
+  # The functions of Enum that give items of their list, one of them, or each of them to a function
+  @same_items [:filter, :reject, :sort_by, :take, :drop, :slice, :reverse]
+  @one_item [:find, :at]
+  @each_item [:map, :each, :flat_map, :any?, :all?, :count, :find_index, :group_by, :uniq_by, :filter, :reject, :sort_by, :find]
+
   # --- The state of one component's compilation ----------------------------------------------------------------------
 
   def start(opts) do
@@ -68,6 +73,7 @@ defmodule Lyn.Compiler.Flow do
       truths: %{},
       reads: %{},
       seen: MapSet.new(),
+      origins: %{},
       inlining: []
     })
 
@@ -1208,7 +1214,8 @@ defmodule Lyn.Compiler.Flow do
       {{String.to_atom(js), [], nil}, Map.put(sc, name, {:plain, js})}
     else
       js = js_name(name, sc)
-      {{String.to_atom(js), [], nil}, Map.put(sc, name, {:js, fresh(), js})}
+      uid = fresh()
+      {{String.to_atom(js), [uid: uid], nil}, Map.put(sc, name, {:js, uid, js})}
     end
   end
 
@@ -2130,6 +2137,13 @@ defmodule Lyn.Compiler.Flow do
   def read(_ast, 0), do: :ok
 
   def read(ast, guard) do
+    case part_of_sent(ast, guard) do
+      nil -> read1(ast, guard)
+      places -> Enum.each(places, fn {key, path, g} -> need({:local, key, path}, Bdd.f_and(g, guard)) end)
+    end
+  end
+
+  defp read1(ast, guard) do
     case ast do
       {:__lyn_static__, _, [_, _, form]} ->
         read(form, guard)
@@ -2137,9 +2151,34 @@ defmodule Lyn.Compiler.Flow do
       {:__lyn_server__, _, [code]} ->
         need({:value, code}, guard)
 
-      {:__lyn_local__, _, [key, path]} ->
-        set(:used, MapSet.put(get(:used), key))
-        need({:local, key, path}, guard)
+      {:__lyn_js__, _, [_, uid]} ->
+        with {:pair, places} <- Map.get(get(:origins), uid) do
+          Enum.each(places, fn {key, path, g} -> need({:local, key, path}, Bdd.f_and(g, guard)) end)
+        end
+
+      {:elem, _, [{:__lyn_js__, _, _} = item, 1]} ->
+        # (of {row, i}, i is no part of the row)
+        if not places?({:elem, [], [item, 0]}), do: read(item, guard)
+
+      {{:., _, [{:__aliases__, _, [:Enum]}, f]}, _, [list | rest]} when f in @each_item or (f in [:count, :empty?] and rest == []) ->
+        {list, pair} =
+          case bare(list) do
+            {{:., _, [{:__aliases__, _, [:Enum]}, :with_index]}, _, [inner]} -> {inner, true}
+            _ -> {list, false}
+          end
+
+        cond do
+          not places?(list) -> Enum.each([list | rest], &read(&1, guard))
+          pair -> read_pairs(items(list, guard), rest, guard)
+          true -> read_each(f, items(list, guard), rest, guard)
+        end
+
+      {:length, _, [list]} ->
+        if places?(list), do: items(list, guard), else: read(list, guard)
+
+      {op, _, [a, b]} when op in [:==, :===, :!=, :!==] and (a == [] or b == []) ->
+        list = if a == [], do: b, else: a
+        if places?(list), do: items(list, guard), else: read(list, guard)
 
       {:__lyn_if__, _, [id]} ->
         need({:decision, id}, guard)
@@ -2194,6 +2233,138 @@ defmodule Lyn.Compiler.Flow do
       _ ->
         :ok
     end
+  end
+
+  # Where in the values the server sends an expression's value comes from: [{key, path, guard}], with "*" in a path for
+  # the items of a list, or nil when it is computed. What finds that out reads the rest of the expression on the way
+  # (the test of a filter), so of each row only the fields that are read get sent.
+  defp part_of_sent(ast, guard) do
+    case ast do
+      {:__lyn_static__, _, [_, _, form]} ->
+        part_of_sent(form, guard)
+
+      {:__lyn_local__, _, [key, path]} ->
+        set(:used, MapSet.put(get(:used), key))
+        [{key, path, guard}]
+
+      {:__lyn_js__, _, [_, uid]} ->
+        case Map.get(get(:origins), uid) do
+          {:pair, _} -> nil
+          places -> places
+        end
+
+      {:__lyn_derived__, _, [_, v]} ->
+        if places?(v), do: part_of_sent(v, guard)
+
+      {:__lyn_let__, _, [_, uid]} ->
+        v = Map.fetch!(get(:lets), uid)
+        if places?(v), do: part_of_sent(v, guard)
+
+      {:elem, _, [{:__lyn_js__, _, [_, uid]}, 0]} ->
+        case Map.get(get(:origins), uid) do
+          {:pair, places} -> places
+          _ -> nil
+        end
+
+      {:if, _, [test, blocks]} ->
+        if places?(ast) do
+          {yes, no} = outcomes(test)
+          read(test, guard)
+          places_in(blocks[:do], Bdd.f_and(guard, yes)) ++ places_in(blocks[:else], Bdd.f_and(guard, no))
+        end
+
+      {op, _, [a, b]} when op in [:or, :||] ->
+        if places?(ast), do: places_in(a, guard) ++ places_in(b, Bdd.f_and(guard, elem(outcomes(a), 1)))
+
+      {{:., _, [Access, :get]}, _, [obj, key]} when is_binary(key) or is_atom(key) ->
+        if places?(obj), do: obj |> part_of_sent(guard) |> deeper(to_string(key))
+
+      {{:., _, [obj, field]}, _, []} when is_atom(field) ->
+        if places?(obj), do: obj |> part_of_sent(guard) |> deeper(Atom.to_string(field))
+
+      {{:., _, [{:__aliases__, _, [:Enum]}, f]}, _, [list | rest]} when f in @same_items ->
+        if places?(list) do
+          places = items(list, guard)
+          read_each(f, places, rest, guard)
+          places
+        end
+
+      {{:., _, [{:__aliases__, _, [:Enum]}, f]}, _, [list | rest]} when f in @one_item ->
+        if places?(list) do
+          places = items(list, guard)
+          read_each(f, places, rest, guard)
+          deeper(places, "*")
+        end
+
+      {{:., _, [{:__aliases__, _, [:List]}, f]}, _, [list]} when f in [:first, :last] ->
+        if places?(list), do: list |> items(guard) |> deeper("*")
+
+      {:hd, _, [list]} ->
+        if places?(list), do: list |> items(guard) |> deeper("*")
+
+      _ ->
+        nil
+    end
+  end
+
+  # Whether part_of_sent/2 would find places, without reading anything
+  defp places?(ast) do
+    case ast do
+      empty when empty in [nil, []] -> true
+      {:__lyn_static__, _, [_, _, form]} -> places?(form)
+      {:__lyn_local__, _, _} -> true
+      {:__lyn_js__, _, [_, uid]} -> is_list(Map.get(get(:origins), uid))
+      {:__lyn_derived__, _, [_, v]} -> places?(v)
+      {:__lyn_let__, _, [_, uid]} -> places?(Map.fetch!(get(:lets), uid))
+      {:elem, _, [{:__lyn_js__, _, [_, uid]}, 0]} -> match?({:pair, _}, Map.get(get(:origins), uid))
+      {:if, _, [_, blocks]} -> places?(blocks[:do]) and places?(blocks[:else])
+      {op, _, [a, b]} when op in [:or, :||] -> places?(a) and places?(b)
+      {{:., _, [Access, :get]}, _, [obj, key]} when is_binary(key) or is_atom(key) -> places?(obj)
+      {{:., _, [obj, field]}, _, []} when is_atom(field) -> places?(obj)
+      {{:., _, [{:__aliases__, _, [:Enum]}, f]}, _, [list | _]} when f in @same_items or f in @one_item -> places?(list)
+      {{:., _, [{:__aliases__, _, [:List]}, f]}, _, [list]} when f in [:first, :last] -> places?(list)
+      {:hd, _, [list]} -> places?(list)
+      _ -> false
+    end
+  end
+
+  defp places_in(empty, _guard) when empty in [nil, []], do: []
+  defp places_in(ast, guard), do: part_of_sent(ast, guard)
+
+  defp deeper(places, step), do: Enum.map(places, fn {key, path, g} -> {key, path ++ [step], g} end)
+
+  # The places of a list, of which the browser gets as many items as there are, with none of their fields yet
+  defp items(list, guard) do
+    places = places_in(list, guard)
+    Enum.each(places, fn {key, path, g} -> need({:local, key, path ++ ["*", :none]}, Bdd.f_and(g, guard)) end)
+    places
+  end
+
+  # The other arguments of an Enum function, where a function gets the items of the list
+  defp read_each(f, places, args, guard) do
+    Enum.each(args, fn
+      {:fn, _, [{:->, _, [[{_, [uid: uid], _}], body]}]} when f in @each_item ->
+        set(:origins, Map.put(get(:origins), uid, deeper(places, "*")))
+        read(body, guard)
+
+      other ->
+        # A function that isn't written out here, or a handler's: it may read any field
+        if f in @each_item and match?({_, _, _}, other), do: Enum.each(deeper(places, "*"), fn {k, p, g} -> need({:local, k, p}, Bdd.f_and(g, guard)) end)
+        read(other, guard)
+    end)
+  end
+
+  # Enum.map(Enum.with_index(rows), fn {row, i} -> ... end)
+  defp read_pairs(places, args, guard) do
+    Enum.each(args, fn
+      {:fn, _, [{:->, _, [[{_, [uid: uid], _}], body]}]} ->
+        set(:origins, Map.put(get(:origins), uid, {:pair, deeper(places, "*")}))
+        read(body, guard)
+
+      other ->
+        Enum.each(deeper(places, "*"), fn {k, p, g} -> need({:local, k, p}, Bdd.f_and(g, guard)) end)
+        read(other, guard)
+    end)
   end
 
   # When a condition can come out true, and when false. Within one render, a condition on state has one answer however

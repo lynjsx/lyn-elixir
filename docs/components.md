@@ -111,7 +111,8 @@ and `n > 5`, or `n > 0` and `n <= 0`. The compiler doesn't link others (`n > 0` 
 `rem(n, 2) == 0`): what either can lead to is sent. The safest guard reads no state: `if not is_admin do`.
 
 Of a map that the browser gets, only the fields its code reads by name are sent: `user["name"]` or `user.name` sends the
-name, not the rest of `user`.
+name, not the rest of `user`. Of the rows of a list, the fields read in `for r <- rows`, or in the function given to
+`Enum.map`, `filter`, `find`, `sort_by` and the like.
 
 What it doesn't cover:
 
@@ -124,8 +125,8 @@ What it doesn't cover:
 - What an event handler reads is sent to every page that can come to show its element: conditions on state inside the
   handler don't narrow it, as state may have changed by then. Conditions without state do, unless they call a function
   of the app, which then runs when the event comes.
-- A value read as a whole is sent whole. That includes a list: `{for r <- rows, do: r["name"]}` in markup that follows
-  state sends every field of each row. Pass what is shown: `names = Enum.map(rows, & &1["name"])`.
+- A value read as a whole is sent whole: `json_encode(user)`, `row[column]` with a name from data, a row given to a
+  function, and what an event handler reads from a list. Pass what is shown: `names = Enum.map(rows, & &1["name"])`.
 - A condition inside the arguments of a function (`Enum.any?([shown && is_admin])`) isn't taken apart.
 
 The server decides when it renders the page, also for a branch the page doesn't show yet. It can run the code of a

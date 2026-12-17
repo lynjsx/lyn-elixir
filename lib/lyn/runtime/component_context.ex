@@ -229,6 +229,7 @@ defmodule Lyn.Runtime.ComponentContext do
   end
 
   defp path_spec([]), do: :all
+  defp path_spec([:none]), do: %{}
   defp path_spec([k | rest]), do: %{k => path_spec(rest)}
 
   defp merge_spec(:all, _), do: :all
@@ -238,6 +239,10 @@ defmodule Lyn.Runtime.ComponentContext do
   # The fields of a map that are read, whether its keys are strings or atoms
   defp only(value, :all), do: value
   defp only(%Lyn.Db.Model{} = rec, spec), do: only(Lyn.Db.Model.to_map(rec), spec)
+
+  defp only(list, %{"*" => spec}) when is_list(list), do: Enum.map(list, &only(&1, spec))
+  # (a map whose pairs are walked)
+  defp only(map, %{"*" => _}), do: map
 
   defp only(map, spec) when is_map(map) and not is_struct(map) do
     for {k, v} <- map, is_binary(k) or is_atom(k), sub = Map.get(spec, to_string(k)), into: %{}, do: {k, only(v, sub)}

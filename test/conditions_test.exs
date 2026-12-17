@@ -81,6 +81,39 @@ defmodule Lyn.ConditionsTest do
       assert island(html)["props"] == %{"a" => %{"name" => "Ada"}, "b" => %{"home" => %{"city" => "Cebu", "zip" => "6000"}}}
     end
 
+    test "of the rows of a list, only the fields the browser reads" do
+      src = """
+      def Rows(rows, more) do
+        q = state("")
+        open = state(nil)
+        shown = Enum.filter(rows, fn r -> String.contains?(r["name"], q) end)
+        <section>
+          <ul>{for r <- shown, do: <li key={r["id"]} onClick={fn -> open = r["id"] end}>{r["name"]}{length(r["tags"])}</li>}</ul>
+          <ol>{Enum.map(Enum.with_index(more), fn {m, i} -> <li class={if open == i, do: "on"}>{m.city}</li> end)}</ol>
+          <p>{if open, do: Enum.find(rows, fn r -> r["id"] == open end)["role"]}</p>
+        </section>
+      end
+      """
+
+      row = fn id, name -> %{"id" => id, "name" => name, "role" => "r#{id}", "hash" => "HASH#{id}", "tags" => ["TAG", "TAG"]} end
+      props = %{"rows" => [row.(1, "Ada"), row.(2, "Bo")], "more" => [%{city: "Cebu", door: "HASH"}]}
+      html = render(src, "Rows", props)
+      refute html =~ "HASH"
+
+      assert island(html)["props"] == %{
+               "rows" => [%{"id" => 1, "name" => "Ada", "role" => "r1", "tags" => ["TAG", "TAG"]}, %{"id" => 2, "name" => "Bo", "role" => "r2", "tags" => ["TAG", "TAG"]}],
+               "more" => [%{"city" => "Cebu"}]
+             }
+    end
+
+    test "of a row that is used as a whole, or whose fields are named by data, everything" do
+      for use <- ["{Enum.map(rows, fn r -> json_encode(r) end)}", "{Enum.map(rows, fn r -> r[k] end)}", "{Enum.join(Enum.map(rows, &Map.get(&1, k)))}"] do
+        src = "def Whole(rows) do\n  k = state(\"a\")\n  <p>{k}#{use}</p>\nend\n" |> String.replace("fn r -> json_encode(r) end", "fn r -> json_encode(r) <> k end")
+        html = render(src, "Whole", %{"rows" => [%{"a" => 1, "b" => 2}]})
+        assert island(html)["props"] == %{"rows" => [%{"a" => 1, "b" => 2}]}, use
+      end
+    end
+
     test "of a condition without state, only the answer" do
       src = """
       def Answer(user) do
