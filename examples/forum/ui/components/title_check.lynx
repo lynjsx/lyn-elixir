@@ -1,0 +1,25 @@
+defmodule Forum.Ui.Components.TitleCheck do
+  def check_title_length(words :: integer) do
+    if words >= 12, do: "Too long for a title", else: "A good length for a title"
+  end
+
+  # Asks the server with check_title_length() and shows the answer: the if follows the state in the browser.
+  def TitleCheck do
+    words = state(3)
+    answer = state("")
+
+    if answer != "" do
+      <div class="card" style="display:block;margin-top:16px;padding:16px">
+          <strong>{answer}</strong>
+          {" "}<button type="button" class="btn btn-sm" onClick={fn -> answer = "" end}>Change</button>
+      </div>
+    else
+      <div class="card" style="display:block;margin-top:16px;padding:16px">
+          <strong>Title length:</strong> {words} words
+          {" "}<button type="button" class="btn btn-sm" disabled={words <= 3} onClick={fn -> words = words - 1 end}>Less</button>
+          {" "}<button type="button" class="btn btn-sm" onClick={fn -> words = words + 1 end}>More</button>
+          {" "}<button type="button" class="btn btn-sm btn-primary" onClick={fn -> answer = check_title_length(words) end}>Check the rules</button>
+      </div>
+    end
+  end
+end

@@ -1,14 +1,16 @@
-def owner_name(id :: integer) do
-  path = Path.expand("../../data/team.json", __DIR__)
-  team = path |> File.read!() |> JSON.decode!()
-  Map.get(team, to_string(id), "Nobody")
-end
+defmodule Board.Ui.Board.Team do
+  def owner_name(id :: integer) do
+    path = Path.expand("../../data/team.json", __DIR__)
+    team = path |> File.read!() |> JSON.decode!()
+    Map.get(team, to_string(id), "Nobody")
+  end
 
-def team_map() do
-  path = Path.expand("../../data/team.json", __DIR__)
-  path |> File.read!() |> JSON.decode!()
-end
+  def team_map() do
+    path = Path.expand("../../data/team.json", __DIR__)
+    path |> File.read!() |> JSON.decode!()
+  end
 
-def points_label(points :: integer) do
-  if points == 1, do: "1 pt", else: "#{points} pts"
+  def points_label(points :: integer) do
+    if points == 1, do: "1 pt", else: "#{points} pts"
+  end
 end

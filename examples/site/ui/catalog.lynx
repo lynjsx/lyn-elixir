@@ -1,14 +1,16 @@
-def catalog() do
-  %{
-    "green-tea" => %{"name" => "Green tea", "price" => 450, "about" => "Sencha from Shizuoka."},
-    "black-tea" => %{"name" => "Black tea", "price" => 390, "about" => "Assam, strong and malty."},
-    "mug" => %{"name" => "Mug", "price" => 1200, "about" => "Stoneware, 350 ml."},
-    "teapot" => %{"name" => "Teapot", "price" => 3400, "about" => "Cast iron, 0.8 l."}
-  }
-end
+defmodule Site.Ui.Catalog do
+  def catalog() do
+    %{
+      "green-tea" => %{"name" => "Green tea", "price" => 450, "about" => "Sencha from Shizuoka."},
+      "black-tea" => %{"name" => "Black tea", "price" => 390, "about" => "Assam, strong and malty."},
+      "mug" => %{"name" => "Mug", "price" => 1200, "about" => "Stoneware, 350 ml."},
+      "teapot" => %{"name" => "Teapot", "price" => 3400, "about" => "Cast iron, 0.8 l."}
+    }
+  end
 
-def money(cents :: integer) do
-  dollars = div(cents, 100)
-  rem_c = rem(cents, 100) |> Integer.to_string() |> String.pad_leading(2, "0")
-  "$#{dollars}.#{rem_c}"
+  def money(cents :: integer) do
+    dollars = div(cents, 100)
+    rem_c = rem(cents, 100) |> Integer.to_string() |> String.pad_leading(2, "0")
+    "$#{dollars}.#{rem_c}"
+  end
 end

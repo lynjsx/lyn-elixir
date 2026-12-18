@@ -1,3 +1,5 @@
-def Pill(text :: string, tone :: string \\ "plain") do
-  <span class={"pill #{tone}"}>{text}</span>
+defmodule Board.Ui.Design.Pill do
+  def Pill(text :: string, tone :: string \\ "plain") do
+    <span class={"pill #{tone}"}>{text}</span>
+  end
 end

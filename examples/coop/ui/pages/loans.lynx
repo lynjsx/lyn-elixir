@@ -17,6 +17,7 @@ defmodule Coop.Ui.Pages.Loans do
       badges={Auth.member_badges(m["id"])}
     >
       <LoansPortal initial={data} initial_quote={quote_data} />
+      <CoMakerCheck />
     </Shell>
   end
 end
