@@ -310,6 +310,7 @@ defmodule Roster.Ui.Pages.Staff do
       else
         nil
       end}
+      <ShiftCheck />
     </div>
   end
 end

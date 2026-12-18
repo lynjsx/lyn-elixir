@@ -1,0 +1,25 @@
+defmodule Site.Ui.Components.DeliveryQuote do
+  def quote_delivery(items :: integer) do
+    if items >= 5, do: "Free delivery in 2 days", else: "Delivery in 2 days for $4"
+  end
+
+  # Asks the server with quote_delivery() and shows the answer: the if follows the state in the browser.
+  def DeliveryQuote do
+    items = state(1)
+    answer = state("")
+
+    if answer != "" do
+      <div class="card" style="display:block;margin-top:16px;padding:16px">
+          <strong>{answer}</strong>
+          {" "}<button type="button" class="btn btn-sm" onClick={fn -> answer = "" end}>Change</button>
+      </div>
+    else
+      <div class="card" style="display:block;margin-top:16px;padding:16px">
+          <strong>Delivery:</strong> {items} items
+          {" "}<button type="button" class="btn btn-sm" disabled={items <= 1} onClick={fn -> items = items - 1 end}>Less</button>
+          {" "}<button type="button" class="btn btn-sm" onClick={fn -> items = items + 1 end}>More</button>
+          {" "}<button type="button" class="btn btn-sm btn-primary" onClick={fn -> answer = quote_delivery(items) end}>Ask the shop</button>
+      </div>
+    end
+  end
+end

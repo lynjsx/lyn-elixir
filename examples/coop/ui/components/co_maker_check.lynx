@@ -1,0 +1,25 @@
+defmodule Coop.Ui.Components.CoMakerCheck do
+  def check_co_maker(amount :: integer) do
+    if amount >= 5000, do: "This loan needs a co-maker", else: "No co-maker needed"
+  end
+
+  # Asks the server with check_co_maker() and shows the answer: the if follows the state in the browser.
+  def CoMakerCheck do
+    amount = state(1000)
+    answer = state("")
+
+    if answer != "" do
+      <div class="card" style="display:block;margin-top:16px;padding:16px">
+          <strong>{answer}</strong>
+          {" "}<button type="button" class="btn btn-sm" onClick={fn -> answer = "" end}>Change</button>
+      </div>
+    else
+      <div class="card" style="display:block;margin-top:16px;padding:16px">
+          <strong>Co-maker check:</strong> {amount} to borrow
+          {" "}<button type="button" class="btn btn-sm" disabled={amount <= 1000} onClick={fn -> amount = amount - 1000 end}>Less</button>
+          {" "}<button type="button" class="btn btn-sm" onClick={fn -> amount = amount + 1000 end}>More</button>
+          {" "}<button type="button" class="btn btn-sm btn-primary" onClick={fn -> answer = check_co_maker(amount) end}>Ask the co-op</button>
+      </div>
+    end
+  end
+end

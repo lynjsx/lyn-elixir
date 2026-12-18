@@ -1,0 +1,25 @@
+defmodule Kanban.Ui.Components.SizeCheck do
+  def check_task_size(points :: integer) do
+    if points >= 8, do: "Split this task", else: "Fits in one sprint"
+  end
+
+  # Asks the server with check_task_size() and shows the answer: the if follows the state in the browser.
+  def SizeCheck do
+    points = state(1)
+    answer = state("")
+
+    if answer != "" do
+      <div class="card" style="display:block;margin-top:16px;padding:16px">
+          <strong>{answer}</strong>
+          {" "}<button type="button" class="btn btn-sm" onClick={fn -> answer = "" end}>Change</button>
+      </div>
+    else
+      <div class="card" style="display:block;margin-top:16px;padding:16px">
+          <strong>Task size:</strong> {points} points
+          {" "}<button type="button" class="btn btn-sm" disabled={points <= 1} onClick={fn -> points = points - 1 end}>Less</button>
+          {" "}<button type="button" class="btn btn-sm" onClick={fn -> points = points + 1 end}>More</button>
+          {" "}<button type="button" class="btn btn-sm btn-primary" onClick={fn -> answer = check_task_size(points) end}>Check the size</button>
+      </div>
+    end
+  end
+end

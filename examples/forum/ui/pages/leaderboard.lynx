@@ -57,6 +57,7 @@ defmodule Forum.Ui.Pages.Leaderboard do
           end)}
         </tbody>
       </table>
+      <TitleCheck />
     </div>
   end
 end

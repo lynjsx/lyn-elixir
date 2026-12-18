@@ -1,0 +1,25 @@
+defmodule Roster.Ui.Components.ShiftCheck do
+  def check_shift_length(hours :: integer) do
+    if hours >= 9, do: "Too long: split this shift", else: "Allowed, with a 30-minute break"
+  end
+
+  # Asks the server with check_shift_length() and shows the answer: the if follows the state in the browser.
+  def ShiftCheck do
+    hours = state(4)
+    answer = state("")
+
+    if answer != "" do
+      <div class="card" style="display:block;margin-top:16px;padding:16px">
+          <strong>{answer}</strong>
+          {" "}<button type="button" class="btn btn-sm" onClick={fn -> answer = "" end}>Change</button>
+      </div>
+    else
+      <div class="card" style="display:block;margin-top:16px;padding:16px">
+          <strong>Shift length:</strong> {hours} hours
+          {" "}<button type="button" class="btn btn-sm" disabled={hours <= 4} onClick={fn -> hours = hours - 1 end}>Less</button>
+          {" "}<button type="button" class="btn btn-sm" onClick={fn -> hours = hours + 1 end}>More</button>
+          {" "}<button type="button" class="btn btn-sm btn-primary" onClick={fn -> answer = check_shift_length(hours) end}>Check the rules</button>
+      </div>
+    end
+  end
+end

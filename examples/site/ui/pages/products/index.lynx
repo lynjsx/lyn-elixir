@@ -1,29 +1,32 @@
-alias Site.Ui.CatalogLynx, as: Catalog
+defmodule Site.Ui.Pages.Products.Index do
+  alias Site.Ui.Catalog, as: Catalog
 
-@route "/products"
-def Index(sort :: string \\ "name", q :: string \\ "") do
-  Page.title(if q == "", do: "Products", else: "Products matching #{q}")
-  needle = String.downcase(q)
+  @route "/products"
+  def Index(sort :: string \\ "name", q :: string \\ "") do
+    Page.title(if q == "", do: "Products", else: "Products matching #{q}")
+    needle = String.downcase(q)
 
-  items =
-    Catalog.catalog()
-    |> Enum.filter(fn {_sku, p} -> needle == "" or String.contains?(String.downcase(p["name"]), needle) end)
-    |> Enum.sort_by(fn {_sku, p} -> if sort == "price", do: p["price"], else: p["name"] end)
+    items =
+      Catalog.catalog()
+      |> Enum.filter(fn {_sku, p} -> needle == "" or String.contains?(String.downcase(p["name"]), needle) end)
+      |> Enum.sort_by(fn {_sku, p} -> if sort == "price", do: p["price"], else: p["name"] end)
 
-  <section>
-    <h1>Products</h1>
-    <div class="tabs">
-      <a href={if q == "", do: "/products", else: "/products?q=#{URI.encode_www_form(q)}"}>By name</a>
-      <a href={if q == "", do: "/products?sort=price", else: "/products?sort=price&q=#{URI.encode_www_form(q)}"}>By price</a>
-    </div>
-    <ul class="products">
-      {Enum.map(items, fn {sku, p} ->
-        <li>
-          <a href={"/products/#{sku}"}>{p["name"]}</a>
-          <span>{Catalog.money(p["price"])}</span>
-        </li>
-      end)}
-    </ul>
-    {if items == [], do: <p>No products match “{q}”.</p>, else: nil}
-  </section>
+    <section>
+      <h1>Products</h1>
+      <div class="tabs">
+        <a href={if q == "", do: "/products", else: "/products?q=#{URI.encode_www_form(q)}"}>By name</a>
+        <a href={if q == "", do: "/products?sort=price", else: "/products?sort=price&q=#{URI.encode_www_form(q)}"}>By price</a>
+      </div>
+      <ul class="products">
+        {Enum.map(items, fn {sku, p} ->
+          <li>
+            <a href={"/products/#{sku}"}>{p["name"]}</a>
+            <span>{Catalog.money(p["price"])}</span>
+          </li>
+        end)}
+      </ul>
+      {if items == [], do: <p>No products match “{q}”.</p>, else: nil}
+      <DeliveryQuote />
+    </section>
+  end
 end

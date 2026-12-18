@@ -1,19 +1,21 @@
-def Layout(children \\ nil) do
-  Page.title("Tea shop")
-  Page.head("<link rel=\"stylesheet\" href=\"/site.css\">")
-  dark = state(false)
-  cart = context("cart", %{})
-  total = Enum.sum(Map.values(cart))
+defmodule Site.Ui.Pages.Layout do
+  def Layout(children \\ nil) do
+    Page.title("Tea shop")
+    Page.head("<link rel=\"stylesheet\" href=\"/site.css\">")
+    dark = state(false)
+    cart = context("cart", %{})
+    total = Enum.sum(Map.values(cart))
 
-  <div class={if dark, do: "site dark", else: "site"}>
-    <nav>
-      <a href="/">Home</a>
-      <a href="/products">Products</a>
-      <a href="/about">About</a>
-      <span class="spacer"></span>
-      <span class="cart">Cart: {total}</span>
-      <button onClick={fn -> dark = !dark end}>{if dark, do: "Light", else: "Dark"}</button>
-    </nav>
-    <main>{children}</main>
-  </div>
+    <div class={if dark, do: "site dark", else: "site"}>
+      <nav>
+        <a href="/">Home</a>
+        <a href="/products">Products</a>
+        <a href="/about">About</a>
+        <span class="spacer"></span>
+        <span class="cart">Cart: {total}</span>
+        <button onClick={fn -> dark = !dark end}>{if dark, do: "Light", else: "Dark"}</button>
+      </nav>
+      <main>{children}</main>
+    </div>
+  end
 end

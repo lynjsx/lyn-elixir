@@ -1,132 +1,134 @@
-alias Board.Ui.Board.TeamLynx, as: Team
+defmodule Board.Ui.Board.Board do
+  alias Board.Ui.Board.Team, as: Team
 
-def Board(initial :: list) do
-  team = Team.team_map()
-  tasks = state(initial)
-  sort = state("added")
-  hide_done = state(false)
-  draft = state("")
-  next_id = state(Enum.count(initial) + 1)
-  open_cards = state(%{})
-  ticked_steps = state(%{})
+  def Board(initial :: list) do
+    team = Team.team_map()
+    tasks = state(initial)
+    sort = state("added")
+    hide_done = state(false)
+    draft = state("")
+    next_id = state(Enum.count(initial) + 1)
+    open_cards = state(%{})
+    ticked_steps = state(%{})
 
-  filtered = if hide_done, do: Enum.filter(tasks, fn t -> !t["done"] end), else: tasks
-  shown =
-    cond do
-      sort == "points" -> Enum.sort_by(filtered, fn t -> -t["points"] end)
-      sort == "title" -> Enum.sort_by(filtered, fn t -> String.downcase(t["title"]) end)
-      true -> filtered
-    end
+    filtered = if hide_done, do: Enum.filter(tasks, fn t -> !t["done"] end), else: tasks
+    shown =
+      cond do
+        sort == "points" -> Enum.sort_by(filtered, fn t -> -t["points"] end)
+        sort == "title" -> Enum.sort_by(filtered, fn t -> String.downcase(t["title"]) end)
+        true -> filtered
+      end
 
-  open_tasks = Enum.filter(tasks, fn t -> !t["done"] end)
-  left = Enum.count(open_tasks)
-  points = Enum.reduce(open_tasks, 0, fn t, acc -> acc + t["points"] end)
-  pts_label = if points == 1, do: "1 pt left", else: "#{points} pts left"
+    open_tasks = Enum.filter(tasks, fn t -> !t["done"] end)
+    left = Enum.count(open_tasks)
+    points = Enum.reduce(open_tasks, 0, fn t, acc -> acc + t["points"] end)
+    pts_label = if points == 1, do: "1 pt left", else: "#{points} pts left"
 
-  <section class="board">
-    <header>
-      <h1>Sprint board</h1>
-      <span class="pill plain">{left} open</span>
-      <span class="pill big">{pts_label}</span>
-    </header>
+    <section class="board">
+      <header>
+        <h1>Sprint board</h1>
+        <span class="pill plain">{left} open</span>
+        <span class="pill big">{pts_label}</span>
+      </header>
 
-    <div class="toolbar">
-      <span>Sort:</span>
-      <button class={if sort == "added", do: "on", else: ""} onClick={fn -> sort = "added" end}>Added</button>
-      <button class={if sort == "points", do: "on", else: ""} onClick={fn -> sort = "points" end}>Points</button>
-      <button class={if sort == "title", do: "on", else: ""} onClick={fn -> sort = "title" end}>Title</button>
-      <label>
-        <input type="checkbox" checked={hide_done} onChange={fn -> hide_done = !hide_done end} /> Hide done
-      </label>
-    </div>
+      <div class="toolbar">
+        <span>Sort:</span>
+        <button class={if sort == "added", do: "on", else: ""} onClick={fn -> sort = "added" end}>Added</button>
+        <button class={if sort == "points", do: "on", else: ""} onClick={fn -> sort = "points" end}>Points</button>
+        <button class={if sort == "title", do: "on", else: ""} onClick={fn -> sort = "title" end}>Title</button>
+        <label>
+          <input type="checkbox" checked={hide_done} onChange={fn -> hide_done = !hide_done end} /> Hide done
+        </label>
+      </div>
 
-    <ul class="tasks">
-      {Enum.map(shown, fn t ->
-        tid_s = to_string(t["id"])
-        is_open = open_cards[tid_s] == true
-        owner = team[to_string(t["owner"])] || "Nobody"
-        initials = owner |> String.split(" ") |> Enum.map(fn w -> String.slice(w, 0, 1) end) |> Enum.join("")
-        t_pts = if t["points"] == 1, do: "1 pt", else: "#{t["points"]} pts"
-        tone = if t["points"] >= 5, do: "big", else: "plain"
-        steps = t["steps"] || []
-        done_steps = Enum.count(Enum.with_index(steps), fn pair ->
-          idx = elem(pair, 1)
-          ticked_steps["#{tid_s}:#{idx}"] == true
-        end)
+      <ul class="tasks">
+        {Enum.map(shown, fn t ->
+          tid_s = to_string(t["id"])
+          is_open = open_cards[tid_s] == true
+          owner = team[to_string(t["owner"])] || "Nobody"
+          initials = owner |> String.split(" ") |> Enum.map(fn w -> String.slice(w, 0, 1) end) |> Enum.join("")
+          t_pts = if t["points"] == 1, do: "1 pt", else: "#{t["points"]} pts"
+          tone = if t["points"] >= 5, do: "big", else: "plain"
+          steps = t["steps"] || []
+          done_steps = Enum.count(Enum.with_index(steps), fn pair ->
+            idx = elem(pair, 1)
+            ticked_steps["#{tid_s}:#{idx}"] == true
+          end)
 
-        <li key={t["id"]} class={if t["done"], do: "card done", else: "card"}>
-          <div class="row">
-            <input type="checkbox" checked={t["done"]} onChange={fn ->
-              tasks = Enum.map(tasks, fn x ->
-                if x["id"] == t["id"], do: Map.put(x, "done", !x["done"]), else: x
-              end)
-            end} />
-            <button class="title" onClick={fn ->
-              open_cards = Map.put(open_cards, tid_s, !is_open)
-            end}>{if is_open, do: "▾ ", else: "▸ "}{t["title"]}</button>
-            <span class={"pill #{tone}"}>{t_pts}</span>
-            <button class="avatar-button" title="Reassign" onClick={fn ->
-              nxt_owner = rem(t["owner"], 4) + 1
-              tasks = Enum.map(tasks, fn x ->
-                if x["id"] == t["id"], do: Map.put(x, "owner", nxt_owner), else: x
-              end)
-            end}>
-              <span class="avatar" title={owner}>{initials}</span>
-            </button>
-            <button class="remove" title="Remove" onClick={fn ->
-              tasks = Enum.filter(tasks, fn x -> x["id"] != t["id"] end)
-            end}>×</button>
-          </div>
-          {if Enum.count(steps) > 0 do
-            <div class="checklist">
-              <span class={if done_steps == Enum.count(steps), do: "progress all", else: "progress"}>{done_steps}/{Enum.count(steps)}</span>
-              {Enum.map(Enum.with_index(steps), fn pair ->
-                step_label = elem(pair, 0)
-                idx = elem(pair, 1)
-                ck = "#{tid_s}:#{idx}"
-                is_ticked = ticked_steps[ck] == true
-                <label key={idx} class={if is_ticked, do: "ticked", else: ""}>
-                  <input type="checkbox" checked={is_ticked} onChange={fn ->
-                    ticked_steps = Map.put(ticked_steps, ck, !is_ticked)
-                  end} />
-                  {step_label}
-                </label>
-              end)}
+          <li key={t["id"]} class={if t["done"], do: "card done", else: "card"}>
+            <div class="row">
+              <input type="checkbox" checked={t["done"]} onChange={fn ->
+                tasks = Enum.map(tasks, fn x ->
+                  if x["id"] == t["id"], do: Map.put(x, "done", !x["done"]), else: x
+                end)
+              end} />
+              <button class="title" onClick={fn ->
+                open_cards = Map.put(open_cards, tid_s, !is_open)
+              end}>{if is_open, do: "▾ ", else: "▸ "}{t["title"]}</button>
+              <span class={"pill #{tone}"}>{t_pts}</span>
+              <button class="avatar-button" title="Reassign" onClick={fn ->
+                nxt_owner = rem(t["owner"], 4) + 1
+                tasks = Enum.map(tasks, fn x ->
+                  if x["id"] == t["id"], do: Map.put(x, "owner", nxt_owner), else: x
+                end)
+              end}>
+                <span class="avatar" title={owner}>{initials}</span>
+              </button>
+              <button class="remove" title="Remove" onClick={fn ->
+                tasks = Enum.filter(tasks, fn x -> x["id"] != t["id"] end)
+              end}>×</button>
             </div>
-          else
-            nil
-          end}
-          {if is_open do
-            <div class="details">
-              <p>{if t["notes"] == "", do: "No notes.", else: t["notes"]}</p>
-              <p class="owner">Owner: {owner} (click the initials to reassign)</p>
-            </div>
-          else
-            nil
-          end}
-        </li>
-      end)}
-    </ul>
+            {if Enum.count(steps) > 0 do
+              <div class="checklist">
+                <span class={if done_steps == Enum.count(steps), do: "progress all", else: "progress"}>{done_steps}/{Enum.count(steps)}</span>
+                {Enum.map(Enum.with_index(steps), fn pair ->
+                  step_label = elem(pair, 0)
+                  idx = elem(pair, 1)
+                  ck = "#{tid_s}:#{idx}"
+                  is_ticked = ticked_steps[ck] == true
+                  <label key={idx} class={if is_ticked, do: "ticked", else: ""}>
+                    <input type="checkbox" checked={is_ticked} onChange={fn ->
+                      ticked_steps = Map.put(ticked_steps, ck, !is_ticked)
+                    end} />
+                    {step_label}
+                  </label>
+                end)}
+              </div>
+            else
+              nil
+            end}
+            {if is_open do
+              <div class="details">
+                <p>{if t["notes"] == "", do: "No notes.", else: t["notes"]}</p>
+                <p class="owner">Owner: {owner} (click the initials to reassign)</p>
+              </div>
+            else
+              nil
+            end}
+          </li>
+        end)}
+      </ul>
 
-    {if Enum.count(shown) == 0, do: <p class="empty">Nothing to show.</p>, else: nil}
+      {if Enum.count(shown) == 0, do: <p class="empty">Nothing to show.</p>, else: nil}
 
-    <div class="add">
-      <input value={draft} onInput={fn e -> draft = e.target.value end} placeholder="New task…" />
-      <button disabled={String.trim(draft) == ""} onClick={fn ->
-        if String.trim(draft) != "" do
-          tasks = tasks ++ [%{
-            "id" => next_id,
-            "title" => String.trim(draft),
-            "points" => 2,
-            "owner" => rem(next_id, 4) + 1,
-            "done" => false,
-            "notes" => "",
-            "steps" => ["Plan", "Build", "Review"]
-          }]
-          next_id = next_id + 1
-          draft = ""
-        end
-      end}>Add</button>
-    </div>
-  </section>
+      <div class="add">
+        <input value={draft} onInput={fn e -> draft = e.target.value end} placeholder="New task…" />
+        <button disabled={String.trim(draft) == ""} onClick={fn ->
+          if String.trim(draft) != "" do
+            tasks = tasks ++ [%{
+              "id" => next_id,
+              "title" => String.trim(draft),
+              "points" => 2,
+              "owner" => rem(next_id, 4) + 1,
+              "done" => false,
+              "notes" => "",
+              "steps" => ["Plan", "Build", "Review"]
+            }]
+            next_id = next_id + 1
+            draft = ""
+          end
+        end}>Add</button>
+      </div>
+    </section>
+  end
 end

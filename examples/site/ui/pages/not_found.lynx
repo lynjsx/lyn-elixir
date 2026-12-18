@@ -1,8 +1,10 @@
-def NotFound() do
-  Page.title("Not found")
+defmodule Site.Ui.Pages.NotFound do
+  def NotFound() do
+    Page.title("Not found")
 
-  <section>
-    <h1>Nothing here</h1>
-    <p>There is no page at {Page.path()}. <a href="/">Go home</a></p>
-  </section>
+    <section>
+      <h1>Nothing here</h1>
+      <p>There is no page at {Page.path()}. <a href="/">Go home</a></p>
+    </section>
+  end
 end

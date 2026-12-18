@@ -79,24 +79,31 @@ end
 
 def ServerActionDemo() do
   input = state("Hello from browser")
-  reply = state("Click \"Call Elixir Server\" to run ping_server() on the server.")
+  reply = state("")
 
-  <div class="server-demo">
-    <div class="todo-form">
-      <input
-        type="text"
-        value={input}
-        onInput={fn e -> input = e.target.value end}
-      />
-      <button
-        type="button"
-        onClick={fn -> reply = ping_server(input) end}
-      >
-        Call Elixir Server
-      </button>
+  if reply != "" do
+    <div class="server-demo">
+      <p class="summary">{reply}</p>
+      <button type="button" onClick={fn -> reply = "" end}>Ask again</button>
     </div>
-    <p class="summary">{reply}</p>
-  </div>
+  else
+    <div class="server-demo">
+      <div class="todo-form">
+        <input
+          type="text"
+          value={input}
+          onInput={fn e -> input = e.target.value end}
+        />
+        <button
+          type="button"
+          onClick={fn -> reply = ping_server(input) end}
+        >
+          Call Elixir Server
+        </button>
+      </div>
+      <p class="summary">Click "Call Elixir Server" to run ping_server() on the server.</p>
+    </div>
+  end
 end
 
 def App(heading :: string \\ "Lyn Showcase") do
