@@ -1,0 +1,19 @@
+defmodule Coop.Ui.Admin.CoopAdmin do
+  alias Coop.Ui.Data.Store
+
+  @admin group: "Cooperative", type: :stats, title: "Members and loans", order: 1
+  def coop_stats() do
+    Store.get_coop_balance_sheet()
+    |> Map.take(["activeMemberCount", "pendingMemberCount", "activeLoanCount", "totalAssets", "netSurplus"])
+  end
+
+  @admin group: "Cooperative", type: :detail, title: "Balance sheet", order: 2
+  def balance_sheet() do
+    Store.get_coop_balance_sheet()
+  end
+
+  @admin group: "Store", type: :table, title: "Products", order: 3
+  def store_products() do
+    Store.get_public_store_products()
+  end
+end

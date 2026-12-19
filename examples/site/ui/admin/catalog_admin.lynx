@@ -1,0 +1,21 @@
+defmodule Site.Ui.Admin.CatalogAdmin do
+  alias Site.Ui.Catalog
+
+  @admin group: "Catalog", type: :stats, title: "The shop", order: 1
+  def shop_stats() do
+    prices = Catalog.catalog() |> Map.values() |> Enum.map(& &1["price"])
+
+    %{
+      "products" => length(prices),
+      "cheapest" => Catalog.money(Enum.min(prices)),
+      "dearest" => Catalog.money(Enum.max(prices))
+    }
+  end
+
+  @admin group: "Catalog", type: :table, title: "Products", order: 2, columns: ["id", "name", "price", "about"]
+  def product_list() do
+    for {id, p} <- Enum.sort(Catalog.catalog()) do
+      %{"id" => id, "name" => p["name"], "price" => Catalog.money(p["price"]), "about" => p["about"]}
+    end
+  end
+end
