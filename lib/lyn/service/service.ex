@@ -210,9 +210,8 @@ defmodule Lyn.Service.ServiceAuth do
             if fun.(jti, exp) === true, do: :ok, else: {:error, 401, "Service token replay detected"}
 
           _ ->
-            key = "svc:#{jti}"
-
-            if :ets.insert_new(State.replay_table(), {key, exp}) do
+            # (where Lyn.Auth.keep_in/1 says)
+            if Lyn.Auth.Store.first_use?("svc:#{jti}", exp) do
               :ok
             else
               {:error, 401, "Service token replay detected"}

@@ -454,10 +454,15 @@ defmodule Lyn.Http.App do
     end)
   end
 
+  # The session is written here. When that fails the visitor is told, not left with an answer that says it went well
   defp attach_session_cookies(resp, req) do
     Enum.reduce(Session.response_cookies(req), resp, fn c, acc ->
       Response.add_cookie(acc, c)
     end)
+  rescue
+    e ->
+      ServerRegistry.report(e, "the session of #{req.method} #{req.path}")
+      generic_500(req)
   end
 
   defp generic_500(req) do

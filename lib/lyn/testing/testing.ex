@@ -157,8 +157,9 @@ defmodule Lyn.Testing.AppTester do
 
     cookies =
       if t.user != nil do
-        Session.reset()
+        Lyn.State.reset_request_state()
         Auth.login(t.user)
+        Session.save()
         Map.put(t.cookies, Session.cookie_name(), Session.id())
       else
         t.cookies

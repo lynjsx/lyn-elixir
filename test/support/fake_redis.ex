@@ -144,7 +144,7 @@ defmodule Lyn.Test.FakeRedis do
   defp count([k], [seconds | _], d) do
     {hits, until} = d[k] || {"0", now() + String.to_integer(seconds) * 1000}
     hits = String.to_integer(hits) + 1
-    {[hits, div(until - now() + 999, 1000)], Map.put(d, k, {Integer.to_string(hits), until})}
+    {hits, Map.put(d, k, {Integer.to_string(hits), until})}
   end
 
   defp value(d, k), do: with({v, _} <- d[k], do: v)

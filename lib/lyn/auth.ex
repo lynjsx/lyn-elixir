@@ -40,6 +40,12 @@ defmodule Lyn.Auth do
     :ok
   end
 
+  @doc """
+  Where sessions, rate limits and used one-time tokens are kept: `:memory` (the default), `:database`,
+  `{:database, "connection"}` or `{:redis, "redis://..."}`. `SESSION_STORE` in the environment says the same.
+  """
+  def keep_in(where), do: Lyn.Auth.Store.keep_in(where)
+
   def table_name, do: State.get_global(@ns, :table, "users")
   def id_column, do: State.get_global(@ns, :id_column, "id")
   def password_column, do: State.get_global(@ns, :password_column, "password")

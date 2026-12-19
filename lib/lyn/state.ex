@@ -11,7 +11,19 @@ defmodule Lyn.State do
   @replay_table :lyn_replay_cache
   @cache_table :lyn_cache
 
-  @request_keys [
+  @session_keys [
+    :lyn_session_cookie,
+    :lyn_session_id,
+    :lyn_session_data,
+    :lyn_session_dirty,
+    :lyn_session_changed,
+    :lyn_session_new,
+    :lyn_session_ended,
+    :lyn_session_gone,
+    :lyn_session_cookies
+  ]
+
+  @request_keys @session_keys ++ [
     :lyn_page,
     :lyn_context_values,
     :lyn_auth_user,
@@ -19,10 +31,6 @@ defmodule Lyn.State do
     :lyn_auth_propagated,
     :lyn_auth_stateless_jti,
     :lyn_auth_stateless_cookie,
-    :lyn_session_id,
-    :lyn_session_data,
-    :lyn_session_dirty,
-    :lyn_session_cookies,
     :lyn_comp_stack,
     :lyn_comp_used,
     :lyn_comp_plain_depth,
@@ -42,6 +50,8 @@ defmodule Lyn.State do
     :lyn_admin_granted,
     :lyn_z_stacks
   ]
+
+  def session_keys, do: @session_keys
 
   def ensure_started do
     ensure_table(@global_table, [:named_table, :set, :public, read_concurrency: true])

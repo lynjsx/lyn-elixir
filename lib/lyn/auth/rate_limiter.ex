@@ -84,10 +84,15 @@ end
 defmodule Lyn.Auth.RateLimiter do
   @moduledoc """
   Fixed-window rate limiter with bounded in-memory ETS buckets (`MAX_MEMORY_BUCKETS = 10_000`)
-  and file-backed buckets (`0700` directory) (H-14).
+  and file-backed buckets (`0700` directory) (H-14). With `Lyn.Auth.keep_in/1` they are in the database or in Redis,
+  and count for all processes and machines together.
   """
 
-  alias Lyn.State
+  require Logger
+
+  alias Lyn.Auth.Store
+  alias Lyn.Cache.Locks
+  alias Lyn.{Db, State}
 
   @ns :rate_limiter
   @max_memory_buckets 10_000
@@ -124,9 +129,19 @@ defmodule Lyn.Auth.RateLimiter do
     decay = max(1, trunc(decay_seconds))
     k = to_string(key)
 
+    case place() do
+      :memory -> hit_memory(k, decay, ts)
+      {:files, dir} -> Locks.run({:rate_limit, k}, 5_000, fn -> hit_file(dir, k, decay, ts) end)
+      {:database, connection} -> hit_database(connection, k, decay, ts)
+      {:redis, url, prefix} -> hit_redis(url, prefix <> "rate:" <> Store.hash(k), k, decay, ts)
+    end
+  end
+
+  # A folder of its own comes before what Lyn.Auth.keep_in/1 says
+  defp place do
     case directory() do
-      nil -> hit_memory(k, decay, ts)
-      dir -> hit_file(dir, k, decay, ts)
+      nil -> if State.get_global(@ns, :configured, false), do: :memory, else: Store.place()
+      dir -> {:files, dir}
     end
   end
 
@@ -178,8 +193,11 @@ defmodule Lyn.Auth.RateLimiter do
     k = to_string(key)
     :ets.delete(State.rate_limits_table(), k)
 
-    if dir = directory() do
-      _ = File.rm(bucket_file(dir, k))
+    case place() do
+      :memory -> :ok
+      {:files, dir} -> File.rm(bucket_file(dir, k))
+      {:database, connection} -> delete_row(connection, k)
+      {:redis, url, prefix} -> Lyn.Redis.command(url, ["DEL", prefix <> "rate:" <> Store.hash(k)])
     end
 
     :ok
@@ -196,60 +214,92 @@ defmodule Lyn.Auth.RateLimiter do
   end
 
   defp read_bucket(key, now) do
-    case directory() do
-      nil ->
-        case :ets.lookup(State.rate_limits_table(), key) do
-          [{^key, hits, reset_at, _seq}] when reset_at > now ->
-            {hits, reset_at}
+    case place() do
+      :memory ->
+        read_memory(key, now)
 
-          [{^key, _hits, _reset_at, _seq}] ->
-            :ets.delete(State.rate_limits_table(), key)
-            {0, now}
-
-          [] ->
-            {0, now}
-        end
-
-      dir ->
+      {:files, dir} ->
         path = bucket_file(dir, key)
 
-        case File.read(path) do
-          {:ok, raw} ->
-            case JSON.decode(raw) do
-              {:ok, %{"hits" => h, "resetAt" => ra}} when ra > now ->
-                {h, ra}
+        with {:ok, raw} <- File.read(path), {:ok, %{"hits" => h, "resetAt" => ra}} when ra > now <- JSON.decode(raw) do
+          {h, ra}
+        else
+          _ -> {0, now}
+        end
 
-              _ ->
-                _ = File.rm(path)
-                {0, now}
-            end
+      {:database, connection} ->
+        Store.ready(connection)
 
-          _ ->
-            {0, now}
+        case Db.select_one("SELECT hits, expires_at FROM _lyn_rate_limits WHERE id = ? AND expires_at > ?", [Store.hash(key), now], connection) do
+          %{"hits" => hits, "expires_at" => reset_at} -> {hits, reset_at}
+          nil -> {0, now}
+        end
+
+      {:redis, url, prefix} ->
+        k = prefix <> "rate:" <> Store.hash(key)
+
+        case Lyn.Redis.pipeline(url, [["GET", k], ["TTL", k]]) do
+          {:ok, [{:ok, hits}, {:ok, ttl}]} when is_binary(hits) -> {String.to_integer(hits), now + max(1, ttl)}
+          {:ok, [{:ok, nil}, _]} -> {0, now}
+          _ -> read_memory(key, now)
         end
     end
   end
 
+  defp read_memory(key, now) do
+    case :ets.lookup(State.rate_limits_table(), key) do
+      [{^key, hits, reset_at, _seq}] when reset_at > now -> {hits, reset_at}
+      _ -> {0, now}
+    end
+  end
+
+  # Counted by the table itself: of attempts at the same moment, each gets a number of its own
   defp hit_memory(key, decay, now) do
     tbl = State.rate_limits_table()
+
+    with [{^key, _, reset_at, _} = old] when reset_at <= now <- :ets.lookup(tbl, key), do: :ets.delete_object(tbl, old)
     seq = System.unique_integer([:monotonic, :positive])
-
-    new_hits =
-      case :ets.lookup(tbl, key) do
-        [{^key, hits, reset_at, _old_seq}] when reset_at > now ->
-          :ets.insert(tbl, {key, hits + 1, reset_at, seq})
-          hits + 1
-
-        _ ->
-          :ets.insert(tbl, {key, 1, now + decay, seq})
-          1
-      end
+    hits = :ets.update_counter(tbl, key, {2, 1}, {key, 0, now + decay, seq})
+    :ets.update_element(tbl, key, {4, seq})
 
     if :ets.info(tbl, :size) > @max_memory_buckets do
       evict_memory(tbl, now)
     end
 
-    new_hits
+    hits
+  end
+
+  defp hit_database(connection, key, decay, now) do
+    Store.ready(connection)
+
+    sql = """
+    INSERT INTO _lyn_rate_limits (id, hits, expires_at) VALUES (?, 1, ?)
+    ON CONFLICT (id) DO UPDATE SET
+      hits = CASE WHEN _lyn_rate_limits.expires_at <= ? THEN 1 ELSE _lyn_rate_limits.hits + 1 END,
+      expires_at = CASE WHEN _lyn_rate_limits.expires_at <= ? THEN excluded.expires_at ELSE _lyn_rate_limits.expires_at END
+    RETURNING hits
+    """
+
+    Db.select_one(sql, [Store.hash(key), now + decay, now, now], connection)["hits"]
+  end
+
+  defp delete_row(connection, key) do
+    Store.ready(connection)
+    Db.statement("DELETE FROM _lyn_rate_limits WHERE id = ?", [Store.hash(key)], connection)
+  end
+
+  # Without Redis each node counts for itself: a limit that is too generous, but a limit
+  defp hit_redis(url, redis_key, key, decay, now) do
+    script = "local n = redis.call('INCR', KEYS[1]) if n == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end return n"
+
+    case Lyn.Redis.command(url, ["EVAL", script, "1", redis_key, decay]) do
+      {:ok, hits} when is_integer(hits) ->
+        hits
+
+      {_, why} ->
+        Logger.warning("Rate limits are counted in memory: #{if is_binary(why), do: why, else: "Redis gave no number"}")
+        hit_memory(key, decay, now)
+    end
   end
 
   defp evict_memory(tbl, now) do
