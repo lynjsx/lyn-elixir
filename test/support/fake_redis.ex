@@ -18,7 +18,7 @@ defmodule Lyn.Test.FakeRedis do
 
   @impl true
   def init(opts) do
-    {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, backlog: 128, ip: {127, 0, 0, 1}])
     server = self()
     spawn_link(fn -> accept(listen, server, opts[:password]) end)
     {:ok, %{listen: listen, data: %{}, commands: []}}
