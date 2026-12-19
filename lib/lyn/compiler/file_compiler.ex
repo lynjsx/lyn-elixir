@@ -614,8 +614,9 @@ defmodule Lyn.Compiler.FileCompiler do
     }
 
     # A function written in the component runs in the browser; the server keeps it when its own code calls it
-    server_code = [return_ast | for({stmt, _} <- body.items, not match?({:=, _, [_, {:fn, _, _}]}, stmt), do: stmt)]
-    keep_fn? = &Flow.server_calls?(&1, server_code)
+    {fns, stmts} = body.items |> Enum.map(&elem(&1, 0)) |> Enum.split_with(&match?({:=, _, [{v, _, c}, {:fn, _, _}]} when is_atom(v) and is_atom(c), &1))
+    server_fns = Flow.server_functions(fns, [return_ast | stmts])
+    keep_fn? = &MapSet.member?(server_fns, &1)
 
     {server_body_lines, js_code, debug_js} =
       if interactive? do
