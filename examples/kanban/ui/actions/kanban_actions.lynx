@@ -17,7 +17,7 @@ defmodule Kanban.Ui.Actions.KanbanActions do
   def require_user do
     case current_user() do
       %{} = u -> u
-      _ -> raise RuntimeError, "Please sign in first."
+      _ -> raise Lyn.Runtime.RpcError, message: "Please sign in first.", status: 401
     end
   end
 
@@ -25,7 +25,7 @@ defmodule Kanban.Ui.Actions.KanbanActions do
     u = require_user()
 
     if not Auth.can?("manage_board") do
-      raise RuntimeError, "Admin or Lead role required for this action."
+      raise Lyn.Runtime.RpcError, message: "Admin or Lead role required for this action.", status: 403
     end
 
     u
@@ -83,7 +83,7 @@ defmodule Kanban.Ui.Actions.KanbanActions do
     u = Db.table("users") |> Query.where("email", String.downcase(clean["email"])) |> Query.first()
 
     if is_nil(u) or not Auth.verify(clean["password"], to_string(u["password_hash"] || "")) do
-      raise RuntimeError, "Invalid email or password (demo password is demo1234)."
+      raise Lyn.Runtime.RpcError, "Invalid email or password (demo password is demo1234)."
     end
 
     switch_user(to_int(u["id"]))

@@ -43,7 +43,7 @@ defmodule Roster.Ui.Actions.RosterActions do
     emp = Db.table("employees") |> Query.where("email", String.downcase(clean["email"])) |> Query.first()
 
     if is_nil(emp) or not Auth.verify(clean["password"], to_string(emp["password_hash"] || "")) do
-      raise RuntimeError, "Invalid email or password (demo password is demo1234)."
+      raise Lyn.Runtime.RpcError, "Invalid email or password (demo password is demo1234)."
     end
 
     switch_persona(to_int(emp["id"]))
@@ -67,7 +67,7 @@ defmodule Roster.Ui.Actions.RosterActions do
     if is_nil(u), do: raise(RuntimeError, "Please sign in first.")
 
     if not Auth.can?("manage_roster") do
-      raise RuntimeError, "Manager or Lead role required for this action."
+      raise Lyn.Runtime.RpcError, message: "Manager or Lead role required for this action.", status: 403
     end
 
     u
@@ -343,7 +343,7 @@ defmodule Roster.Ui.Actions.RosterActions do
           )
 
         if check["hard"] != [] do
-          raise RuntimeError, Enum.join(check["hard"], " ")
+          raise Lyn.Runtime.RpcError, Enum.join(check["hard"], " ")
         end
 
         check["warnings"]
@@ -417,7 +417,7 @@ defmodule Roster.Ui.Actions.RosterActions do
     shift = Db.table("shifts") |> Query.where("id", sid) |> Query.first()
 
     if is_nil(shift) or shift["employee_id"] != nil do
-      raise RuntimeError, "This open shift is no longer available."
+      raise Lyn.Runtime.RpcError, "This open shift is no longer available."
     end
 
     check =
@@ -430,7 +430,7 @@ defmodule Roster.Ui.Actions.RosterActions do
       )
 
     if check["hard"] != [] do
-      raise RuntimeError, Enum.join(check["hard"], " ")
+      raise Lyn.Runtime.RpcError, Enum.join(check["hard"], " ")
     end
 
     Db.table("shifts")
@@ -694,7 +694,7 @@ defmodule Roster.Ui.Actions.RosterActions do
       )
 
     if clean["end_date"] < clean["start_date"] do
-      raise RuntimeError, "End date must be on or after start date."
+      raise Lyn.Runtime.RpcError, "End date must be on or after start date."
     end
 
     id =
@@ -726,13 +726,13 @@ defmodule Roster.Ui.Actions.RosterActions do
     dec = to_string(decision || "")
 
     if dec not in ["approved", "rejected"] do
-      raise RuntimeError, "Invalid decision."
+      raise Lyn.Runtime.RpcError, "Invalid decision."
     end
 
     req = Db.table("swap_requests") |> Query.where("id", rid) |> Query.first()
 
     if is_nil(req) or req["status"] != "pending" do
-      raise RuntimeError, "Swap request is no longer pending."
+      raise Lyn.Runtime.RpcError, "Swap request is no longer pending."
     end
 
     shift = Db.table("shifts") |> Query.where("id", to_int(req["shift_id"])) |> Query.first()
@@ -752,7 +752,7 @@ defmodule Roster.Ui.Actions.RosterActions do
           )
 
         if check["hard"] != [] do
-          raise RuntimeError, "Cannot approve swap: " <> Enum.join(check["hard"], " ")
+          raise Lyn.Runtime.RpcError, "Cannot approve swap: " <> Enum.join(check["hard"], " ")
         end
       end
 
@@ -785,13 +785,13 @@ defmodule Roster.Ui.Actions.RosterActions do
     dec = to_string(decision || "")
 
     if dec not in ["approved", "rejected"] do
-      raise RuntimeError, "Invalid decision."
+      raise Lyn.Runtime.RpcError, "Invalid decision."
     end
 
     off = Db.table("time_off") |> Query.where("id", oid) |> Query.first()
 
     if is_nil(off) or off["status"] != "pending" do
-      raise RuntimeError, "Time-off request is no longer pending."
+      raise Lyn.Runtime.RpcError, "Time-off request is no longer pending."
     end
 
     Db.table("time_off")
@@ -899,7 +899,7 @@ defmodule Roster.Ui.Actions.RosterActions do
     existing = Db.table("employees") |> Query.where("email", clean["email"]) |> Query.first()
 
     if existing != nil and to_int(existing["id"]) != eid do
-      raise RuntimeError, "Email #{clean["email"]} is already assigned to another employee."
+      raise Lyn.Runtime.RpcError, "Email #{clean["email"]} is already assigned to another employee."
     end
 
     data = %{
