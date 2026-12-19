@@ -28,6 +28,11 @@ defmodule Lyn.Build do
     refuse_place!(proj, out)
 
     if Keyword.get(opts, :boot, false), do: Project.run_bootstrap(proj)
+
+    with %{problems: [_ | _] = problems} <- Project.check(proj, names: true) do
+      raise RuntimeError, nothing_built(Enum.map(problems, &"#{Path.relative_to(&1.file, proj.root)}:#{&1.line}: #{&1.message}"))
+    end
+
     compiled = compile(proj)
     release_with = System.find_executable("mix") || raise(RuntimeError, "`mix` isn't in the PATH. `lynx build` needs it")
 
@@ -97,13 +102,14 @@ defmodule Lyn.Build do
         end
       end)
 
-    if problems != [] do
-      raise RuntimeError,
-            "Nothing was built, because of:\n  #{problems |> Enum.reverse() |> Enum.join("\n  ")}\n" <>
-              "(Modules of the app that a file needs while it is compiled are there with --boot, which runs the bootstrap file first)"
-    end
+    if problems != [], do: raise(RuntimeError, nothing_built(Enum.reverse(problems)))
 
     %{made_with: made_with(), root: proj.root, files: Enum.reverse(entries)}
+  end
+
+  defp nothing_built(problems) do
+    "Nothing was built, because of:\n  #{Enum.join(problems, "\n  ")}\n" <>
+      "(A module of the app that a file needs while it is compiled, for a struct or a macro, is there with --boot: that runs the bootstrap file first)"
   end
 
   defp compile_file(proj, file) do

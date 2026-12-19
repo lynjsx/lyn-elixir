@@ -29,7 +29,7 @@ end
 | SQL injection | Values travel apart from the SQL. Names of tables and columns are checked |
 | Too many fields | Models take only the columns you allow. `validate!` returns only the keys you named |
 | Guessing passwords | 600,000 rounds of PBKDF2. The same time for unknown names. `@rate_limit` for your sign-in |
-| Stolen or fixed sessions | Random ids that change at sign-in. Cookies are `HttpOnly`, `SameSite=Lax`, and `Secure` in production |
+| Stolen or fixed sessions | Random ids that change at sign-in, and are stored as hashes. Signing out ends a session on the server. Cookies are `HttpOnly`, `SameSite=Lax`, and `Secure` in production |
 | Open redirects | `Page.redirect` refuses other sites unless you say `external: true` |
 | Line breaks in headers and mails | Refused |
 | Paths such as `../../etc/passwd` | Refused in `public/` and in storage, through links too. Files that begin with a dot aren't served |
@@ -80,10 +80,11 @@ what visitors send.
 
 With `LYN_ENV=production`:
 
-- Visitors get `500 Internal Server Error`, never an exception's text. [Log them](endpoints.md#errors) to see them yourself.
+- Visitors get `500 Internal Server Error`, never an exception's text. `lynx start` writes them to the log, without the values that some of them carry. [Log them](endpoints.md#errors) your own way if you like.
 - The session cookie is `Secure`.
 - Mail has to have a transport, and the console a gate.
 - `App.hot` and `App.studio` raise.
+- `lynx start` refuses to run without an `APP_KEY`, with a file that doesn't compile, or with a middleware it can't find.
 
 `APP_ENV` is read when `LYN_ENV` isn't set. Any other value, such as `staging`, means development, with none of this.
 

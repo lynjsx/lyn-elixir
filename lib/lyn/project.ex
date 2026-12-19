@@ -219,27 +219,59 @@ defmodule Lyn.Project do
     :ok
   end
 
-  def check(%__MODULE__{} = proj) do
+  @doc """
+  Looks for mistakes in every file: in its markup and syntax, and with `names: true` also for variables, functions and
+  modules that don't exist. That runs the Elixir compiler, and with it the macros of the app.
+  """
+  def check(%__MODULE__{} = proj, opts \\ []) do
     files = source_files(proj)
 
-    problems =
-      Enum.flat_map(files, fn file ->
-        ns = namespace_for_file(proj, file)
+    {units, problems} =
+      files |> Enum.map(&check_file(proj, &1)) |> Enum.split_with(&is_struct/1)
 
-        try do
-          source = File.read!(file)
-          _ = FileCompiler.compile_source(source, file: file, namespace: ns)
-          []
-        rescue
-          e in CompileError ->
-            [%{file: e.file, line: e.line, column: e.column, message: e.message}]
+    problems = List.flatten(problems)
+    names = if problems == [] and Keyword.get(opts, :names, false), do: check_names(proj, units), else: []
+    %{files: length(files), problems: problems ++ names}
+  end
 
-          e ->
-            [%{file: file, line: 1, column: 1, message: Exception.message(e)}]
-        end
-      end)
+  defp check_names(proj, units) do
+    elsewhere = modules_elsewhere(proj)
+    loaded = fn name -> Code.ensure_loaded?(Module.concat([name])) end
 
-    %{files: length(files), problems: problems}
+    # (what a file uses of one further down is only there the second time)
+    for(unit <- units, FileCompiler.diagnose(unit) != [], do: unit)
+    |> Enum.flat_map(fn unit ->
+      for %{line: line, message: message} <- FileCompiler.diagnose(unit),
+          # Modules in the app's own .ex files are loaded by its bootstrap file, which `check` doesn't run
+          not Enum.any?(mentioned(message), &(not loaded.(&1) and (elsewhere == :any or &1 in elsewhere))),
+          do: %{file: unit.file, line: line, column: 1, message: message |> String.split("\n\n") |> hd() |> String.trim()}
+    end)
+  end
+
+  defp mentioned(message) do
+    ~r/(?:\A|\bmodule |\bstruct )([A-Z]\w*(?:\.[A-Z]\w*)*)/
+    |> Regex.scan(message, capture: :all_but_first)
+    |> List.flatten()
+    |> Enum.map(&String.replace_prefix(&1, "Elixir.", ""))
+  end
+
+  # A Mix project has more modules than those in its folder
+  defp modules_elsewhere(proj) do
+    if Enum.any?([proj.root, Path.dirname(proj.root)], &File.regular?(Path.join(&1, "mix.exs"))) do
+      :any
+    else
+      for file <- Path.wildcard(Path.join(proj.root, "**/*.{ex,exs}")),
+          [name] <- Regex.scan(~r/^\s*defmodule\s+([\w.]+)/m, File.read!(file), capture: :all_but_first),
+          into: MapSet.new(),
+          do: name
+    end
+  end
+
+  defp check_file(proj, file) do
+    FileCompiler.compile_source(File.read!(file), file: file, namespace: namespace_for_file(proj, file))
+  rescue
+    e in CompileError -> [%{file: e.file, line: e.line, column: e.column, message: e.message}]
+    e -> [%{file: file, line: 1, column: 1, message: Exception.message(e)}]
   end
 
   def compile_project(%__MODULE__{} = proj, opts \\ []) do

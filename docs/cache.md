@@ -1,55 +1,9 @@
 # Caching
 
-Lyn Elixir has no cache of its own, unlike some of Lyn's other versions. On the BEAM you need little for one: this page shows a small cache in memory, and how to let browsers keep answers.
-
-## Keep a value in memory
-
-ETS is the table store of Erlang. This module keeps values in it for a time:
-
-```elixir
-# app/cache.ex
-defmodule MyApp.Cache do
-  @table :my_app_cache
-
-  def start do
-    if :ets.whereis(@table) == :undefined, do: :ets.new(@table, [:named_table, :public, read_concurrency: true])
-    :ok
-  end
-
-  def remember(key, seconds, fun) do
-    now = System.monotonic_time(:second)
-
-    case :ets.lookup(@table, key) do
-      [{^key, value, until}] when until > now ->
-        value
-
-      _ ->
-        value = fun.()
-        :ets.insert(@table, {key, value, now + seconds})
-        value
-    end
-  end
-
-  def forget(key), do: :ets.delete(@table, key)
-end
-```
-
-An ETS table belongs to the process that makes it, and goes when that process ends. The bootstrap file runs in the process that starts the server, which stays, so make it there:
-
-```elixir
-# app/boot.exs
-Code.compile_file(Path.join(__DIR__, "cache.ex"))
-MyApp.Cache.start()
-```
-
-In a supervised application, make it in your `Application.start/2`.
-
-Use it for what is slow to work out and the same for everyone:
-
 ```elixir
 # ui/pages/stats.lynx
 def stats() do
-  MyApp.Cache.remember("stats", 60, fn ->
+  Cache.remember("stats", 60, fn ->
     %{"orders" => db("orders") |> Query.count()}
   end)
 end
@@ -59,12 +13,33 @@ def Stats() do
 end
 ```
 
-- Put what belongs to one visitor under a key with their id: `"cart:#{Auth.id()}"`.
-- Call `MyApp.Cache.forget("stats")` where the data changes, if a minute is too long to wait.
-- The table grows with the number of keys, as nothing removes old ones. For keys that come from visitors, use a library such as Cachex.
-- Two requests that miss at the same time both do the work.
+The function runs once, and its answer is used for 60 seconds. When many visitors ask at the same moment, one of them works it out and the others wait for it.
 
-Each node of a cluster has its own table. For a shared cache, use a Redis library in a Mix project. (`Lyn.Live` can talk to Redis, but only for [live data](live.md#more-than-one-server).)
+| Function | |
+| --- | --- |
+| `Cache.remember(key, seconds, fn -> ... end)` | The kept value, or a new one. `nil` for the seconds keeps it until it is forgotten |
+| `Cache.get(key, default)`, `Cache.put(key, value, seconds)` | |
+| `Cache.forget(key)` | Call it where the data changes, if a minute is too long to wait |
+| `Cache.has?(key)`, `Cache.ttl(key)` | Whether it is there, and for how many seconds more |
+| `Cache.flush()` | Empties it |
+
+In plain `.ex` files the name is `Lyn.Cache`.
+
+- Put what belongs to one visitor under a key with their id: `"cart:#{Auth.id()}"`. Otherwise one visitor sees what another one gets.
+- Values are kept as JSON. Maps come back with text as keys, and atoms as text. A value that isn't JSON, such as a date, raises.
+- When the function raises, nothing is kept.
+
+## Where values are kept
+
+In memory, unless you say otherwise in `.env` or in the bootstrap file:
+
+| `CACHE_STORE` | In the bootstrap file | |
+| --- | --- | --- |
+| `memory` | `Lyn.Cache.use_memory(max_entries: 10_000)` | Fastest. Gone after a restart, and each server has its own. The oldest go when it is full |
+| `file` | `Lyn.Cache.use_files("storage/cache")` | Stays. For several processes on one computer. `CACHE_PATH` names another folder |
+| `redis` | `Lyn.Cache.use_redis("redis://:secret@10.0.0.5:6379/0", prefix: "shop:cache:")` | For several servers. The address comes from `REDIS_URL`, the prefix from `CACHE_PREFIX` |
+
+`rediss://` is Redis over TLS. When Redis can't be reached, the app goes on without a cache, and the log says so once a minute.
 
 ## Values that hardly change
 
@@ -125,4 +100,4 @@ What Lyn sends by itself:
 
 ## Compiled files
 
-`.lyn-cache/` holds the Elixir code made from your `.lynx` files, for you to read. Deleting it does no harm, and `lynx cache` doesn't make the server start faster: see [CLI](cli.md#cache-and-clear).
+`.lyn-cache/` holds the Elixir code made from your `.lynx` files, for you to read. Deleting it does no harm, and `lynx cache` doesn't make the server start faster: see [CLI](cli.md#cache-and-clear). What [`lynx build`](cli.md#build) makes does.

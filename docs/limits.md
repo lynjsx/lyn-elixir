@@ -14,7 +14,7 @@ compile, with its line.
 
 ## Compiling
 
-- `lynx check` doesn't find misspelled variables and functions. `lynx cache` does.
+- `lynx check` finds names that don't exist, but doesn't check the arguments of components.
 - A component has one definition, without patterns in its arguments and without `when`.
 - A `def` with `rescue` in its own body works as a function, but isn't a server function. Put `try` inside it.
 
@@ -24,13 +24,14 @@ compile, with its line.
 - All processes share one connection. While a [transaction](database.md#transactions) runs, the others wait.
 - The builder has no functions to change a table, to count in groups, or for subqueries. Write SQL for these.
 
-## One node
+## Several servers
 
-These live in the memory of one BEAM node. They are gone after a restart, and a second node doesn't share them:
+Without a setting, these live in the memory of one BEAM node. They are gone after a restart, and a second server doesn't share them:
 
-- sessions, so a restart signs everybody out
-- rate limits, unless you keep them in a shared folder with `Lyn.Auth.RateLimiter.use_directory/1`
-- the list of service tokens and OAuth sign-ins that were used
+| | Instead |
+| --- | --- |
+| Sessions, rate limits, used service tokens and OAuth sign-ins | [`Lyn.Auth.keep_in`](auth-and-middleware.md#keep-sessions-after-a-restart): the database or Redis |
+| The cache | [`CACHE_STORE`](cache.md#where-values-are-kept): files or Redis |
 
 Jobs, schedules, live data and permissions are in the database.
 
@@ -38,18 +39,15 @@ Jobs, schedules, live data and permissions are in the database.
 
 - HTTP/1.1 without TLS, keep-alive, compression or WebSockets. Put nginx or Caddy in front.
 - Answers and files are read into memory whole, and there are no partial downloads (`Range`). Let the proxy serve large files and videos.
-- `lynx serve` has no place for middleware and no settings for the admin console. Use a [script of your own](getting-started.md#production).
 - The bootstrap file can't reach the app that is being served.
 
 ## Not in this version
 
 | | Instead |
 | --- | --- |
-| A cache | [A few lines with ETS](cache.md) |
 | A package on Hex | A Git dependency |
-| Starting all services with one command (`serve --split` only lists them) | Start each: see [Microservices](microservices.md) |
 | Nonces for a strict Content-Security-Policy | `'unsafe-inline'` for scripts, see [Security](security.md#headers) |
 | A client for browser tests | Wallaby or Playwright |
-| Pushing live data from Lyn's own server: browsers ask every one to eight seconds | [Mercure](live.md#more-than-one-server) |
+| `lynx build` for another system: what it makes runs where it was made | Build on a machine like the server |
 | Translations | Gettext, called from server code |
 | A VS Code extension | [A local one](editors.md#vs-code) |

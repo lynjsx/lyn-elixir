@@ -161,7 +161,7 @@ defmodule Lyn.ProductionTest do
         capture_io(:stderr, fn -> capture_io(fn -> assert Cli.run(["build", root, "--out=#{out}"]) == 1 end) end)
 
       assert errors =~ "Nothing was built"
-      assert errors =~ "ui/pages/oops.lynx"
+      assert errors =~ "ui/pages/oops.lynx:2: undefined variable"
       refute File.exists?(out)
     end
 

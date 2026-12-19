@@ -17,6 +17,7 @@ defmodule Lyn.DocsTest do
     "Admin" => Lyn.Admin,
     "AppTester" => Lyn.Testing.AppTester,
     "Auth" => Lyn.Auth,
+    "Cache" => Lyn.Cache,
     "Config" => Lyn.Config.Config,
     "Context" => Lyn.Context,
     "Cors" => Lyn.Http.Cors,

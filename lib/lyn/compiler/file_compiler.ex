@@ -124,6 +124,34 @@ defmodule Lyn.Compiler.FileCompiler do
     compiled
   end
 
+  @doc """
+  What the Elixir compiler has against a compiled file, without starting to use it: mistakes, and calls of functions that
+  don't exist, as `[%{line, message}]`.
+  """
+  def diagnose(%CompiledFile{elixir_code: code, file: file}) do
+    Code.compiler_options(ignore_module_conflict: true)
+
+    {result, diagnostics} =
+      Code.with_diagnostics(fn ->
+        try do
+          Code.compile_string(code, file)
+          :ok
+        rescue
+          e -> {:error, e}
+        end
+      end)
+
+    found =
+      for %{severity: severity, message: message, position: position} <- diagnostics,
+          severity == :error or message =~ ~r/\A\S+ is undefined/,
+          do: %{line: if(is_tuple(position), do: elem(position, 0), else: position), message: message}
+
+    case {result, found} do
+      {{:error, e}, []} -> [%{line: Map.get(e, :line) || 1, message: Exception.message(e)}]
+      _ -> Enum.uniq(found)
+    end
+  end
+
   def load_compiled!(%CompiledFile{elixir_code: code, file: file}) do
     Code.compiler_options(ignore_module_conflict: true)
 

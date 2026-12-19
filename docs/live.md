@@ -53,8 +53,9 @@ Lyn.Live.watch("tasks", fn _table, _action, context -> "board:#{context["where"]
 
 ### How fast
 
-The browser asks after a second, then after two, four and eight seconds while nothing happens, and starts over at one second when something does. It stops while its tab is hidden, and asks at once
-when the tab is shown. After a server function called from the same page, it asks right away, so your own changes show immediately. Tabs of one browser share what they hear.
+At once. The browser asks a first time after a second, and the server then keeps one answer open, over which it sends each note as it comes. Notes from another process or server take up to a second.
+
+When there is no place for an open answer, the browser asks: after a second, then after two, four and eight seconds while nothing happens, and from one second again when something does. It stops while its tab is hidden. Tabs of one browser share what they hear.
 
 All `live()` values on a page share one request, and an answer without news is an empty 304.
 
@@ -92,6 +93,26 @@ end
 Notes about tables only say what happened and the row's id, never its contents. What a visitor sees is what the server function gives them.
 
 > When one channel on a page is refused, the whole request is, and nothing on that page updates. `Forbidden channel: orders` in the browser's network tab names it.
+
+Lyn asks this function again before it sends a note over an open answer, and every 15 seconds. Who signs out, or loses a role, hears nothing more.
+
+### Open answers
+
+```elixir
+Lyn.Live.push(per_address: 100, total: 5_000)
+```
+
+| Option | Default | |
+| --- | --- | --- |
+| `per_browser` | `1` | Open answers for one session. A second tab asks, and shares what the first one hears |
+| `per_address` | `50` | For one address. An office or a phone network can have many people behind one |
+| `total` | `1000` | For this server |
+| `idle` | `600` | Seconds without a note after which an answer ends. The browser asks, and gets a new one |
+| `max_age` | `3600` | Seconds after which it ends in any case |
+| `check` | `15` | Seconds between two looks at who the visitor is |
+| `every` | `1.0` | Seconds between two looks for notes of other processes |
+
+`Lyn.Live.push(false)` turns it off. An address counts as one visitor behind a proxy that isn't in [`LYN_TRUSTED_PROXIES`](security.md#behind-a-proxy). The proxy must not collect the answer before it passes it on: in nginx, `proxy_buffering off` for `/_lyn/live`.
 
 ## Without a name
 
@@ -132,9 +153,9 @@ Notes are kept for an hour in the table `_lyn_live_events` of your database, so 
 Lyn.Live.use_redis("redis://:secret@10.0.0.5:6379/0", prefix: "shop:live")
 ```
 
-`rediss://` is Redis over TLS. Browsers still ask your server; Redis holds the notes.
+`rediss://` is Redis over TLS. Each server looks in Redis once a second and sends the notes to its own browsers.
 
-With a [Mercure](https://mercure.rocks) hub, browsers get notes pushed to them:
+With a [Mercure](https://mercure.rocks) hub, the hub holds the open connections instead of your server:
 
 ```elixir
 Lyn.Live.use_mercure("https://hub.example.com/.well-known/mercure", Lyn.Config.Env.require!("MERCURE_KEY"))
@@ -153,7 +174,7 @@ Lyn.Live.use_mercure("https://hub.example.com/.well-known/mercure", Lyn.Config.E
 }
 ```
 
-Send the answer's `cursor` as `since` next time. With `stream=1` the answer has the form of server-sent events, and ends after what there is: an `EventSource` comes back by itself after 1.5 seconds.
+Send the answer's `cursor` as `since` next time. With `stream=1` the answer stays open and has the form of server-sent events, for an `EventSource`. When there is no place for it, the status is 429.
 
 ## Common mistakes
 
@@ -161,4 +182,5 @@ Send the answer's `cursor` as `since` next time. With `stream=1` the answer has 
 | --- | --- |
 | Nothing updates, and `/_lyn/live` answers 403 | The channel isn't declared in the bootstrap file, or its function didn't return `true`. `user && user["id"] == 1` returns `nil` for guests, which is fine, but a row isn't `true` |
 | The list turns into something else after a change | `live()` didn't get a plain call to a server function: `live("tasks", db("tasks") \|> Query.get())`. Put the query in a function |
+| Changes show after some seconds, not at once | There was no place for an open answer, or a proxy collects it: see [Open answers](#open-answers) |
 | Changes by a worker or a script don't show | That process didn't run the bootstrap file, so it doesn't watch the table |

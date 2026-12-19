@@ -14,7 +14,9 @@ lynx serve examples/site   # another one
 | [`check`](#check) | Finds mistakes in markup and syntax |
 | [`list`](#list) | Shows pages, endpoints, components and server functions |
 | [`cache`, `clear`](#cache-and-clear) | Compiles everything once; removes compiled files |
-| [`compile`, `build`](#compile-and-build) | Shows what a file compiles to; makes one static page |
+| [`start`](#start) | Runs an app in production |
+| [`build`](#build) | Makes the folder to put on a server |
+| [`compile`](#compile) | Shows what a file compiles to |
 | [`make`, `make:model`, `make:migration`, `make:crud`](#make) | Makes files |
 | [`ui:list`, `ui:add`, `ui:export`, `ui:install`](ui-components.md) | Ready-made components |
 | [`migrate`, `migrate:status`, `migrate:rollback`](database.md#migrations) | Tables |
@@ -47,9 +49,9 @@ lynx serve --host=0.0.0.0 --port=4000
 | `--no-hot` | | No hot reloading, Studio or admin console |
 | `--root=Name` | `App`, or the last one | With a single file: the component to show |
 | `--service=name` | none | Be this service: see [Microservices](microservices.md) |
-| `--split` | | Prints the services it finds. It doesn't start them |
+| `--split`, `--replicas=2` | | Start every [service](microservices.md#run-them) as well, each that many times |
 
-It is a server for development: error pages show your code. In production use a [script of your own](getting-started.md#production).
+It is a server for development: error pages show your code. In production use [`lynx start`](#start).
 
 `Port 8080 is in use. Choose another one with --port` stops it when something else listens there.
 
@@ -65,8 +67,13 @@ OK: 12 .lynx file(s) checked, 0 problems.
 
 With `--format=github`, GitHub Actions shows each mistake at its line. `--format=json` is for other programs. The exit code is 1 when there is a mistake.
 
-It finds unclosed tags, forbidden attributes and Elixir syntax errors outside of markup. It doesn't find misspelled names, since it doesn't run the Elixir compiler, and not a syntax error inside `{...}`.
-`lynx cache` catches the first of these.
+It finds unclosed tags, forbidden attributes, syntax errors, and variables, functions and modules that don't exist:
+
+```text
+/srv/my-app/ui/pages/index.lynx:4:1: undefined variable "totl"
+```
+
+It doesn't run the bootstrap file. Your own modules in `.ex` files are known by their names, but their functions aren't checked; in a Mix project, neither are those of its packages.
 
 ## list
 
@@ -87,11 +94,34 @@ lynx cache
 Cached 12/12 file(s) in /srv/my-app/.lyn-cache
 ```
 
-This compiles every file in full and exits with 1 if one fails, so it is a good step for CI. The server compiles files when it starts, whether you ran this or not.
+This compiles every file in full and exits with 1 if one fails, and runs nothing of the app. The server compiles files when it starts, whether you ran this or not.
 
 `lynx clear` removes the folder `.lyn-cache`. It is safe at any time.
 
-## compile and build
+## start
+
+```bash
+lynx start --port=8080
+```
+
+Runs the project in production, with the middleware and the admin console of `lyn.json`: see [Production](getting-started.md#production). Options are `--host` and `--port`; without them it uses the variable `PORT`, then `server` in `lyn.json`, then `127.0.0.1:8080`.
+
+It stops with a message instead of starting when there is no `APP_KEY` of 32 bytes or more, when a file doesn't compile, or when a middleware doesn't exist.
+
+## build
+
+```bash
+lynx build --out=dist
+```
+
+Makes a folder to copy to a server: your app, compiled, with Erlang and Elixir. See [Production](getting-started.md#production). It needs `mix`.
+
+| Option | Default | |
+| --- | --- | --- |
+| `--out` | `dist` | An empty or new folder, or one that `lynx build` made. Files that the last build put there are replaced, others stay |
+| `--boot` | | Runs the bootstrap file first. Needed when a `.lynx` file uses a struct or a macro of your `.ex` files. It does what that file does, such as connecting to the database |
+
+## compile
 
 ```bash
 lynx compile ui/pages/index.lynx --out-ex=index.ex --out-js=index.js
@@ -106,8 +136,7 @@ Compiled /srv/my-app/ui/pages/index.lynx
 
 Read the two files to see what the server and the browser get.
 
-`lynx build page.lynx --out=dist --title="Hello"` renders the last component of one file, or `--root=Name`, to `dist/index.html` with the script beside it. Server functions don't work there, as there is no server.
-Given a folder, `build` only writes the browser script `lyn.js`.
+`lynx build page.lynx --out=dist --title="Hello"`, with a single file, renders the last component of one file, or `--root=Name`, to `dist/index.html` with the script beside it. Server functions don't work there, as there is no server.
 
 ## make
 
@@ -136,5 +165,4 @@ A folder at the end names another app: `lynx make:model Note ../shop`.
   with: { otp-version: "27", elixir-version: "1.18" }
 - run: git clone --depth 1 https://github.com/lynjsx/lyn-elixir ../lyn-elixir
 - run: ../lyn-elixir/bin/lynx check --format=github
-- run: ../lyn-elixir/bin/lynx cache
 ```

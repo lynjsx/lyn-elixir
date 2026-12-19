@@ -200,15 +200,9 @@ defmodule Lyn.Cli.Application do
 
     res =
       if File.regular?(target) and String.ends_with?(target, ".lynx") do
-        try do
-          _ = FileCompiler.compile_source(File.read!(target), file: target)
-          %{files: 1, problems: []}
-        rescue
-          e in Lyn.Compiler.CompileError ->
-            %{files: 1, problems: [%{file: e.file, line: e.line, column: e.column, message: e.message}]}
-        end
+        target |> Project.from_file() |> Project.check(names: true)
       else
-        load_project(target) |> Project.check()
+        target |> load_project() |> Project.check(names: true)
       end
 
     {stdout, stderr, code} = Reports.check(res, format)

@@ -45,7 +45,7 @@ A host name other than `localhost` has to be in `LYN_STUDIO_HOSTS`, or `/_lyn/hm
 
 `lynx serve --no-hot` starts without it, and without Studio. In production it can't run: `App.hot/2 (HMR & dev tooling) is refused in production`.
 
-In a [script of your own](getting-started.md#production), switch it on with `App.hot`:
+In a [script of your own](getting-started.md#a-script-of-your-own), switch it on with `App.hot`:
 
 ```elixir
 app = Lyn.app("lyn.json")
