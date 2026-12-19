@@ -152,6 +152,8 @@ __lyn.extend('live', ({ lyn, report }) => {
         clearTimeout(timer);
         timer = null;
       }
+      let opened = false;
+      es.onopen = () => { opened = true; };
       es.onmessage = (e) => {
         try {
           const ev = JSON.parse(e.data);
@@ -164,9 +166,11 @@ __lyn.extend('live', ({ lyn, report }) => {
         } catch (_) {}
       };
       es.onerror = () => {
-        // Hub unreachable or token expired: fall back smoothly to cursor polling
+        // Hub unreachable, token expired or connection at its end: fall back smoothly to cursor polling, which
+        // soon gets the next one
         es.close();
         if (eventSource === es) eventSource = null;
+        if (opened) stepIdx = 0;
         scheduleNext();
       };
     } catch (_) {
