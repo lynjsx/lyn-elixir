@@ -32,7 +32,7 @@ defmodule Kanban.App.BoardEngine do
     target_col = Db.table("columns") |> Query.where("id", target_column_id) |> Query.first()
 
     if is_nil(target_col) or to_int(target_col["project_id"]) != to_int(task["project_id"]) do
-      raise RuntimeError, "Invalid target column for this project."
+      raise Lyn.Runtime.RpcError, "Invalid target column for this project."
     end
 
     source_col_id = to_int(task["column_id"])
