@@ -18,7 +18,8 @@ defmodule Lyn.Config.Env do
     "PRIVATE",
     "CREDENTIAL",
     "DSN",
-    "WEBHOOK"
+    "WEBHOOK",
+    "REDIS"
   ]
 
   def min_secret_bytes, do: @min_secret_bytes

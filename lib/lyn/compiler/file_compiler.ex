@@ -1358,7 +1358,7 @@ defmodule Lyn.Compiler.FileCompiler do
     """
     defmodule #{mod_name} do
       import Lyn.Runtime.Helpers, warn: false
-      alias Lyn.{Auth, Context, Db, Live, Mail, Page, Permissions, Queue, Schedule, Storage}, warn: false
+      alias Lyn.{Auth, Cache, Context, Db, Live, Mail, Page, Permissions, Queue, Schedule, Storage}, warn: false
       alias Lyn.Db.{Query, Schema, Table}, warn: false
       alias Lyn.Http.{Request, Response, UploadedFile}, warn: false
       alias Lyn.Runtime.{Html, RawHtml, RpcError}, warn: false

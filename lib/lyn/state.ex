@@ -9,6 +9,7 @@ defmodule Lyn.State do
   @rate_limits_table :lyn_rate_limits
   @revocations_table :lyn_revocations
   @replay_table :lyn_replay_cache
+  @cache_table :lyn_cache
 
   @request_keys [
     :lyn_page,
@@ -34,6 +35,7 @@ defmodule Lyn.State do
     :lyn_db_after_commit,
     :lyn_db_query_log_req,
     :lyn_perm_cache,
+    :lyn_cache_computing,
     :lyn_mesh_hop,
     :lyn_mesh_client_ip,
     :lyn_admin_panel,
@@ -47,6 +49,7 @@ defmodule Lyn.State do
     ensure_table(@rate_limits_table, [:named_table, :set, :public, write_concurrency: true])
     ensure_table(@revocations_table, [:named_table, :set, :public, read_concurrency: true])
     ensure_table(@replay_table, [:named_table, :set, :public, write_concurrency: true])
+    ensure_table(@cache_table, [:named_table, :set, :public, read_concurrency: true])
     :ok
   end
 
@@ -69,6 +72,7 @@ defmodule Lyn.State do
   def rate_limits_table, do: (ensure_started(); @rate_limits_table)
   def revocations_table, do: (ensure_started(); @revocations_table)
   def replay_table, do: (ensure_started(); @replay_table)
+  def cache_table, do: (ensure_started(); @cache_table)
 
   def get_global(namespace, key, default \\ nil) do
     ensure_started()
@@ -133,6 +137,7 @@ defmodule Lyn.State do
     :ets.delete_all_objects(@rate_limits_table)
     :ets.delete_all_objects(@revocations_table)
     :ets.delete_all_objects(@replay_table)
+    :ets.delete_all_objects(@cache_table)
     reset_request_state()
   end
 end
