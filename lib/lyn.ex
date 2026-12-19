@@ -9,7 +9,7 @@ defmodule Lyn do
   alias Lyn.Project
   alias Lyn.Runtime.{ComponentRegistry, PageRenderer}
 
-  @version "0.1.0"
+  @version "0.1.1"
 
   def version, do: @version
 
