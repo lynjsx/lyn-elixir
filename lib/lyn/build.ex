@@ -255,6 +255,8 @@ defmodule Lyn.Build do
     root="$(CDPATH='' cd "$(dirname "$self")/.." && pwd -P)"
     version="$(cut -d' ' -f2 "$root/releases/start_erl.data")"
     export LYN_ENV="${LYN_ENV:-production}"
+    # Erlang wants one, and a service often has none
+    export HOME="${HOME:-$root}"
     export LYN_PACKAGE_ROOT="$root" LYN_COMPILED="$root/compiled.etf" LYN_CALLER_CWD="$root/app"
     # File names are UTF-8, also where no language is set, and Ctrl-C stops
     export ELIXIR_ERL_OPTIONS="+fnu +Bd ${ELIXIR_ERL_OPTIONS:-}"
