@@ -16,7 +16,7 @@ defmodule Lyn.Cli.Application do
   alias Lyn.Http.{App, Server}
   alias Lyn.Lsp.Server, as: LspServer
   alias Lyn.Runtime.{BrowserRuntime, ComponentRegistry, PageRenderer, ServerRegistry}
-  alias Lyn.Service.{Mesh, ServiceAuth}
+  alias Lyn.Service.{Mesh, ServiceAuth, Split}
   alias Lyn.Ui.UiKit
 
   @value_flags MapSet.new(~w(
@@ -140,6 +140,7 @@ defmodule Lyn.Cli.Application do
       Mesh.boot_from_env()
     end
 
+    Split.stop_with_parent()
     ComponentRegistry.set_debug(true)
     ServerRegistry.configure(debug: true)
 
@@ -153,10 +154,7 @@ defmodule Lyn.Cli.Application do
         proj = load_project(target)
         Project.boot(proj)
 
-        if split? do
-          svcs = Mesh.discover_services(proj)
-          IO.puts("Split mode discovered services: #{Enum.join(Map.keys(svcs), ", ")} (replicas=#{replicas})")
-        end
+        if split?, do: start_services(proj, target, port, replicas)
 
         app = rescue_message(fn -> App.new(proj) |> Lyn.Production.middleware() end)
         if hot?, do: App.hot(app), else: app
@@ -444,11 +442,8 @@ defmodule Lyn.Cli.Application do
     replicas = min(16, max(1, String.to_integer(Map.get(flags, "replicas", "1"))))
     svcs = Mesh.discover_services(proj)
 
-    {plan_map, _next_port} =
-      Enum.reduce(svcs, {%{}, base_port + 1}, fn {svc, _fns}, {acc, p} ->
-        urls = Enum.map(0..(replicas - 1), fn i -> "http://#{host}:#{p + i}" end)
-        {Map.put(acc, svc, urls), p + replicas}
-      end)
+    plan_map =
+      for {name, ports} <- Split.plan(Map.keys(svcs), base_port, replicas), into: %{}, do: {name, Enum.map(ports, &"http://#{host}:#{&1}")}
 
     IO.puts("LYN_SPLIT_SERVICES=#{JSON.encode!(plan_map)}")
     0
@@ -482,6 +477,21 @@ defmodule Lyn.Cli.Application do
     if cur_min != last_min, do: _ = Schedule.run_due(now)
     Process.sleep(1000)
     schedule_loop(cur_min)
+  end
+
+  defp start_services(proj, target, port, replicas) do
+    case Map.keys(Mesh.discover_services(proj)) do
+      [] ->
+        IO.puts("There are no services: no function has @service. Everything runs in this server")
+
+      names ->
+        IO.puts("Starting #{Enum.join(names, ", ")} (#{replicas} of each)")
+
+        case Split.start(target, Split.plan(names, port, replicas)) do
+          :ok -> :ok
+          {:error, message} -> throw({:cli_error, message})
+        end
+    end
   end
 
   defp rescue_message(fun) do
