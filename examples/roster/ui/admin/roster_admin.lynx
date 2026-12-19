@@ -1,0 +1,36 @@
+defmodule Roster.Ui.Admin.RosterAdmin do
+  alias Lyn.Db
+  alias Lyn.Db.Query
+
+  @admin group: "Roster", type: :stats, title: "Roster", order: 1
+  def roster_stats() do
+    %{
+      "employees" => Db.table("employees") |> Query.where("active", 1) |> Query.count(),
+      "departments" => Db.table("departments") |> Query.count(),
+      "shifts" => Db.table("shifts") |> Query.count(),
+      "open_shifts" => Db.table("shifts") |> Query.where_null("employee_id") |> Query.count()
+    }
+  end
+
+  @admin group: "Roster", type: :chart, title: "Shifts by department", order: 2
+  def shifts_by_department() do
+    for d <- Db.table("departments") |> Query.order_by("id", "ASC") |> Query.get() do
+      %{
+        "label" => d["name"],
+        "value" => Db.table("shifts") |> Query.where("department_id", d["id"]) |> Query.count(),
+        "color" => d["color"]
+      }
+    end
+  end
+
+  @admin group: "Roster",
+         type: :table,
+         title: "Staff",
+         order: 3,
+         columns: ["id", "name", "title", "role", "max_hours_week"]
+  def staff_list() do
+    for e <- Db.table("employees") |> Query.order_by("name", "ASC") |> Query.get() do
+      Map.take(e, ["id", "name", "title", "role", "max_hours_week"])
+    end
+  end
+end
