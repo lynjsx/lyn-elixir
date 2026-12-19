@@ -58,6 +58,9 @@ defmodule Lyn.Fixtures.Conditions do
     [
       {"md_local", "label = if n > 0, do: <b>some {n}</b>, else: <i>zero</i>", "label"},
       {"md_plain", "label = <b>{n}</b>", "label"},
+      {"md_fn_rows", "row = fn c -> <b key={c}>{c}</b> end\nitems = Enum.take([\"a\", \"b\", \"c\"], n)", "for c <- items, do: row.(c)"},
+      {"md_fn_mapped", "row = fn c -> <b key={c}>{c} of {n}</b> end", "Enum.map(Enum.take([\"a\", \"b\", \"c\"], n), row)"},
+      {"md_fn_one", "badge = fn t -> <i>{t}</i> end\nrow = fn c -> <b>{badge.(c)}</b> end", "row.(\"n is \#{n}\")"},
       {"md_static_in_branch", "badge = <em>new</em>", "if n > 0, do: badge"},
       {"md_list", "rows = for i <- Enum.take([1, 2, 3], n), do: <li key={i}>{i}</li>", "rows"},
       {"md_button", "reset = <button id=\"x\" onClick={fn -> n = 0 end}>{n}</button>", "reset"},

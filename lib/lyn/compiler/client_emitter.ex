@@ -72,7 +72,7 @@ defmodule Lyn.Compiler.ClientEmitter do
   def supports?(m, _) when m in ["ZIndex", "Lyn.Ui.ZIndex"], do: true
   def supports?(_, _), do: nil
 
-  @lyn_modules ~w(Auth Context Db Live Mail Queue Schedule Storage)
+  @lyn_modules ~w(Auth Cache Context Db Live Mail Queue Schedule Storage)
 
   @doc """
   Whether browser code can call `mod.fun`: `:ok` when the browser has it, when it's one of the browser's own objects, or

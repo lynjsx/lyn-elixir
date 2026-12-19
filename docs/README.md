@@ -28,7 +28,7 @@ New here? Read [Getting Started](getting-started.md), then [Components](componen
 | --- | --- |
 | [Endpoints and Validation](endpoints.md) | JSON, forms, webhooks, streams, every rule of `validate!` |
 | [Database, Models and Migrations](database.md) | SQLite, queries, transactions, models |
-| [Caching](cache.md) | Keep values in memory, and answers in the browser |
+| [Caching](cache.md) | Keep values in memory, files or Redis, and answers in the browser |
 | [Uploads and Storage](uploads-and-storage.md) | Files, progress, local disks and S3 |
 | [Mail](mail.md) | SMTP and mail services, mails as components |
 | [Auth, Sessions and Middleware](auth-and-middleware.md) | Sign-in, guards, tokens, OAuth, CORS |

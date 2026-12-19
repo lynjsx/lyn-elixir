@@ -22,6 +22,7 @@ defmodule Lyn.Http.App do
   alias Lyn.Dev.{ErrorPage, Hmr, Profiler, Studio}
   alias Lyn.Http.{Attributes, Pipeline, Request, Response, SecurityHeaders}
   alias Lyn.Live
+  alias Lyn.Live.Push
   alias Lyn.Project
   alias Lyn.Routing.{Endpoints, Pages}
   alias Lyn.Runtime.{BrowserRuntime, ComponentRegistry, ServerRegistry}
@@ -292,27 +293,23 @@ defmodule Lyn.Http.App do
               Response.json(%{"error" => "Forbidden channel: #{forbidden}"}, 403)
 
             nil ->
-              since_raw = Map.get(req.query, "since") || Request.header(req, "last-event-id") || "0"
-              since = case Integer.parse(to_string(since_raw)) do {n, _} when n >= 0 -> n; _ -> 0 end
-              data = Live.since(channels, since)
-              hub = Live.hub_connection_for(channels)
+              # (an EventSource that comes back by itself still has the old `since` in its address)
+              since =
+                [Map.get(req.query, "since"), Request.header(req, "last-event-id")]
+                |> Enum.map(fn raw -> case Integer.parse(to_string(raw)) do {n, _} when n >= 0 -> n; _ -> 0 end end)
+                |> Enum.max()
 
               accept = String.downcase(Request.header(req, "accept", ""))
-              stream? = Map.get(req.query, "stream") == "1" or String.contains?(accept, "text/event-stream")
 
-              if stream? do
-                sse_body =
-                  if data["events"] == [] do
-                    "retry: 1500\n: cursor #{data["cursor"]}\n\n"
-                  else
-                    "retry: 1500\n" <>
-                      Enum.map_join(data["events"], "", fn ev ->
-                        "id: #{ev["id"]}\ndata: #{JSON.encode!(ev)}\n\n"
-                      end)
-                  end
-
-                Response.sse(sse_body)
+              if Map.get(req.query, "stream") == "1" or String.contains?(accept, "text/event-stream") do
+                if Push.offer?(req, channels) do
+                  Response.sse(fn emit -> Push.stream(emit, req, channels, since) end)
+                else
+                  Response.json(%{"error" => "No place for another open answer. Ask without stream=1"}, 429, %{"Retry-After" => "8"})
+                end
               else
+                data = Live.since(channels, since)
+                hub = Live.hub_connection_for(channels) || own_push(req, channels, data["cursor"])
                 etag = "W/\"live-#{data["cursor"]}\""
 
                 if is_nil(hub) and data["events"] == [] and Request.header(req, "if-none-match") == etag do
@@ -324,6 +321,13 @@ defmodule Lyn.Http.App do
               end
           end
       end
+    end
+  end
+
+  # Where Lyn's browser script goes on listening, if there is a place for it
+  defp own_push(req, channels, cursor) do
+    if Push.offer?(req, channels) do
+      %{"hubUrl" => "#{Live.path()}?" <> URI.encode_query(%{"stream" => "1", "channels" => Enum.join(channels, ","), "since" => cursor})}
     end
   end
 
@@ -454,10 +458,15 @@ defmodule Lyn.Http.App do
     end)
   end
 
+  # The session is written here. When that fails the visitor is told, not left with an answer that says it went well
   defp attach_session_cookies(resp, req) do
     Enum.reduce(Session.response_cookies(req), resp, fn c, acc ->
       Response.add_cookie(acc, c)
     end)
+  rescue
+    e ->
+      ServerRegistry.report(e, "the session of #{req.method} #{req.path}")
+      generic_500(req)
   end
 
   defp generic_500(req) do

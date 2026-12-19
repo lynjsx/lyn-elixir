@@ -152,8 +152,7 @@ any:
 1 problem(s) in 4 file(s)
 ```
 
-It doesn't run the Elixir compiler, so a misspelled variable or function passes. `lynx cache` does: it exits with 1 when a
-file doesn't compile, and prints the compiler's message. Run both in CI.
+It finds variables, functions and modules that don't exist, too. Run it in CI.
 
 `lynx list` shows the pages, endpoints, components and server functions Lyn found:
 
@@ -246,6 +245,10 @@ These variables mean something to Lyn:
 | --- | --- |
 | `LYN_ENV`, `APP_ENV` | `production` (or `prod`) turns on production rules. `LYN_ENV` is read first |
 | `APP_KEY` | Signs tokens, temporary file URLs and the OAuth cookie. At least 32 bytes in production |
+| `SESSION_STORE` | `memory`, `database` or `redis`: where [sessions](auth-and-middleware.md#keep-sessions-after-a-restart) are kept |
+| `CACHE_STORE`, `CACHE_PATH`, `CACHE_PREFIX` | Where the [cache](cache.md#where-values-are-kept) is |
+| `REDIS_URL` | The Redis server for both, such as `redis://:secret@10.0.0.5:6379/0` |
+| `PORT` | The port of `lynx start` |
 | `SESSION_SECURE_COOKIE` | `true` or `false`: the `Secure` flag of the session cookie. By default on in production and over HTTPS |
 | `LYN_TRUSTED_PROXIES` | Addresses or ranges of your reverse proxies, separated by commas (see [Security](security.md)) |
 | `LYN_ADMIN_PASSWORD_HASH`, `LYN_ADMIN_PASSWORD`, `LYN_ADMIN_EMAIL`, `LYN_ADMIN_HOSTS` | The admin console's login (see [Admin](admin.md)) |
@@ -254,33 +257,39 @@ These variables mean something to Lyn:
 
 ## Production
 
-`lynx serve` is the development server. With `LYN_ENV=production` it refuses to start its development tools:
+```bash
+lynx build --out=dist
+```
 
 ```text
-** (RuntimeError) App.hot/2 (HMR & dev tooling) is refused in production (LYN_ENV/APP_ENV=production)
+Built 12 file(s) to /srv/my-app/dist. Start it there with ./start
+Left out: .env, database/app.sqlite
 ```
 
-`lynx serve --no-hot` starts, but has no place for middleware or the admin console. Write a small script instead, where you
-build the app yourself:
-
-```elixir
-# server.exs
-alias Lyn.Http.{App, Server}
-
-app =
-  Lyn.app("lyn.json")
-  |> App.admin(ability: "admin")
-
-{:ok, server} = Server.start(app, host: "127.0.0.1", port: 4000)
-IO.puts("Listening on port #{server.port}")
-Process.sleep(:infinity)
-```
-
-Run it in a Mix project that has `:lyn` as a dependency:
+Copy the folder to your server and start it there. It has Erlang, Elixir and Lyn in it, and your files compiled; the server only needs the library of SQLite (`libsqlite3-0` on Ubuntu).
 
 ```bash
-LYN_ENV=production APP_KEY="$(openssl rand -hex 32)" mix run --no-halt server.exs
+APP_KEY="..." DB_DSN="sqlite:/var/lib/my-app/app.sqlite" ./start --port=8080
 ```
+
+- Build on the same system and kind of processor as the server's.
+- Secrets, databases, `storage/`, `test/` and hidden files stay out, and links too. Give the server its settings as environment variables.
+- Keep the database and [storage](uploads-and-storage.md) outside of the folder, so that the next version can replace it.
+- The other commands are there as well: `bin/lynx migrate`, `bin/lynx queue:work`, `bin/lynx schedule:work`.
+
+Without building, `lynx start` runs a project in production from where it is. Both follow `lyn.json`:
+
+```json
+{
+  "sources": { "ui": "App.Ui" },
+  "bootstrap": "app/boot.exs",
+  "server": { "host": "127.0.0.1", "port": 8080 },
+  "middleware": [{ "use": "cors", "allowed_origins": ["https://app.example.com"] }],
+  "admin": { "ability": "admin" }
+}
+```
+
+See [Middleware](auth-and-middleware.md#middleware) and [the admin console](admin.md#in-production). `lynx start` always applies the rules of production, whatever `LYN_ENV` says, and refuses to start without an `APP_KEY`. `lynx serve` is the server for development.
 
 Generate `APP_KEY` once and keep it: a new one ends every signed token and temporary URL.
 
@@ -288,10 +297,29 @@ Before you open it to the world:
 
 - Put a reverse proxy (nginx, Caddy) in front for HTTPS, compression and static files, and list its address in
   `LYN_TRUSTED_PROXIES`. The built-in server speaks HTTP/1.1 without TLS and closes each connection after its response.
-- In a supervised application, start the app from your own supervision tree, or mount it in a Plug server such as Bandit: see
-  [Phoenix and Plug](phoenix-and-plug.md).
-- Sessions, rate limits and the replay protection of service tokens live in the memory of one BEAM node. Run one node, or
-  read [Limits](limits.md) first.
+- Keep [sessions](auth-and-middleware.md#keep-sessions-after-a-restart) in the database, or everyone is signed out by a restart. New apps do.
+- With several servers, read [Limits](limits.md#several-servers) first.
+
+### A script of your own
+
+In a Mix project that has `:lyn` as a dependency, you can start the server from your code:
+
+```elixir
+# server.exs
+alias Lyn.Http.Server
+
+app = "lyn.json" |> Lyn.Project.from_config() |> Lyn.Production.app()
+
+{:ok, server} = Server.start(app, host: "127.0.0.1", port: 4000)
+IO.puts("Listening on port #{server.port}")
+Process.sleep(:infinity)
+```
+
+```bash
+LYN_ENV=production APP_KEY="..." mix run --no-halt server.exs
+```
+
+`Lyn.Production.app/1` adds the middleware and the console of `lyn.json`. `Lyn.app("lyn.json")` leaves them out, for `App.use_middleware` and `App.admin`. To mount an app in a Plug server such as Bandit, see [Phoenix and Plug](phoenix-and-plug.md).
 
 ## Common mistakes
 

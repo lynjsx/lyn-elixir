@@ -69,6 +69,9 @@ defmodule Lyn.Db do
     end
   end
 
+  @doc false
+  def connection_pid(name), do: ensure_connected!(to_string(name)).pid
+
   def driver(name \\ "default") do
     name = to_string(name)
 

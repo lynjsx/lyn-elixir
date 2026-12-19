@@ -51,7 +51,7 @@ end
 - `live` updates the list for everyone who has the page open.
 - A page without state ships none of its own JavaScript.
 
-Version 0.1.2 is a preview: read [Limits](docs/limits.md) before you rely on it. Lyn also exists for [PHP, Rails, Python, Go and other languages](https://lynjsx.com).
+Version 0.2.0 is a preview: read [Limits](docs/limits.md) before you rely on it. Lyn also exists for [PHP, Rails, Python, Go and other languages](https://lynjsx.com).
 
 ## Quickstart
 
@@ -120,6 +120,7 @@ For AI assistants there is [llms.txt](llms.txt).
 ```bash
 mix test
 node test/js/test_browser_js_runtime.mjs
+node test/js/test_runtime_parts.mjs
 ```
 
 `test/docs_test.exs` compiles the code in the guides and checks their links.

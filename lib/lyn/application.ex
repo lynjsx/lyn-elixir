@@ -7,6 +7,9 @@ defmodule Lyn.Application do
     Lyn.State.ensure_started()
 
     children = [
+      Lyn.Cache.Locks,
+      Lyn.Sweeper,
+      Lyn.Live.Push,
       {DynamicSupervisor, strategy: :one_for_one, name: Lyn.Db.PortSupervisor}
     ]
 

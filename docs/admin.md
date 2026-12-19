@@ -175,7 +175,15 @@ Under `lynx serve` the console only answers your own machine. Without a `users` 
 
 ### In production
 
-`lynx serve --no-hot` has no console. Add it in your [server script](getting-started.md#production), and say who may enter:
+Say in `lyn.json` who may enter, and [`lynx start`](getting-started.md#production) has the console:
+
+```json
+{ "sources": { "ui": "App.Ui" }, "bootstrap": "app/boot.exs", "admin": { "ability": "admin", "title": "Tea House" } }
+```
+
+It takes `ability`, `title`, `allowed_hosts`, `require_login` and `auto_discover` of the table below. `"admin": true` is for a password in the environment. Without `admin` there is no console.
+
+In a [script of your own](getting-started.md#a-script-of-your-own):
 
 ```elixir
 app =

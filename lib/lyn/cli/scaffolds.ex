@@ -151,6 +151,7 @@ defmodule Lyn.Cli.AppScaffold do
       dsn = Lyn.Config.Env.get("DB_DSN", "sqlite:" <> Path.join(root, "database/app.sqlite"))
       Lyn.Db.connect(dsn, wal: true)
       Lyn.Db.Migrator.new(Path.join(root, "database/migrations")) |> Lyn.Db.Migrator.migrate()
+      Lyn.Auth.keep_in(:database)
       Lyn.Auth.configure(table: "users", login_redirect: "/login")
       Lyn.Auth.define_gate("admin", fn u -> u["role"] == "admin" end)
       """,

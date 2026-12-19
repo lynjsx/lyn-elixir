@@ -132,6 +132,14 @@ defmodule Lyn.Testing.AppTester do
     request(t, "POST", t.app.rpc_path, JSON.encode!(%{"fn" => fn_name, "args" => args}), h)
   end
 
+  @doc """
+  Asks for what happened in `channels` after event number `since`, as a browser with `live()` does. The answer is JSON:
+  `events` and the `cursor` for the next time; 403 when one of the channels isn't open to this visitor.
+  """
+  def live(t, channels, since \\ 0, headers \\ %{}) do
+    get(t, "/_lyn/live?" <> URI.encode_query(%{"channels" => channels |> List.wrap() |> Enum.join(","), "since" => since}), headers)
+  end
+
   def post_multipart(t, uri, fields \\ %{}, files \\ %{}, headers \\ %{}) do
     boundary = "LynBoundary" <> (:crypto.strong_rand_bytes(8) |> Base.encode16(case: :lower))
 
@@ -157,8 +165,9 @@ defmodule Lyn.Testing.AppTester do
 
     cookies =
       if t.user != nil do
-        Session.reset()
+        Lyn.State.reset_request_state()
         Auth.login(t.user)
+        Session.save()
         Map.put(t.cookies, Session.cookie_name(), Session.id())
       else
         t.cookies

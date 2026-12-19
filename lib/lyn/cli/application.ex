@@ -16,7 +16,7 @@ defmodule Lyn.Cli.Application do
   alias Lyn.Http.{App, Server}
   alias Lyn.Lsp.Server, as: LspServer
   alias Lyn.Runtime.{BrowserRuntime, ComponentRegistry, PageRenderer, ServerRegistry}
-  alias Lyn.Service.{Mesh, ServiceAuth}
+  alias Lyn.Service.{Mesh, ServiceAuth, Split}
   alias Lyn.Ui.UiKit
 
   @value_flags MapSet.new(~w(
@@ -105,9 +105,8 @@ defmodule Lyn.Cli.Application do
     root_comp = Map.get(flags, "root")
     title = Map.get(flags, "title", "Lyn App")
 
-    File.mkdir_p!(out_dir)
-
     if File.regular?(target) and String.ends_with?(target, ".lynx") do
+      File.mkdir_p!(out_dir)
       compiled = FileCompiler.compile_and_load!(File.read!(target), file: target)
       comp = root_comp || (List.last(compiled.components) && List.last(compiled.components).fqn)
       html = PageRenderer.render_document(comp, %{}, title: title, runtime_url: "./lyn.js")
@@ -116,10 +115,9 @@ defmodule Lyn.Cli.Application do
       IO.puts("Built static output to #{out_dir}/index.html")
       0
     else
-      proj = load_project(target)
-      res = Project.boot(proj)
-      File.write!(Path.join(out_dir, "lyn.js"), BrowserRuntime.script("lyn"))
-      IO.puts("Built project (#{res.total} files) to #{out_dir}")
+      res = rescue_message(fn -> Lyn.Build.make(load_project(target), out_dir, boot: Map.has_key?(flags, "boot")) end)
+      IO.puts("Built #{res.files} file(s) to #{out_dir}. Start it there with ./start")
+      if res.left_out != [], do: IO.puts("Left out: #{Enum.join(res.left_out, ", ")}")
       0
     end
   end
@@ -142,6 +140,7 @@ defmodule Lyn.Cli.Application do
       Mesh.boot_from_env()
     end
 
+    Split.stop_with_parent()
     ComponentRegistry.set_debug(true)
     ServerRegistry.configure(debug: true)
 
@@ -155,12 +154,9 @@ defmodule Lyn.Cli.Application do
         proj = load_project(target)
         Project.boot(proj)
 
-        if split? do
-          svcs = Mesh.discover_services(proj)
-          IO.puts("Split mode discovered services: #{Enum.join(Map.keys(svcs), ", ")} (replicas=#{replicas})")
-        end
+        if split?, do: start_services(proj, target, port, replicas)
 
-        app = App.new(proj)
+        app = rescue_message(fn -> App.new(proj) |> Lyn.Production.middleware() end)
         if hot?, do: App.hot(app), else: app
       end
 
@@ -179,21 +175,34 @@ defmodule Lyn.Cli.Application do
     end
   end
 
+  defp dispatch("start", pos, flags) do
+    proj = load_project(resolve_target(List.first(pos)))
+    port = if flags["port"], do: port!(flags["port"])
+
+    case rescue_message(fn -> Lyn.Production.start(proj, host: flags["host"], port: port) end) do
+      {:ok, server, notes} ->
+        Enum.each(notes, &IO.puts(:stderr, "Note: #{&1}"))
+        IO.puts("Listening on http://#{server.host}:#{server.port}")
+        Process.sleep(:infinity)
+        0
+
+      {:error, :eaddrinuse} ->
+        throw({:cli_error, "The port is in use. Choose another one with --port"})
+
+      {:error, reason} ->
+        throw({:cli_error, "Can't listen there: #{:inet.format_error(reason)}"})
+    end
+  end
+
   defp dispatch("check", pos, flags) do
     target = resolve_target(List.first(pos))
     format = Map.get(flags, "format", "text")
 
     res =
       if File.regular?(target) and String.ends_with?(target, ".lynx") do
-        try do
-          _ = FileCompiler.compile_source(File.read!(target), file: target)
-          %{files: 1, problems: []}
-        rescue
-          e in Lyn.Compiler.CompileError ->
-            %{files: 1, problems: [%{file: e.file, line: e.line, column: e.column, message: e.message}]}
-        end
+        target |> Project.from_file() |> Project.check(names: true)
       else
-        load_project(target) |> Project.check()
+        target |> load_project() |> Project.check(names: true)
       end
 
     {stdout, stderr, code} = Reports.check(res, format)
@@ -427,11 +436,8 @@ defmodule Lyn.Cli.Application do
     replicas = min(16, max(1, String.to_integer(Map.get(flags, "replicas", "1"))))
     svcs = Mesh.discover_services(proj)
 
-    {plan_map, _next_port} =
-      Enum.reduce(svcs, {%{}, base_port + 1}, fn {svc, _fns}, {acc, p} ->
-        urls = Enum.map(0..(replicas - 1), fn i -> "http://#{host}:#{p + i}" end)
-        {Map.put(acc, svc, urls), p + replicas}
-      end)
+    plan_map =
+      for {name, ports} <- Split.plan(Map.keys(svcs), base_port, replicas), into: %{}, do: {name, Enum.map(ports, &"http://#{host}:#{&1}")}
 
     IO.puts("LYN_SPLIT_SERVICES=#{JSON.encode!(plan_map)}")
     0
@@ -467,6 +473,34 @@ defmodule Lyn.Cli.Application do
     schedule_loop(cur_min)
   end
 
+  defp start_services(proj, target, port, replicas) do
+    case Map.keys(Mesh.discover_services(proj)) do
+      [] ->
+        IO.puts("There are no services: no function has @service. Everything runs in this server")
+
+      names ->
+        IO.puts("Starting #{Enum.join(names, ", ")} (#{replicas} of each)")
+
+        case Split.start(target, Split.plan(names, port, replicas)) do
+          :ok -> :ok
+          {:error, message} -> throw({:cli_error, message})
+        end
+    end
+  end
+
+  defp rescue_message(fun) do
+    fun.()
+  rescue
+    e in [RuntimeError, ArgumentError] -> throw({:cli_error, Exception.message(e)})
+  end
+
+  defp port!(text) do
+    case Integer.parse(text) do
+      {n, ""} when n in 0..65_535 -> n
+      _ -> throw({:cli_error, "#{inspect(text)} isn't a port"})
+    end
+  end
+
   defp resolve_target(nil), do: caller_cwd()
   defp resolve_target(path), do: resolve_cwd_path(path)
 
@@ -483,7 +517,7 @@ defmodule Lyn.Cli.Application do
 
   defp help_text do
     """
-    Lyn Elixir (lynx v0.1.2) — Full-stack Elixir + JSX (.lynx) framework
+    Lyn Elixir (lynx v0.2.0) — Full-stack Elixir + JSX (.lynx) framework
 
     Usage:
       lynx new <dir> [--minimal|--api|--saas]    Scaffold a new Lyn Elixir project
@@ -491,7 +525,9 @@ defmodule Lyn.Cli.Application do
       lynx check [target] [--format=text|github|json]
       lynx list [target] [--json]
       lynx compile <file.lynx> [--out-ex=...] [--out-js=...]
-      lynx build [target] [--out=dist] [--root=App] [--title="Lyn App"]
+      lynx build [target] [--out=dist] [--boot]  Make the folder to put on a server, with Erlang and Elixir in it
+      lynx build <file.lynx> [--out=dist] [--root=App] [--title="Lyn App"]
+      lynx start [target] [--host=127.0.0.1] [--port=8080]  Run in production, by lyn.json
       lynx cache [target] / lynx clear [target]
       lynx make <Folder/Component> [--island]
       lynx make:model <Name> [--migration]

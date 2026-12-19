@@ -23,7 +23,8 @@ export LYN_PACKAGE_ROOT="$ROOT_DIR"
 IO_ENCODING=()
 if [ "${1:-}" = "lsp" ]; then IO_ENCODING=(--erl "-kernel standard_io_encoding latin1"); fi
 
-exec elixir ${IO_ENCODING[@]+"${IO_ENCODING[@]}"} \
+# +Bd: Ctrl-C stops at once, instead of asking
+exec elixir --erl "+Bd" ${IO_ENCODING[@]+"${IO_ENCODING[@]}"} \
   -pa "$EBIN" \
   -e 'Application.ensure_all_started(:lyn); Lyn.Cli.Application.main(System.argv())' \
   -- "$@"

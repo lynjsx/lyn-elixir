@@ -66,6 +66,7 @@ Lyn.Db.Migrator.new(Path.expand("../database/migrations", __DIR__)) |> Lyn.Db.Mi
 | `post(client, path, map)`, `put`, `patch` | Sends JSON. Text is sent as it is, for which you set the header: `post(client, path, "a=1", %{"content-type" => "application/x-www-form-urlencoded"})` |
 | `rpc(client, "App.Ui.Pages.save_note", ["Buy tea"])` | Calls a server function by its full name, as the browser does |
 | `post_multipart(client, path, fields, files)` | See [Uploads](#uploads) |
+| `live(client, ["tasks"], since)` | Asks for the news of [channels](live.md), as a page does. See [Live data](#live-data) |
 | `with_header(client, name, value)`, `with_cookie`, `with_ip` | A client that sends these from now on |
 | `acting_as(client, user)` | Signed in as that user |
 
@@ -125,6 +126,20 @@ client
 
 `Storage.fake()` uses a temporary folder for the disk `local`.
 
+## Live data
+
+```elixir
+before = client |> AppTester.live(["tasks"]) |> TestResponse.json()
+client |> AppTester.acting_as(ada) |> AppTester.rpc("App.Ui.Pages.add_task", ["Buy tea"])
+
+news = client |> AppTester.live(["tasks"], before["cursor"]) |> TestResponse.json()
+[%{"channel" => "tasks", "event" => "insert"}] = news["events"]
+
+client |> AppTester.live(["inbox:1"]) |> TestResponse.assert_status!(403)
+```
+
+The last line tests who may listen.
+
 ## Mail, jobs and time
 
 ```elixir
@@ -164,4 +179,4 @@ Port `0` picks a free one.
 
 ## Check the files
 
-`lynx check` and `lynx cache` in CI find mistakes before any test: see [CLI](cli.md#in-ci).
+`lynx check` in CI finds mistakes before any test: see [CLI](cli.md#in-ci).

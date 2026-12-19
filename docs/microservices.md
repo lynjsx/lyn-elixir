@@ -37,6 +37,21 @@ LYN_SPLIT_SERVICES={"billing":["http://127.0.0.1:8081"]}
 
 ## Run them
 
+```bash
+lynx serve --split --replicas=2
+```
+
+```text
+Starting billing (2 of each)
+[billing:8081] Lyn Elixir dev server listening on http://127.0.0.1:8081
+[billing:8082] Lyn Elixir dev server listening on http://127.0.0.1:8082
+Lyn Elixir dev server listening on http://127.0.0.1:8080
+```
+
+Each service is a process of its own, on the ports after the web server's. One that crashes is started again, and all of them end with the web server, however that ends. If there is no `INTERNAL_SERVICE_KEY`, they get one for this run.
+
+### On servers
+
 Every server runs the same project. Two variables tell them apart, and a third is a secret that they share:
 
 | Variable | On | Holds |
@@ -49,10 +64,10 @@ Every server runs the same project. Two variables tell them apart, and a third i
 export INTERNAL_SERVICE_KEY="$(openssl rand -hex 32)"
 
 # the service
-LYN_SERVICE=billing lynx serve --host=0.0.0.0 --port=4001
+LYN_SERVICE=billing lynx start --host=10.0.0.5 --port=4001
 
 # the web server
-LYN_SPLIT_SERVICES='{"billing": ["http://billing:4001"]}' lynx serve --port=8080
+LYN_SPLIT_SERVICES='{"billing": ["http://billing:4001"]}' lynx start --port=8080
 ```
 
 The browser still talks to the web server only. That signs the call and sends it on, with the visitor and their address, so `Auth.user()`, `@auth` and `@rate_limit` work in the service as they do elsewhere. The answer, or the `RpcError`, goes
@@ -60,8 +75,6 @@ back the same way.
 
 With several addresses for a service, calls take turns. If one can't be reached or answers with a 500, the next one gets the call, so a function may run twice: make that harmless. When none answers, the visitor gets 503
 `All instances of service 'billing' failed`.
-
-`lynx serve --split` prints the services, and starts nothing.
 
 ### Addresses
 
@@ -120,7 +133,7 @@ end
 
 The caller makes the token with `ServiceAuth.issue("rates", body, caller: "billing")` and sends it as `Authorization: Bearer <token>`, with exactly that body.
 
-Used signatures are remembered in the memory of one node. If a service runs on several, share them: `ServiceAuth.prevent_replay(fn id, expires -> ... end)`, which returns `true` for an id it hasn't seen.
+Used signatures are remembered where [sessions](auth-and-middleware.md#keep-sessions-after-a-restart) are. If a service runs on several servers, use `Lyn.Auth.keep_in(:database)` or Redis there, so that a signature used at one isn't good at another.
 
 ## Common mistakes
 

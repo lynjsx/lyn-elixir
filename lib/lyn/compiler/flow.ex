@@ -286,6 +286,13 @@ defmodule Lyn.Compiler.Flow do
   defp binding_info({:children, _}), do: %{children: true, jsx: true}
   defp binding_info({:src, _, _, _, info}), do: info
   defp binding_info({:let, _, _, _, _, info}), do: info
+  # A function: what it gives may be markup. One that calls itself is looked into once.
+  defp binding_info({:handler, key}) do
+    {f, sc} = Map.fetch!(get(:handlers), key)
+    i = info(f, Map.reject(sc, fn {_, b} -> b == {:handler, key} end))
+    %{i | dynamic: true}
+  end
+
   defp binding_info(_), do: %{dynamic: true}
 
   defp merge_info(a, b), do: Map.merge(a, b, fn _k, x, y -> x or y end)
@@ -1689,8 +1696,21 @@ defmodule Lyn.Compiler.Flow do
   @doc "The functions written in the component that its browser code calls: `[{name, function}]`."
   def used_handlers, do: get(:handler_js) |> Enum.sort()
 
-  @doc "Whether the server's own code calls the function called `name`: then it needs it too."
-  def server_calls?(name, asts), do: Enum.any?(asts, &MapSet.member?(free(&1), name))
+  @doc """
+  Which of the component's functions (`stmts`, as `name = fn ... end` in their order) the server needs: those its own
+  code (`asts`) calls, and those that one of these calls in turn.
+  """
+  def server_functions(stmts, asts) do
+    {names, _} =
+      stmts
+      |> Enum.reverse()
+      |> Enum.reduce({MapSet.new(), union(Enum.map(asts, &free/1))}, fn {:=, _, [{var, _, _}, f]}, {names, read} ->
+        s = Atom.to_string(var)
+        if MapSet.member?(read, s), do: {MapSet.put(names, s), MapSet.union(read, free(f))}, else: {names, read}
+      end)
+
+    names
+  end
 
   # --- Conditions ------------------------------------------------------------------------------------------------------
 

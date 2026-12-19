@@ -1,6 +1,6 @@
 defmodule Lyn.Project do
   @moduledoc """
-  Project manager reading `lyn.json` (`sources`, `cache`, `pages`, `navigation`, `bootstrap`),
+  Project manager reading `lyn.json` (`sources`, `cache`, `pages`, `navigation`, `bootstrap`, `server`, `middleware`, `admin`),
   discovering `.lynx` files, running incremental compilation + BEAM loading, `check/1`,
   `refresh/1`, `freeze/1`, `clear/1`, and mapping compiled files back to `.lynx` sources.
   """
@@ -17,6 +17,9 @@ defmodule Lyn.Project do
             pages_dir: nil,
             navigation: "spa",
             bootstrap: nil,
+            server: %{},
+            middleware: [],
+            admin: nil,
             booted_bootstrap: false,
             single_file: nil,
             single_root: nil
@@ -66,7 +69,10 @@ defmodule Lyn.Project do
       cache_dir: cache_dir,
       pages_dir: pages_dir,
       navigation: navigation,
-      bootstrap: bootstrap
+      bootstrap: bootstrap,
+      server: if(is_map(cfg["server"]), do: cfg["server"], else: %{}),
+      middleware: List.wrap(cfg["middleware"]),
+      admin: cfg["admin"]
     }
   end
 
@@ -213,36 +219,70 @@ defmodule Lyn.Project do
     :ok
   end
 
-  def check(%__MODULE__{} = proj) do
+  @doc """
+  Looks for mistakes in every file: in its markup and syntax, and with `names: true` also for variables, functions and
+  modules that don't exist. That runs the Elixir compiler, and with it the macros of the app.
+  """
+  def check(%__MODULE__{} = proj, opts \\ []) do
     files = source_files(proj)
 
-    problems =
-      Enum.flat_map(files, fn file ->
-        ns = namespace_for_file(proj, file)
+    {units, problems} =
+      files |> Enum.map(&check_file(proj, &1)) |> Enum.split_with(&is_struct/1)
 
-        try do
-          source = File.read!(file)
-          _ = FileCompiler.compile_source(source, file: file, namespace: ns)
-          []
-        rescue
-          e in CompileError ->
-            [%{file: e.file, line: e.line, column: e.column, message: e.message}]
+    problems = List.flatten(problems)
+    names = if problems == [] and Keyword.get(opts, :names, false), do: check_names(proj, units), else: []
+    %{files: length(files), problems: problems ++ names}
+  end
 
-          e ->
-            [%{file: file, line: 1, column: 1, message: Exception.message(e)}]
-        end
-      end)
+  defp check_names(proj, units) do
+    elsewhere = modules_elsewhere(proj)
+    loaded = fn name -> Code.ensure_loaded?(Module.concat([name])) end
 
-    %{files: length(files), problems: problems}
+    # (what a file uses of one further down is only there the second time)
+    for(unit <- units, FileCompiler.diagnose(unit) != [], do: unit)
+    |> Enum.flat_map(fn unit ->
+      for %{line: line, message: message} <- FileCompiler.diagnose(unit),
+          # Modules in the app's own .ex files are loaded by its bootstrap file, which `check` doesn't run
+          not Enum.any?(mentioned(message), &(not loaded.(&1) and (elsewhere == :any or &1 in elsewhere))),
+          do: %{file: unit.file, line: line, column: 1, message: message |> String.split("\n\n") |> hd() |> String.trim()}
+    end)
+  end
+
+  defp mentioned(message) do
+    ~r/(?:\A|\bmodule |\bstruct )([A-Z]\w*(?:\.[A-Z]\w*)*)/
+    |> Regex.scan(message, capture: :all_but_first)
+    |> List.flatten()
+    |> Enum.map(&String.replace_prefix(&1, "Elixir.", ""))
+  end
+
+  # A Mix project has more modules than those in its folder
+  defp modules_elsewhere(proj) do
+    if Enum.any?([proj.root, Path.dirname(proj.root)], &File.regular?(Path.join(&1, "mix.exs"))) do
+      :any
+    else
+      for file <- Path.wildcard(Path.join(proj.root, "**/*.{ex,exs}")),
+          [name] <- Regex.scan(~r/^\s*defmodule\s+([\w.]+)/m, File.read!(file), capture: :all_but_first),
+          into: MapSet.new(),
+          do: name
+    end
+  end
+
+  defp check_file(proj, file) do
+    FileCompiler.compile_source(File.read!(file), file: file, namespace: namespace_for_file(proj, file))
+  rescue
+    e in CompileError -> [%{file: e.file, line: e.line, column: e.column, message: e.message}]
+    e -> [%{file: file, line: 1, column: 1, message: Exception.message(e)}]
   end
 
   def compile_project(%__MODULE__{} = proj, opts \\ []) do
     force = Keyword.get(opts, :force, false)
     files = source_files(proj)
     compiled_dir = Path.join(proj.cache_dir, "compiled")
-    File.mkdir_p!(compiled_dir)
 
     prev_cache = State.get_global(:project_compiled, proj.root, %{})
+
+    # What `lynx build` made, if this runs from such a folder: only looked at when there is something to compile
+    ready = if force or Enum.all?(files, &is_map_key(prev_cache, &1)), do: %{}, else: Lyn.Build.compiled(proj)
 
     signatures = Map.new(files, fn file -> {file, file |> File.stat!() |> then(&{&1.mtime, &1.size})} end)
 
@@ -253,6 +293,7 @@ defmodule Lyn.Project do
 
         entry =
           cond do
+            cached == nil and is_map_key(ready, file) and ready[file].digest == Lyn.Build.digest(File.read!(file)) -> load_entry(ready[file], sig)
             force or cached == nil or cached.sig != sig -> compile_entry(proj, compiled_dir, file, sig, signatures, cached)
             not Map.has_key?(cached, :error) -> register_again(cached)
             # What a file lacks may have come with a change in another one; otherwise it is still the same mistake
@@ -280,6 +321,12 @@ defmodule Lyn.Project do
       route_table: route_table,
       units: all_units
     }
+  end
+
+  defp load_entry(entry, sig) do
+    for {module, code} <- entry.modules, do: {:module, _} = :code.load_binary(module, ~c"lynx build", code)
+    for {module, _} <- entry.modules, function_exported?(module, :__lyn_register__, 0), do: module.__lyn_register__()
+    %{sig: sig, unit: entry.unit, compiled_path: ""}
   end
 
   # Symbols may be gone after a registry was reset
@@ -373,6 +420,7 @@ defmodule Lyn.Project do
     rel = Path.relative_to(file, root) |> String.replace(~r/[^A-Za-z0-9]+/, "_")
     hash = :crypto.hash(:sha256, elixir_code) |> Base.encode16(case: :lower) |> binary_part(0, 10)
     out = Path.join(compiled_dir, "#{rel}.#{hash}.ex")
+    File.mkdir_p!(compiled_dir)
     File.write!(out, elixir_code)
     out
   end

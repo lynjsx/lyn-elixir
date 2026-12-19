@@ -1,7 +1,8 @@
 defmodule Lyn.Auth.Session do
   @moduledoc """
   Hardened server-side session manager (H-11, H-16):
-  - CSPRNG 32-byte session IDs stored server-side in ETS with bounded lifetime.
+  - CSPRNG 32-byte session IDs. The server keeps the data under a hash of the ID, for a bounded time, in memory, in the
+    database or in Redis (see `Lyn.Auth.Store`).
   - Cookies carry `HttpOnly; Path=/; SameSite=Lax` and `Secure` in production / HTTPS
     (overridable via `SESSION_SECURE_COOKIE=false`).
   - `regenerate/0` rotates both session ID and CSRF token (invalidating old ID server-side).
@@ -9,6 +10,7 @@ defmodule Lyn.Auth.Session do
   - Constant-time CSRF verification (`:crypto.hash_equals/2`) and one-time flash messages.
   """
 
+  alias Lyn.Auth.{SessionStore, Store}
   alias Lyn.Config.Env
   alias Lyn.State
 
@@ -22,6 +24,19 @@ defmodule Lyn.Auth.Session do
     if Keyword.has_key?(opts, :ttl), do: State.put_global(@ns, :ttl, opts[:ttl])
     if Keyword.has_key?(opts, :secure), do: State.put_global(@ns, :secure_override, opts[:secure])
     :ok
+  end
+
+  @doc "Keeps sessions in a store of your own: a struct whose module has the functions of `Lyn.Auth.SessionStore`."
+  def use_store(store) when is_struct(store), do: State.put_global(@ns, :store, store)
+
+  @doc "The store in use."
+  def store do
+    State.get_global(@ns, :store) ||
+      case Store.place() do
+        :memory -> %SessionStore.Memory{}
+        {:database, connection} -> %SessionStore.Database{connection: connection}
+        {:redis, url, prefix} -> %SessionStore.Redis{url: url, prefix: prefix}
+      end
   end
 
   def secure_cookie(flag), do: State.put_global(@ns, :secure_override, flag)
@@ -49,72 +64,56 @@ defmodule Lyn.Auth.Session do
     end
   end
 
-  @doc "Loads session state for the current request from incoming cookies."
+  @doc "Takes the session of the request's cookie. The store is asked when something wants to know what is in it."
   def load_from_request(req) do
-    sid = Map.get(req.cookies || %{}, cookie_name())
-    now = System.system_time(:second)
-
-    case lookup_sid(sid, now) do
-      {:ok, data} ->
-        State.pput(:lyn_session_id, sid)
-        State.pput(:lyn_session_data, data)
-        State.pput(:lyn_session_dirty, false)
-
-      :miss ->
-        State.pdelete(:lyn_session_id)
-        State.pput(:lyn_session_data, %{})
-        State.pput(:lyn_session_dirty, false)
-    end
-
+    State.pput(:lyn_session_cookie, Map.get(req.cookies || %{}, cookie_name()))
+    for key <- [:lyn_session_id, :lyn_session_data, :lyn_session_new, :lyn_session_ended, :lyn_session_gone], do: State.pdelete(key)
+    State.pput(:lyn_session_dirty, false)
     State.pput(:lyn_session_cookies, [])
     :ok
   end
 
   def start do
-    case State.pget(:lyn_session_id) do
-      nil ->
-        sid = new_id()
-        State.pput(:lyn_session_id, sid)
-        State.pput(:lyn_session_data, State.pget(:lyn_session_data, %{}))
-        State.pput(:lyn_session_dirty, true)
-        persist_current()
+    data = data()
+
+    cond do
+      sid = State.pget(:lyn_session_id) ->
         sid
 
-      sid ->
+      # Somebody signed out while this request was running: it doesn't get a new session for what it still does
+      State.pget(:lyn_session_ended, false) ->
+        nil
+
+      true ->
+        sid = new_id()
+        State.pput(:lyn_session_id, sid)
+        State.pput(:lyn_session_new, true)
+        changed(data)
         sid
     end
   end
 
-  def id, do: State.pget(:lyn_session_id)
-
-  def get(key, default \\ nil) do
-    data = State.pget(:lyn_session_data, %{})
-    Map.get(data, to_string(key), default)
+  def id do
+    _ = data()
+    State.pget(:lyn_session_id)
   end
 
-  def has?(key) do
-    data = State.pget(:lyn_session_data, %{})
-    Map.has_key?(data, to_string(key))
-  end
+  def get(key, default \\ nil), do: Map.get(data(), to_string(key), default)
+  def has?(key), do: Map.has_key?(data(), to_string(key))
 
+  @doc "Keeps a value. Outside of memory sessions are JSON: a map comes back with string keys, an atom as text."
   def put(key, value) do
     start()
-    data = State.pget(:lyn_session_data, %{})
-    State.pput(:lyn_session_data, Map.put(data, to_string(key), value))
-    State.pput(:lyn_session_dirty, true)
-    persist_current()
+    changed(Map.put(data(), to_string(key), as_stored(value)))
     :ok
   end
 
   def forget(key) do
-    data = State.pget(:lyn_session_data, %{})
-    State.pput(:lyn_session_data, Map.delete(data, to_string(key)))
-    State.pput(:lyn_session_dirty, true)
-    if id(), do: persist_current()
+    changed(Map.delete(data(), to_string(key)))
     :ok
   end
 
-  def all, do: State.pget(:lyn_session_data, %{})
+  def all, do: data()
 
   def flash(key, value) do
     flashes = get("_lyn_flash", %{})
@@ -158,46 +157,55 @@ defmodule Lyn.Auth.Session do
 
   @doc "Rotates session ID (deleting old ID server-side) and rotates CSRF token."
   def regenerate do
-    old_id = State.pget(:lyn_session_id)
-    if old_id, do: :ets.delete(State.sessions_table(), old_id)
-
-    new_sid = new_id()
-    new_csrf = :crypto.strong_rand_bytes(32) |> Base.encode16(case: :lower)
-    data = State.pget(:lyn_session_data, %{}) |> Map.put("_lyn_csrf", new_csrf)
-
-    State.pput(:lyn_session_id, new_sid)
-    State.pput(:lyn_session_data, data)
-    State.pput(:lyn_session_dirty, true)
-    persist_current()
-    new_sid
+    data = data()
+    renew(Map.put(data, "_lyn_csrf", :crypto.strong_rand_bytes(32) |> Base.encode16(case: :lower)))
   end
 
   @doc "Clears all session data, destroys old server-side session, and issues a fresh empty ID."
   def invalidate do
-    old_id = State.pget(:lyn_session_id)
-    if old_id, do: :ets.delete(State.sessions_table(), old_id)
-
-    State.pput(:lyn_session_data, %{})
-    new_sid = new_id()
-    State.pput(:lyn_session_id, new_sid)
-    State.pput(:lyn_session_dirty, true)
-    persist_current()
+    _ = data()
+    renew(%{})
     :ok
+  end
+
+  defp renew(data) do
+    if old = State.pget(:lyn_session_id) do
+      if not State.pget(:lyn_session_new, false), do: State.pput(:lyn_session_gone, [old | State.pget(:lyn_session_gone, [])])
+      delete(old)
+    end
+
+    sid = new_id()
+    State.pput(:lyn_session_id, sid)
+    State.pput(:lyn_session_new, true)
+    State.pdelete(:lyn_session_ended)
+    changed(data)
+    sid
   end
 
   @doc "Returns `Set-Cookie` header value(s) to attach to the HTTP response if session changed."
   def response_cookies(req \\ nil) do
+    save()
     extra = State.pget(:lyn_session_cookies, [])
 
     session_cookie =
-      if State.pget(:lyn_session_dirty, false) and is_binary(id()) do
-        persist_current()
-        [format_cookie(cookie_name(), id(), secure: is_secure?(req), max_age: ttl())]
+      if State.pget(:lyn_session_changed, false) and is_binary(State.pget(:lyn_session_id)) do
+        [format_cookie(cookie_name(), State.pget(:lyn_session_id), secure: is_secure?(req), max_age: ttl())]
       else
         []
       end
 
     session_cookie ++ extra
+  end
+
+  @doc """
+  Writes what changed to the store. Lyn does it at the end of a request; call it yourself in code that runs without one.
+  """
+  def save do
+    # A transaction that was undone may have brought back a session that was ended in it
+    Enum.each(State.pget(:lyn_session_gone, []), &delete/1)
+    State.pdelete(:lyn_session_gone)
+    if State.pget(:lyn_session_dirty, false), do: write()
+    :ok
   end
 
   def queue_cookie(cookie_header) when is_binary(cookie_header) do
@@ -220,43 +228,95 @@ defmodule Lyn.Auth.Session do
     Enum.join(parts, "; ")
   end
 
-  def exists_server_side?(sid) when is_binary(sid) do
-    match?({:ok, _}, lookup_sid(sid, System.system_time(:second)))
-  end
+  def exists_server_side?(sid) when is_binary(sid), do: match?({:ok, _}, lookup(sid))
 
   def reset do
     State.clear_global(@ns)
     :ets.delete_all_objects(State.sessions_table())
-    State.pdelete(:lyn_session_id)
-    State.pdelete(:lyn_session_data)
-    State.pdelete(:lyn_session_dirty)
-    State.pdelete(:lyn_session_cookies)
-    :ok
+    reset_request()
   end
 
-  defp persist_current do
-    if sid = State.pget(:lyn_session_id) do
-      exp = System.system_time(:second) + ttl()
-      data = State.pget(:lyn_session_data, %{})
-      :ets.insert(State.sessions_table(), {sid, data, exp})
+  @doc false
+  def reset_request, do: Enum.each(State.session_keys(), &State.pdelete/1)
+
+  # The data of this request's session, which is read from the store once
+  defp data do
+    case State.pget(:lyn_session_data) do
+      nil ->
+        sid = State.pget(:lyn_session_cookie)
+
+        data =
+          case lookup(sid) do
+            {:ok, data} ->
+              State.pput(:lyn_session_id, sid)
+              data
+
+            :miss ->
+              %{}
+          end
+
+        State.pput(:lyn_session_data, data)
+
+      data ->
+        data
     end
   end
 
-  defp lookup_sid(nil, _now), do: :miss
-  defp lookup_sid("", _now), do: :miss
+  defp changed(data) do
+    State.pput(:lyn_session_data, data)
 
-  defp lookup_sid(sid, now) do
-    case :ets.lookup(State.sessions_table(), sid) do
-      [{^sid, data, exp}] when exp >= now ->
-        {:ok, data}
-
-      [{^sid, _data, _exp}] ->
-        :ets.delete(State.sessions_table(), sid)
-        :miss
-
-      [] ->
-        :miss
+    if State.pget(:lyn_session_id) do
+      State.pput(:lyn_session_dirty, true)
+      # In memory at once, as it costs nothing; a database gets one write for a request
+      if memory?(), do: write()
     end
+  end
+
+  defp write do
+    sid = State.pget(:lyn_session_id)
+    store = %module{} = store()
+    until = System.system_time(:second) + ttl()
+    data = State.pget(:lyn_session_data, %{})
+
+    if State.pget(:lyn_session_new, false) do
+      module.create(store, Store.hash(sid), data, until)
+      State.pdelete(:lyn_session_new)
+      written()
+    else
+      if module.update(store, Store.hash(sid), data, until), do: written(), else: ended()
+    end
+  end
+
+  defp written do
+    State.pput(:lyn_session_dirty, false)
+    State.pput(:lyn_session_changed, true)
+  end
+
+  # Another request signed out, or signed in again, which gave the session a new id: writing this one would bring it back
+  defp ended do
+    Enum.each([:lyn_session_id, :lyn_session_changed], &State.pdelete/1)
+    State.pput(:lyn_session_dirty, false)
+    State.pput(:lyn_session_data, %{})
+    State.pput(:lyn_session_ended, true)
+  end
+
+  defp delete(sid) do
+    store = %module{} = store()
+    module.delete(store, Store.hash(sid))
+  end
+
+  # (an id that Lyn didn't make isn't worth a question to the store)
+  defp lookup(sid) when is_binary(sid) and byte_size(sid) == 64 do
+    store = %module{} = store()
+    module.read(store, Store.hash(sid), System.system_time(:second))
+  end
+
+  defp lookup(_), do: :miss
+
+  defp memory?, do: is_struct(store(), SessionStore.Memory)
+
+  defp as_stored(value) do
+    if memory?(), do: value, else: value |> JSON.encode!() |> JSON.decode!()
   end
 
   defp ttl, do: State.get_global(@ns, :ttl, @default_ttl)

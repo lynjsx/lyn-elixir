@@ -40,3 +40,4 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: node test/js/test_browser_js_runtime.mjs
+      - run: node test/js/test_runtime_parts.mjs

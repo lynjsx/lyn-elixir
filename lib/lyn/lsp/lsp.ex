@@ -173,7 +173,7 @@ defmodule Lyn.Lsp.Server do
 
   alias Lyn.Lsp.Analyzer
 
-  @version "0.1.2"
+  @version "0.2.0"
 
   def handle_message(msg, state) when is_map(msg) do
     method = msg["method"]

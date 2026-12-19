@@ -164,7 +164,7 @@ A gate must return `true` itself. `nil`, or a row, is a no.
 
 ## Sessions
 
-A session belongs to one browser and lasts a day after it was last written to. Its data stays in the server's memory, and the browser gets a random id in a cookie:
+A session belongs to one browser and lasts a day after it was last written to. Its data stays on the server, and the browser gets a random id in a cookie:
 
 ```elixir
 def visit() do
@@ -186,7 +186,25 @@ end
 
 The cookie is `HttpOnly` and `SameSite=Lax`, and `Secure` over HTTPS and in production.
 
-> Sessions are gone when the server restarts, and a second server doesn't know them. With several nodes, send each visitor to the same one, or use [tokens](#tokens).
+### Keep sessions after a restart
+
+```elixir
+# app/boot.exs, after Lyn.Db.connect
+Lyn.Auth.keep_in(:database)
+```
+
+| | `SESSION_STORE` | |
+| --- | --- | --- |
+| `Lyn.Auth.keep_in(:memory)` | `memory` | What you get when you say nothing. A restart signs everyone out, and a second server doesn't know them |
+| `Lyn.Auth.keep_in(:database)` | `database` | In tables that Lyn makes: `_lyn_sessions`, `_lyn_rate_limits`, `_lyn_used_tokens` |
+| `Lyn.Auth.keep_in({:redis, "redis://10.0.0.5:6379/0"})` | `redis` | For several servers. The variable takes the address from `REDIS_URL` |
+
+`lynx new` writes the line for the database into new apps. It also moves rate limits, and the list of service tokens and OAuth sign-ins that were used once.
+
+- Signing out removes the session from the store, so a copy of the cookie opens nothing any more.
+- The store has a hash of each id. Who reads it can't sign in with that.
+- Outside of memory, values are kept as JSON: maps come back with text as keys, and atoms as text.
+- If the database or Redis can't be reached, nobody is signed in and requests that need the session fail. If a list of used tokens can't be read, the token is refused.
 
 ## Tokens
 
@@ -293,7 +311,22 @@ end
 
 Return an answer without calling `next` to stop the request there. `{MyApp.RequestId, options}` calls `call/3` with the options.
 
-Add it to the app in your own [server script](getting-started.md#production). The first one added is the outermost:
+Name it in `lyn.json`, and load its module in the bootstrap file. The first one is the outermost:
+
+```json
+{
+  "sources": { "ui": "App.Ui" },
+  "bootstrap": "app/boot.exs",
+  "middleware": [
+    "MyApp.RequestId",
+    { "use": "cors", "allowed_origins": ["https://app.example.com"] }
+  ]
+}
+```
+
+`lynx serve` and `lynx start` use it. An object gives options: with any, Lyn calls `call/3`, and the third argument is a map with the names as text. A name that doesn't exist stops the start.
+
+In a [script of your own](getting-started.md#a-script-of-your-own), add it to the app:
 
 ```elixir
 app =
@@ -302,14 +335,13 @@ app =
   |> Lyn.Http.App.use_middleware(fn request, next -> next.(request) end)
 ```
 
-`lynx serve` has no setting for it. To run one under `lynx serve` as well, use `@middleware MyApp.RequestId` above a page, an endpoint or a server function: the module has to be loaded by the
-bootstrap file.
+`@middleware MyApp.RequestId` above a page, an endpoint or a server function runs it for that one only.
 
 Middleware doesn't run for Studio and hot reloading.
 
 ### CORS
 
-For an API that browsers on other sites may call:
+For an API that browsers on other sites may call. In `lyn.json` it is `"cors"`, as above, with the options of the table; `allowed_origins` has to be there. In a script:
 
 ```elixir
 app =
@@ -327,7 +359,7 @@ app =
 
 ### Security headers
 
-Every answer gets a set of headers, listed in [Security](security.md#headers). Change them with a middleware; `""` leaves one out:
+Every answer gets a set of headers, listed in [Security](security.md#headers). Change them with `{ "use": "security_headers", "X-Frame-Options": "DENY" }` in `lyn.json`, or in a script; `""` leaves one out:
 
 ```elixir
 app =
@@ -347,7 +379,7 @@ An answer that sets such a header itself keeps its own.
 | What you see | Why |
 | --- | --- |
 | The header still says "Sign in" after signing in | The layout stayed on the page. Use `navigate("/", reload: true)` |
-| You are signed out after each restart of the server | Sessions live in memory |
+| You are signed out after each restart of the server | Sessions are in memory. [Keep them](#keep-sessions-after-a-restart) in the database |
 | Signing in works, but the next page doesn't know you, in production without HTTPS | The cookie is `Secure` there. Use HTTPS, or `SESSION_SECURE_COOKIE=false` for a test |
 | Everyone shares one rate limit | Behind a proxy all requests come from its address. List it in `LYN_TRUSTED_PROXIES` |
 | `Auth.user()` has no `"id"` | Pass the whole row to `Auth.login`, with string keys |

@@ -200,7 +200,7 @@ defmodule Lyn.Auth.OAuth do
     # Single-use state check (H-20)
     state_hash = :crypto.hash(:sha256, raw_cookie) |> Base.encode16(case: :lower)
 
-    if not :ets.insert_new(State.replay_table(), {"oauth:#{state_hash}", parsed["exp"]}) do
+    if not Lyn.Auth.Store.first_use?("oauth:#{state_hash}", parsed["exp"]) do
       raise RuntimeError, "OAuth state has already been used"
     end
 

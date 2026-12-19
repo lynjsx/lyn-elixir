@@ -41,7 +41,18 @@ defmodule Lyn.Http.Server do
   defp accept_loop(listen_sock, handler, max_body_override) do
     case :gen_tcp.accept(listen_sock) do
       {:ok, client} ->
-        spawn(fn -> serve_client(client, handler, max_body_override) end)
+        pid =
+          spawn(fn ->
+            receive do
+              :yours -> serve_client(client, handler, max_body_override)
+            after
+              5_000 -> :gen_tcp.close(client)
+            end
+          end)
+
+        # Who serves it owns it, and hears when the browser goes away
+        _ = :gen_tcp.controlling_process(client, pid)
+        send(pid, :yours)
         accept_loop(listen_sock, handler, max_body_override)
 
       {:error, :closed} ->
@@ -261,6 +272,8 @@ defmodule Lyn.Http.Server do
     cookie_lines = Enum.map(resp.cookies, fn c -> "Set-Cookie: #{c}\r\n" end)
     head = IO.iodata_to_binary(["HTTP/1.1 #{resp.status} #{reason}\r\n", hdr_lines, cookie_lines, "\r\n"])
     :ok = :gen_tcp.send(sock, head)
+    # Who writes is told when the browser goes away, and doesn't wait for one that reads nothing any more
+    _ = :inet.setopts(sock, active: :once, send_timeout: 15_000, send_timeout_close: true)
 
     emit = fn chunk -> :gen_tcp.send(sock, chunk) end
     stream_fn.(emit)

@@ -4,6 +4,8 @@ defmodule Lyn.Live.RedisTransport do
   (INCR sequence, ZADD rolling channel buffer, ZREMRANGEBYRANK, EXPIRE, PUBLISH fan-out).
   """
 
+  alias Lyn.Redis
+
   defstruct url: "redis://127.0.0.1:6379",
             prefix: "lyn:live",
             max_events: 500,
@@ -24,150 +26,62 @@ defmodule Lyn.Live.RedisTransport do
     }
   end
 
-  def encode_resp(args) when is_list(args) do
-    head = "*#{length(args)}\r\n"
+  defdelegate encode_resp(args), to: Redis, as: :encode
+  defdelegate decode_resp(bin), to: Redis, as: :decode
+  def command(%__MODULE__{} = r, args), do: Redis.command(r.url, args, timeout: r.timeout)
 
-    body =
-      Enum.map_join(args, "", fn arg ->
-        s = to_string(arg)
-        "$#{byte_size(s)}\r\n#{s}\r\n"
-      end)
+  # In one step, so that nobody sees event 6 while event 5 is still on its way, and then never asks for 5 again
+  @publish """
+  local id = redis.call('INCR', KEYS[1])
+  local event = '{"id":' .. string.format('%.0f', id) .. ',' .. ARGV[1]
+  redis.call('ZADD', KEYS[2], id, event)
+  redis.call('ZREMRANGEBYRANK', KEYS[2], 0, -(tonumber(ARGV[2]) + 1))
+  redis.call('EXPIRE', KEYS[2], ARGV[3])
+  redis.call('PUBLISH', ARGV[4], event)
+  return id
+  """
 
-    head <> body
+  @since """
+  local out = {redis.call('GET', KEYS[1]) or '0'}
+  for i = 2, #KEYS do
+    out[i] = redis.call('ZRANGEBYSCORE', KEYS[i], '(' .. ARGV[1], '+inf', 'LIMIT', 0, ARGV[2])
   end
-
-  def decode_resp(<<"+", rest::binary>>) do
-    [line, rem_bin] = String.split(rest, "\r\n", parts: 2)
-    {{:ok, line}, rem_bin}
-  end
-
-  def decode_resp(<<"-", rest::binary>>) do
-    [line, rem_bin] = String.split(rest, "\r\n", parts: 2)
-    {{:error, line}, rem_bin}
-  end
-
-  def decode_resp(<<":", rest::binary>>) do
-    [line, rem_bin] = String.split(rest, "\r\n", parts: 2)
-    {{:ok, String.to_integer(line)}, rem_bin}
-  end
-
-  def decode_resp(<<"$-1\r\n", rest::binary>>), do: {{:ok, nil}, rest}
-
-  def decode_resp(<<"$", rest::binary>>) do
-    [len_s, rem_bin] = String.split(rest, "\r\n", parts: 2)
-    len = String.to_integer(len_s)
-    <<val::binary-size(^len), "\r\n", tail::binary>> = rem_bin
-    {{:ok, val}, tail}
-  end
-
-  def decode_resp(<<"*-1\r\n", rest::binary>>), do: {{:ok, nil}, rest}
-
-  def decode_resp(<<"*", rest::binary>>) do
-    [cnt_s, rem_bin] = String.split(rest, "\r\n", parts: 2)
-    cnt = String.to_integer(cnt_s)
-    decode_resp_array(cnt, rem_bin, [])
-  end
-
-  defp decode_resp_array(0, rest, acc), do: {{:ok, Enum.reverse(acc)}, rest}
-
-  defp decode_resp_array(n, bin, acc) do
-    {{:ok, item}, rest} = decode_resp(bin)
-    decode_resp_array(n - 1, rest, [item | acc])
-  end
+  return out
+  """
 
   def publish(%__MODULE__{} = r, channel, event, payload, now \\ nil) do
     ts = now || System.system_time(:second)
-    {:ok, id} = command(r, ["INCR", "#{r.prefix}:seq"])
-    ev_json = JSON.encode!(%{"id" => id, "channel" => channel, "event" => event, "payload" => payload, "createdAt" => ts})
-    ch_key = "#{r.prefix}:ch:#{channel}"
-    _ = command(r, ["ZADD", ch_key, Integer.to_string(id), ev_json])
-    _ = command(r, ["ZREMRANGEBYRANK", ch_key, "0", Integer.to_string(-(r.max_events + 1))])
-    _ = command(r, ["EXPIRE", ch_key, Integer.to_string(r.ttl_seconds)])
-    _ = command(r, ["PUBLISH", "#{r.prefix}:pubsub:#{channel}", ev_json])
-    id
+    "{" <> rest = JSON.encode!(%{"channel" => to_string(channel), "event" => to_string(event), "payload" => payload, "createdAt" => ts})
+    args = ["EVAL", @publish, "2", "#{r.prefix}:seq", "#{r.prefix}:ch:#{channel}", rest, r.max_events, r.ttl_seconds, "#{r.prefix}:pubsub:#{channel}"]
+
+    case command(r, args) do
+      {:ok, id} when is_integer(id) -> id
+      {:error, why} -> raise RuntimeError, "A live event couldn't be published: #{why}"
+    end
   end
 
   def latest_cursor(%__MODULE__{} = r) do
     case command(r, ["GET", "#{r.prefix}:seq"]) do
-      {:ok, nil} -> 0
-      {:ok, s} -> String.to_integer(to_string(s))
+      {:ok, s} when is_binary(s) -> String.to_integer(s)
       _ -> 0
     end
   end
 
   def since(%__MODULE__{} = r, channels, after_id \\ 0, limit \\ 50) do
     lim = min(200, max(1, trunc(limit)))
-    cursor = latest_cursor(r)
+    keys = ["#{r.prefix}:seq" | Enum.map(channels, &"#{r.prefix}:ch:#{&1}")]
 
-    events =
-      channels
-      |> Enum.flat_map(fn ch ->
-        case command(r, ["ZRANGEBYSCORE", "#{r.prefix}:ch:#{ch}", "(#{after_id}", "+inf", "LIMIT", "0", Integer.to_string(lim)]) do
-          {:ok, list} when is_list(list) ->
-            Enum.flat_map(list, fn raw ->
-              case JSON.decode(raw) do
-                {:ok, m} when is_map(m) -> [m]
-                _ -> []
-              end
-            end)
-
-          _ ->
-            []
-        end
-      end)
-      |> Enum.sort_by(& &1["id"])
-      |> Enum.take(lim)
-
-    max_ev = events |> Enum.map(& &1["id"]) |> Enum.max(fn -> after_id end)
-    %{"cursor" => max(cursor, max_ev), "events" => events}
-  end
-
-  def command(%__MODULE__{url: url, timeout: timeout}, args) do
-    uri = URI.parse(url)
-    host = String.to_charlist(uri.host || "127.0.0.1")
-    port = uri.port || 6379
-    tls? = uri.scheme in ["rediss", "tls"]
-
-    {mod, sock} =
-      if tls? do
-        :ssl.start()
-        {:ok, s} = :ssl.connect(host, port, [:binary, {:active, false}] ++ Lyn.Http.Outbound.ssl_opts(uri.host), timeout)
-        {:ssl, s}
-      else
-        {:ok, s} = :gen_tcp.connect(host, port, [:binary, {:active, false}], timeout)
-        {:gen_tcp, s}
-      end
-
-    try do
-      if is_binary(uri.userinfo) and uri.userinfo != "" do
-        auth_args =
-          case String.split(uri.userinfo, ":", parts: 2) do
-            ["", pass] -> ["AUTH", pass]
-            [user, pass] -> ["AUTH", user, pass]
-            [pass] -> ["AUTH", pass]
+    case command(r, ["EVAL", @since, length(keys) | keys] ++ [after_id, lim]) do
+      {:ok, [seq | lists]} ->
+        events =
+          for list <- lists, raw <- list, {:ok, %{"id" => _} = ev} <- [JSON.decode(raw)] do
+            ev
           end
 
-        :ok = mod.send(sock, encode_resp(auth_args))
-        _ = read_resp_from_sock(mod, sock, timeout)
-      end
+        events |> Enum.sort_by(& &1["id"]) |> Lyn.Live.page(String.to_integer(seq), after_id, lim)
 
-      if is_binary(uri.path) and uri.path not in ["", "/"] do
-        db = String.trim_leading(uri.path, "/")
-        :ok = mod.send(sock, encode_resp(["SELECT", db]))
-        _ = read_resp_from_sock(mod, sock, timeout)
-      end
-
-      :ok = mod.send(sock, encode_resp(args))
-      read_resp_from_sock(mod, sock, timeout)
-    after
-      mod.close(sock)
-    end
-  end
-
-  defp read_resp_from_sock(mod, sock, timeout) do
-    case mod.recv(sock, 0, timeout) do
-      {:ok, data} -> elem(decode_resp(data), 0)
-      {:error, reason} -> {:error, reason}
+      _ ->
+        %{"cursor" => after_id, "events" => []}
     end
   end
 end
@@ -260,13 +174,11 @@ defmodule Lyn.Live.MercureTransport do
 
   def since(%__MODULE__{hub_url: u} = m, channels, after_id \\ 0, limit \\ 50) do
     ch_set = MapSet.new(channels)
+    latest = latest_cursor(m)
 
-    events =
-      State.get_global(:mercure_ring, u, [])
-      |> Enum.filter(fn ev -> ev["id"] > after_id and MapSet.member?(ch_set, ev["channel"]) end)
-      |> Enum.take(min(200, max(1, trunc(limit))))
-
-    %{"cursor" => max(latest_cursor(m), after_id), "events" => events}
+    State.get_global(:mercure_ring, u, [])
+    |> Enum.filter(fn ev -> ev["id"] > after_id and MapSet.member?(ch_set, ev["channel"]) end)
+    |> Lyn.Live.page(latest, after_id, min(200, max(1, trunc(limit))))
   end
 
   def hub_connection_for(%__MODULE__{} = m, channels, ttl_seconds \\ 300) do
@@ -472,8 +384,13 @@ defmodule Lyn.Live do
 
   def publish(channel, payload \\ nil, event \\ "change", connection \\ "default", now \\ nil) do
     ts = now || System.system_time(:second)
+    id = publish_to(State.get_global(@ns, :transport), channel, payload, event, connection, ts)
+    if Db.in_transaction?(connection), do: Db.after_commit(&Lyn.Live.Push.wake/0, connection), else: Lyn.Live.Push.wake()
+    id
+  end
 
-    case State.get_global(@ns, :transport) do
+  defp publish_to(transport, channel, payload, event, connection, ts) do
+    case transport do
       %RedisTransport{} = r ->
         RedisTransport.publish(r, channel, event, payload, ts)
 
@@ -531,6 +448,8 @@ defmodule Lyn.Live do
         if not Db.has_connection?(connection) or not Schema.has_table?(@events_table, connection) do
           %{"cursor" => after_id, "events" => []}
         else
+          latest = latest_cursor(connection)
+
           rows =
             Db.table(@events_table, connection)
             |> Query.where_in("channel", channels)
@@ -550,11 +469,29 @@ defmodule Lyn.Live do
               }
             end)
 
-          cursor = max(latest_cursor(connection), after_id)
-          %{"cursor" => cursor, "events" => events}
+          page(events, latest, after_id, lim)
         end
     end
   end
+
+  # `latest` was read before the events: what comes between the two is for the next time. And when there are more events
+  # than were asked for, the next page starts after the last one of this.
+  @doc false
+  def page(events, latest, after_id, limit) do
+    page = Enum.take(events, limit)
+    last = if page == [], do: after_id, else: List.last(page)["id"]
+    %{"cursor" => if(length(page) == limit, do: last, else: Enum.max([latest, last, after_id])), "events" => page}
+  end
+
+  @doc """
+  How live data is pushed to browsers. `push(false)` makes them ask instead, for a proxy that holds answers back.
+
+    * `per_browser: 1`, `per_address: 50`, `total: 1000` - how many answers may be open at once. Others keep asking
+    * `idle: 600`, `max_age: 3600` - the seconds after which one without news, or any, ends. The browser comes back
+    * `check: 15` - the seconds after which the guards are asked again when nothing happens
+    * `every: 1.0` - the seconds between two looks at what other processes published
+  """
+  def push(options), do: Lyn.Live.Push.configure(options)
 
   def prune(older_than_seconds \\ @default_retention, connection \\ "default", now \\ nil) do
     ts = now || System.system_time(:second)
@@ -628,6 +565,7 @@ defmodule Lyn.Live do
 
   def reset do
     State.clear_global(@ns)
+    Lyn.Live.Push.reset()
     State.pdelete(:lyn_live_track)
     :ok
   end

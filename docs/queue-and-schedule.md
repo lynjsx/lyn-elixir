@@ -79,7 +79,7 @@ so that doing one twice does no harm.
 | `--max-jobs=500` | no limit | Stop after so many, and let your process manager start a fresh one |
 | `--once`, `--stop-when-empty` | | Do one job, or all there are, and stop |
 
-A worker does one job at a time. Start several for more. In a small app, or in production with your own [server script](getting-started.md#production), a process beside the server does as well:
+A worker does one job at a time. Start several for more. In a small app, or in production with your own [server script](getting-started.md#a-script-of-your-own), a process beside the server does as well:
 
 ```elixir
 spawn_link(fn -> Lyn.Queue.work("mail,default") end)
