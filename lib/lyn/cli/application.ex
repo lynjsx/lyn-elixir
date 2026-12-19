@@ -105,9 +105,8 @@ defmodule Lyn.Cli.Application do
     root_comp = Map.get(flags, "root")
     title = Map.get(flags, "title", "Lyn App")
 
-    File.mkdir_p!(out_dir)
-
     if File.regular?(target) and String.ends_with?(target, ".lynx") do
+      File.mkdir_p!(out_dir)
       compiled = FileCompiler.compile_and_load!(File.read!(target), file: target)
       comp = root_comp || (List.last(compiled.components) && List.last(compiled.components).fqn)
       html = PageRenderer.render_document(comp, %{}, title: title, runtime_url: "./lyn.js")
@@ -116,10 +115,9 @@ defmodule Lyn.Cli.Application do
       IO.puts("Built static output to #{out_dir}/index.html")
       0
     else
-      proj = load_project(target)
-      res = Project.boot(proj)
-      File.write!(Path.join(out_dir, "lyn.js"), BrowserRuntime.script("lyn"))
-      IO.puts("Built project (#{res.total} files) to #{out_dir}")
+      res = rescue_message(fn -> Lyn.Build.make(load_project(target), out_dir, boot: Map.has_key?(flags, "boot")) end)
+      IO.puts("Built #{res.files} file(s) to #{out_dir}. Start it there with ./start")
+      if res.left_out != [], do: IO.puts("Left out: #{Enum.join(res.left_out, ", ")}")
       0
     end
   end
@@ -160,7 +158,7 @@ defmodule Lyn.Cli.Application do
           IO.puts("Split mode discovered services: #{Enum.join(Map.keys(svcs), ", ")} (replicas=#{replicas})")
         end
 
-        app = App.new(proj)
+        app = rescue_message(fn -> App.new(proj) |> Lyn.Production.middleware() end)
         if hot?, do: App.hot(app), else: app
       end
 
@@ -176,6 +174,25 @@ defmodule Lyn.Cli.Application do
 
       {:error, reason} ->
         throw({:cli_error, "Can't listen on #{host}:#{port}: #{:inet.format_error(reason)}"})
+    end
+  end
+
+  defp dispatch("start", pos, flags) do
+    proj = load_project(resolve_target(List.first(pos)))
+    port = if flags["port"], do: port!(flags["port"])
+
+    case rescue_message(fn -> Lyn.Production.start(proj, host: flags["host"], port: port) end) do
+      {:ok, server, notes} ->
+        Enum.each(notes, &IO.puts(:stderr, "Note: #{&1}"))
+        IO.puts("Listening on http://#{server.host}:#{server.port}")
+        Process.sleep(:infinity)
+        0
+
+      {:error, :eaddrinuse} ->
+        throw({:cli_error, "The port is in use. Choose another one with --port"})
+
+      {:error, reason} ->
+        throw({:cli_error, "Can't listen there: #{:inet.format_error(reason)}"})
     end
   end
 
@@ -467,6 +484,19 @@ defmodule Lyn.Cli.Application do
     schedule_loop(cur_min)
   end
 
+  defp rescue_message(fun) do
+    fun.()
+  rescue
+    e in [RuntimeError, ArgumentError] -> throw({:cli_error, Exception.message(e)})
+  end
+
+  defp port!(text) do
+    case Integer.parse(text) do
+      {n, ""} when n in 0..65_535 -> n
+      _ -> throw({:cli_error, "#{inspect(text)} isn't a port"})
+    end
+  end
+
   defp resolve_target(nil), do: caller_cwd()
   defp resolve_target(path), do: resolve_cwd_path(path)
 
@@ -491,7 +521,9 @@ defmodule Lyn.Cli.Application do
       lynx check [target] [--format=text|github|json]
       lynx list [target] [--json]
       lynx compile <file.lynx> [--out-ex=...] [--out-js=...]
-      lynx build [target] [--out=dist] [--root=App] [--title="Lyn App"]
+      lynx build [target] [--out=dist] [--boot]  Make the folder to put on a server, with Erlang and Elixir in it
+      lynx build <file.lynx> [--out=dist] [--root=App] [--title="Lyn App"]
+      lynx start [target] [--host=127.0.0.1] [--port=8080]  Run in production, by lyn.json
       lynx cache [target] / lynx clear [target]
       lynx make <Folder/Component> [--island]
       lynx make:model <Name> [--migration]

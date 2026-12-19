@@ -1,6 +1,6 @@
 defmodule Lyn.Project do
   @moduledoc """
-  Project manager reading `lyn.json` (`sources`, `cache`, `pages`, `navigation`, `bootstrap`),
+  Project manager reading `lyn.json` (`sources`, `cache`, `pages`, `navigation`, `bootstrap`, `server`, `middleware`, `admin`),
   discovering `.lynx` files, running incremental compilation + BEAM loading, `check/1`,
   `refresh/1`, `freeze/1`, `clear/1`, and mapping compiled files back to `.lynx` sources.
   """
@@ -17,6 +17,9 @@ defmodule Lyn.Project do
             pages_dir: nil,
             navigation: "spa",
             bootstrap: nil,
+            server: %{},
+            middleware: [],
+            admin: nil,
             booted_bootstrap: false,
             single_file: nil,
             single_root: nil
@@ -66,7 +69,10 @@ defmodule Lyn.Project do
       cache_dir: cache_dir,
       pages_dir: pages_dir,
       navigation: navigation,
-      bootstrap: bootstrap
+      bootstrap: bootstrap,
+      server: if(is_map(cfg["server"]), do: cfg["server"], else: %{}),
+      middleware: List.wrap(cfg["middleware"]),
+      admin: cfg["admin"]
     }
   end
 
@@ -240,9 +246,11 @@ defmodule Lyn.Project do
     force = Keyword.get(opts, :force, false)
     files = source_files(proj)
     compiled_dir = Path.join(proj.cache_dir, "compiled")
-    File.mkdir_p!(compiled_dir)
 
     prev_cache = State.get_global(:project_compiled, proj.root, %{})
+
+    # What `lynx build` made, if this runs from such a folder: only looked at when there is something to compile
+    ready = if force or Enum.all?(files, &is_map_key(prev_cache, &1)), do: %{}, else: Lyn.Build.compiled(proj)
 
     signatures = Map.new(files, fn file -> {file, file |> File.stat!() |> then(&{&1.mtime, &1.size})} end)
 
@@ -253,6 +261,7 @@ defmodule Lyn.Project do
 
         entry =
           cond do
+            cached == nil and is_map_key(ready, file) and ready[file].digest == Lyn.Build.digest(File.read!(file)) -> load_entry(ready[file], sig)
             force or cached == nil or cached.sig != sig -> compile_entry(proj, compiled_dir, file, sig, signatures, cached)
             not Map.has_key?(cached, :error) -> register_again(cached)
             # What a file lacks may have come with a change in another one; otherwise it is still the same mistake
@@ -280,6 +289,12 @@ defmodule Lyn.Project do
       route_table: route_table,
       units: all_units
     }
+  end
+
+  defp load_entry(entry, sig) do
+    for {module, code} <- entry.modules, do: {:module, _} = :code.load_binary(module, ~c"lynx build", code)
+    for {module, _} <- entry.modules, function_exported?(module, :__lyn_register__, 0), do: module.__lyn_register__()
+    %{sig: sig, unit: entry.unit, compiled_path: ""}
   end
 
   # Symbols may be gone after a registry was reset
@@ -373,6 +388,7 @@ defmodule Lyn.Project do
     rel = Path.relative_to(file, root) |> String.replace(~r/[^A-Za-z0-9]+/, "_")
     hash = :crypto.hash(:sha256, elixir_code) |> Base.encode16(case: :lower) |> binary_part(0, 10)
     out = Path.join(compiled_dir, "#{rel}.#{hash}.ex")
+    File.mkdir_p!(compiled_dir)
     File.write!(out, elixir_code)
     out
   end

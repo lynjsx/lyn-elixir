@@ -468,6 +468,9 @@ defmodule Lyn.Runtime.ServerRegistry do
     end
   end
 
+  @doc "Whether the app has said where errors go."
+  def logs?, do: is_function(State.get_global(@ns, :logger), 2)
+
   def report(e, context \\ "") do
     case State.get_global(@ns, :logger) do
       fun when is_function(fun, 2) -> fun.(e, context)
