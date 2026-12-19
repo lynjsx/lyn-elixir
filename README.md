@@ -120,6 +120,7 @@ For AI assistants there is [llms.txt](llms.txt).
 ```bash
 mix test
 node test/js/test_browser_js_runtime.mjs
+node test/js/test_runtime_parts.mjs
 ```
 
 `test/docs_test.exs` compiles the code in the guides and checks their links.
