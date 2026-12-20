@@ -204,7 +204,7 @@ defmodule Lyn.Routing.Pages do
             else: ""
           ),
           if(comp_js != "",
-            do: "<script data-lyn-components>#{BrowserRuntime.escape_inline_script(comp_js)}</script>",
+            do: BrowserRuntime.components_tag(comp_js),
             else: ""
           )
         ]

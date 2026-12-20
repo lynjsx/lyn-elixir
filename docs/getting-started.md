@@ -78,6 +78,7 @@ the app's folder.
 ```text
 my-app/
 ├── lyn.json                  # what Lyn reads, and where
+├── .vscode/                  # F5 in VS Code: breakpoints in handlers
 ├── .env                      # settings and secrets, not committed
 ├── app/boot.exs              # runs once at startup: database, auth, jobs
 ├── database/migrations/      # tables

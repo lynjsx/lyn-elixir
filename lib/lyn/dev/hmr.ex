@@ -12,6 +12,8 @@ defmodule Lyn.Dev.Hmr do
   @path "/_lyn/hmr"
   @max_files 5000
 
+  @project_header "x-lyn-project"
+
   def path, do: @path
 
   defstruct [:project, :public_dir]
@@ -32,6 +34,7 @@ defmodule Lyn.Dev.Hmr do
 
   def response(%__MODULE__{} = hmr, %Request{} = req) do
     accept = String.downcase(Request.header(req, "accept", ""))
+    project = %{"X-Lyn-Project" => project_id(hmr.project)}
 
     if String.contains?(accept, "text/event-stream") and Request.header(req, "x-lyn-poll") != "1" do
       # Native BEAM SSE push stream!
@@ -41,14 +44,36 @@ defmodule Lyn.Dev.Hmr do
         if emit.("retry: 1000\ndata: #{JSON.encode!(initial)}\n\n") == :ok do
           sse_watch_loop(hmr, emit, initial, 0)
         end
-      end)
+      end, project)
     else
       fp = fingerprint(hmr)
 
-      Response.json(fp, 200, %{
-        "Cache-Control" => "no-store",
-        "X-Content-Type-Options" => "nosniff"
-      })
+      Response.json(fp, 200, Map.merge(project, %{"Cache-Control" => "no-store", "X-Content-Type-Options" => "nosniff"}))
+    end
+  end
+
+  @doc "What tells a project from others without showing its path: a hash of its folder, or of its file."
+  def project_id(%Project{} = proj) do
+    path = Path.expand(proj.single_file || proj.root)
+
+    # (a folder has several paths where there are links)
+    place =
+      case File.stat(path) do
+        {:ok, %{inode: inode, major_device: device}} when inode != 0 -> "#{device}:#{inode}"
+        _ -> path
+      end
+
+    :crypto.hash(:sha256, place) |> binary_part(0, 8) |> Base.encode16(case: :lower)
+  end
+
+  @doc "Whether the development server of this project listens at host:port."
+  def serves?(%Project{} = proj, host, port) do
+    host = if host in ["0.0.0.0", "::"], do: "127.0.0.1", else: host
+    url = String.to_charlist("http://#{if host =~ ":", do: "[#{host}]", else: host}:#{port}#{@path}")
+
+    case :httpc.request(:get, {url, []}, [timeout: 3_000, autoredirect: false], []) do
+      {:ok, {_, headers, _}} -> List.keyfind(headers, String.to_charlist(@project_header), 0) == {String.to_charlist(@project_header), String.to_charlist(project_id(proj))}
+      _ -> false
     end
   end
 

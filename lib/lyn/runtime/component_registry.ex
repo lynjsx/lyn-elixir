@@ -185,9 +185,9 @@ defmodule Lyn.Runtime.ComponentRegistry do
         end)
         |> Enum.reject(&(&1 == ""))
 
-      combined = Enum.join(js_parts, "\n")
+      combined = if debug?(), do: BrowserRuntime.join_debug_scripts(["" | js_parts]), else: Enum.join(js_parts, "\n")
 
-      if combined == "" do
+      if js_parts == [] do
         ""
       else
         BrowserRuntime.with_components(combined, opts)

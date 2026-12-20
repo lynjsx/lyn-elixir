@@ -1,70 +1,85 @@
 defmodule Lyn.Compiler.SourceMap do
   @moduledoc """
-  Source Map v3 (VLQ) generator for `.lynx` -> browser JS compilation.
-  Supports stripping inline source markers for production and emitting inline base64
-  source maps (`//# sourceURL=` + `//# sourceMappingURL=`) for dev mode.
+  Where compiled browser code came from, so that DevTools and VS Code show the `.lynx` file and stop on its lines.
+
+  The browser compiler marks each statement of an event handler with its place in the file (`mark/2`), and where the
+  handler ends (`end_mark/0`). `strip/1` takes the marks out: that is what production gets. `debug_code/4` starts a line
+  at each mark, so that no line holds a handler's statement and code that runs while the page loads, and adds a source map.
+
+  A mark is `"\\x01" line ":" column "\\x02"`. Strings in generated code are JSON, which escapes control characters.
   """
 
   @b64 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
-  def mark(offset, path), do: "\x01#{offset}@#{path}\x02"
+  @doc "The mark of a statement at `line` and `column` (both from 1) of the source."
+  def mark(line, column), do: "\x01#{line}:#{column}\x02"
 
-  def strip(js) when is_binary(js) do
-    js
-    |> String.replace(~r/\x01[^\x02]*\x02/, "")
-    |> String.replace(~r/\bdebugger;/, "")
-  end
+  @doc "The mark of code that belongs to no line of the source."
+  def end_mark, do: "\x01\x02"
 
-  def debug_code(js, source_url, source_content, source_file \\ nil) do
-    clean_js = strip(js)
-    file_name = source_file || source_url
-    mappings = build_mappings(js, source_content)
+  @doc "The code without its marks."
+  def strip(js) when is_binary(js), do: String.replace(js, ~r/\x01[^\x02]*\x02/, "")
 
-    map_json =
-      JSON.encode!(%{
-        "version" => 3,
-        "file" => Path.basename(source_url),
-        "sources" => [file_name],
-        "sourcesContent" => [source_content || ""],
-        "names" => [],
-        "mappings" => mappings
-      })
+  @doc """
+  The code to run while debugging: named `url`, with a map to the source at `file`.
 
-    b64 = Base.encode64(map_json)
-    "#{clean_js}\n//# sourceURL=lyn:///#{source_url}\n//# sourceMappingURL=data:application/json;charset=utf-8;base64,#{b64}\n"
-  end
+  The map has the text of the handlers, at their lines, and nothing of the lines between them: what only the server does
+  stays off the page, also where a development server is exposed by mistake.
+  """
+  def debug_code(js, url, source, file) do
+    [first | parts] = Regex.split(~r/\x01[^\x02]*\x02/, js, include_captures: true) |> join_marks()
 
-  defp build_mappings(js, source_content) do
-    lines = String.split(js, "\n")
-    src = source_content || ""
+    {lines, {_, _, runs}} =
+      Enum.map_reduce(parts, {0, 0, [[]]}, fn {mark, code}, {line, col, [run | runs]} ->
+        case Regex.run(~r/\A\x01(\d+):(\d+)\x02\z/, mark, capture: :all_but_first) do
+          nil ->
+            {{code, ""}, {line, col, [[], run | runs]}}
 
-    {encoded_lines, _state} =
-      Enum.map_reduce(lines, {0, 0, 0}, fn line, {prev_src_line, prev_src_col, _} ->
-        {segments, new_sl, new_sc} = encode_line_marks(line, src, prev_src_line, prev_src_col)
-        {Enum.join(segments, ","), {new_sl, new_sc, 0}}
+          at ->
+            [l, c] = Enum.map(at, &(String.to_integer(&1) - 1))
+            {{code, vlq(0) <> vlq(0) <> vlq(l - line) <> vlq(c - col)}, {l, c, [[l + 1 | run] | runs]}}
+        end
       end)
 
-    Enum.join(encoded_lines, ";")
+    # (code over several lines, which only the runtime's own pieces are, has the map of its first)
+    mappings = Enum.map_join([{first, ""} | lines], ";", fn {code, segment} -> segment <> String.duplicate(";", lines_in(code) - 1) end)
+
+    map = %{
+      "version" => 3,
+      "file" => url,
+      "sources" => [file_url(file)],
+      "sourcesContent" => [only_handlers(source, runs)],
+      "names" => [],
+      "mappings" => mappings
+    }
+
+    code = Enum.map_join([{first, ""} | lines], "\n", &elem(&1, 0))
+    "#{code}\n//# sourceURL=#{url}\n//# sourceMappingURL=data:application/json;charset=utf-8;base64,#{Base.encode64(JSON.encode!(map))}\n"
   end
 
-  defp encode_line_marks(line, src, prev_sl, prev_sc) do
-    Regex.scan(~r/\x01(\d+)@[^\x02]*\x02/, line, return: :index)
-    |> Enum.reduce({[], 0, prev_sl, prev_sc, 0}, fn [{m_start, m_len}, {o_start, o_len}], {segs, prev_gc, psl, psc, stripped_so_far} ->
-      gen_col = m_start - stripped_so_far
-      offset = binary_part(line, o_start, o_len) |> String.to_integer()
-      {sl1, sc1} = Lyn.Compiler.CompileError.line_col(src, offset)
-      sl = max(0, sl1 - 1)
-      sc = max(0, sc1 - 1)
+  # [code, mark, code, mark, code] as [code, {mark, code}, {mark, code}]
+  defp join_marks([first | rest]), do: [first | rest |> Enum.chunk_every(2) |> Enum.map(&List.to_tuple/1)]
 
-      seg =
-        vlq(gen_col - prev_gc) <>
-          vlq(0) <>
-          vlq(sl - psl) <>
-          vlq(sc - psc)
+  defp lines_in(code), do: length(String.split(code, "\n"))
 
-      {segs ++ [seg], gen_col, sl, sc, stripped_so_far + m_len}
-    end)
-    |> then(fn {segs, _pgc, sl, sc, _} -> {segs, sl, sc} end)
+  # `runs`: the lines of the statements that stand together. Each run is kept from its first to its last line.
+  defp only_handlers(source, runs) do
+    keep = for [_ | _] = run <- runs, do: Enum.min(run)..Enum.max(run)
+
+    source
+    |> String.split("\n")
+    |> Enum.with_index(1)
+    |> Enum.map_join("\n", fn {text, n} -> if Enum.any?(keep, &(n in &1)), do: text, else: "" end)
+  end
+
+  @doc "The file:// URL of an absolute path, by which debuggers find the file; another path stays as it is."
+  def file_url(path) do
+    if Path.type(path) == :absolute do
+      parts = path |> String.replace("\\", "/") |> String.trim_leading("/") |> String.split("/")
+      "file:///" <> Enum.map_join(parts, "/", fn part -> if part =~ ~r/\A[A-Za-z]:\z/, do: part, else: URI.encode(part, &URI.char_unreserved?/1) end)
+    else
+      path
+    end
   end
 
   def vlq(value) when is_integer(value) do

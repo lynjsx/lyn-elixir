@@ -26,6 +26,8 @@ defmodule Lyn.Compiler.Flow do
     * `{:let, uid, js_name, ast, scope, info}` - a name assigned inside an expression
     * `{:js, uid, js_name}` - a parameter of a function in markup
     * `{:plain, name}` - a variable of an event handler
+
+  and `:computed` to where the component's body computes a variable declared with state() (see `computed_states/1`).
   """
 
   alias Lyn.Compiler.{Bdd, ClientEmitter, CompileError}
@@ -371,12 +373,39 @@ defmodule Lyn.Compiler.Flow do
   # --- The body --------------------------------------------------------------------------------------------------------
 
   @doc """
+  `x = state(init)` is `x = init` when a later statement of the body gives x a new value: such a variable is computed, so
+  it is one like any other from here on. Returns the statements, and where the body computes each:
+  `{stmts, %{name => meta}}`.
+  """
+  def computed_states(stmts) do
+    hooks =
+      for {:=, _, [pat, {hook, _, args}]} <- stmts, hook in @hooks, is_list(args), name <- pattern_vars(pat), reduce: %{} do
+        acc -> Map.update(acc, name, 1, &(&1 + 1))
+      end
+
+    Enum.map_reduce(Enum.with_index(stmts, 1), %{}, fn {stmt, i}, computed ->
+      with {:=, m, [{var, _, ctx} = lhs, {hook, hm, [init]}]} when is_atom(ctx) and hook in [:state, :use_state] <- stmt,
+           name = Atom.to_string(var),
+           1 <- hooks[name],
+           {:=, at, _} <- stmts |> Enum.drop(i) |> Enum.find(&(match?({:=, _, _}, &1) and name in assigned(&1))) do
+        # (in a block, state(context(...)) stays an expression, which no_hooks/1 refuses)
+        init = if match?({h, _, args} when h in @hooks and is_list(args), init), do: {:__block__, hm, [init]}, else: init
+        {{:=, m, [lhs, init]}, Map.put(computed, name, at)}
+      else
+        _ -> {stmt, computed}
+      end
+    end)
+  end
+
+  @doc """
   Reads a component's statements. Returns `%{scope:, hooks:, items:, page:}`: `items` are the statements with the names
   the server has to keep a copy of, `[{stmt, [{name, key}]}]`.
   """
   def body(stmts, params) do
+    {stmts, computed} = computed_states(stmts)
+
     {scope, _} =
-      Enum.reduce(params, {%{}, nil}, fn name, {sc, _} ->
+      Enum.reduce(params, {%{computed: computed}, nil}, fn name, {sc, _} ->
         key = new_key(name)
         {Map.put(sc, name, if(name == "children", do: {:children, key}, else: {:local, key})), nil}
       end)
@@ -1542,6 +1571,7 @@ defmodule Lyn.Compiler.Flow do
     case lhs do
       {name, _, ctx} when is_atom(name) and is_atom(ctx) ->
         s = Atom.to_string(name)
+        changed_twice(s, sc)
 
         if match?({:state, _}, Map.get(sc, s)) or name == :_ do
           {{:=, m, [lhs, value(rhs, sc)]}, sc}
@@ -1566,6 +1596,20 @@ defmodule Lyn.Compiler.Flow do
         read_tmp = Map.put(%{}, Atom.to_string(elem(tmp, 0)), {:plain, Atom.to_string(elem(var, 0))})
         check = if always?(lhs), do: [], else: [{:__lyn_match__, m, [condition(pattern_test(lhs, tmp), Map.merge(sc, read_tmp)), show(lhs)]}]
         {{:__lyn_seq__, m, [[first | check ++ more]]}, sc2}
+    end
+  end
+
+  # (a parameter of the handler with that name is another variable)
+  defp changed_twice(name, sc) do
+    meta = Map.get(sc, :computed, %{})[name]
+
+    if meta && not match?({:plain, _}, Map.get(sc, name)) do
+      at(meta)
+
+      fail(
+        "state variable \"#{name}\" is computed in the component body and also changed in an event handler. " <>
+          "Change it in one place: compute it in the body, or let handlers change it and compute a second variable from it"
+      )
     end
   end
 

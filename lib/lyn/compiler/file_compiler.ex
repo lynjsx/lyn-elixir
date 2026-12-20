@@ -531,13 +531,16 @@ defmodule Lyn.Compiler.FileCompiler do
   end
 
   defp describe_component(decl) do
+    {stmts, _} = decl.body |> block_to_list() |> Flow.computed_states()
+    body = if match?({:__block__, _, _}, decl.body), do: put_elem(decl.body, 2, stmts), else: decl.body
+
     {_, stateful} =
-      Macro.prewalk(decl.body, false, fn
+      Macro.prewalk(body, false, fn
         {hook, _, args} = node, _ when hook in [:state, :use_state, :context, :live, :call] and is_list(args) -> {node, true}
         node, found -> {node, found}
       end)
 
-    %{stateful: stateful, guarded: decl.attrs.permissions != [], params: decl.params, body: decl.body}
+    %{stateful: stateful, guarded: decl.attrs.permissions != [], params: decl.params, body: body}
   end
 
   # The code in {...}, parsed once, at its own line
@@ -704,14 +707,15 @@ defmodule Lyn.Compiler.FileCompiler do
 
         reg_js = "window.__lyn && window.__lyn.register(#{JSON.encode!(decl.fqn)}, {#{Enum.join(def_parts, ", ")}});"
 
-        js =
+        marked_js =
           if hoisted_js != [] do
             "(() => { #{Enum.join(hoisted_js, " ")} #{reg_js} })();"
           else
             reg_js
           end
 
-        dbg = SourceMap.debug_code(js, "#{Path.basename(file)}.#{decl.name}.js", raw_source, file)
+        js = SourceMap.strip(marked_js)
+        dbg = SourceMap.debug_code(marked_js, "lyn:///#{decl.fqn}.js", raw_source, file)
 
         # What the browser gets besides the state: each value under the conditions it is read in
         sends = Flow.sends()
