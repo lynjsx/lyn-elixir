@@ -2,6 +2,7 @@ defmodule Coop.Ui.Actions.Auth do
   alias Coop.Ui.Data.Store
   alias Lyn.Auth, as: LynAuth
   alias Lyn.Auth.Session
+  alias Lyn.Config.Env
   alias Lyn.Page
   alias Lyn.Runtime.RpcError
 
@@ -79,6 +80,11 @@ defmodule Coop.Ui.Actions.Auth do
     Enum.join(parts, " · ")
   end
 
+  # Server-side, IP- and email-keyed brute-force protection (ETS/DB-backed, not
+  # session-based, so it can't be reset by dropping the cookie): at most 20 login
+  # attempts/min from one IP and 5/min against one email.
+  @rate_limit max: 20, decay: 60
+  @rate_limit max: 5, decay: 60, by: :email
   def sign_in(email :: string, password :: string) do
     res = Store.authenticate_user(email, password)
 
@@ -112,6 +118,13 @@ defmodule Coop.Ui.Actions.Auth do
   end
 
   def switch_demo(email :: string) do
+    # The one-click role switcher is a demo convenience only: it hands out a
+    # fully-authenticated session with no password. Refuse it in production so a
+    # real deployment can't be entered as any member (e.g. Board Chair) pre-auth.
+    if Env.is_production?() do
+      raise RpcError.new("Demo role switching is disabled in production.", 403)
+    end
+
     res = Store.quick_demo_login(email)
 
     if res["ok"] do

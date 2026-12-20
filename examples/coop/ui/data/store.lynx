@@ -129,6 +129,15 @@ defmodule Coop.Ui.Data.Store do
   defp sanitize_member(nil), do: nil
   defp sanitize_member(m) when is_map(m), do: Map.delete(m, "passwordHash")
 
+  # A directory entry for member-picker dropdowns: identity only, no PII.
+  # `sanitize_member` still exposes phone, address, salary and balances, which no
+  # picker needs — using this for the broadcast member list keeps one member's
+  # personal and financial details from being served to every other member.
+  defp member_option(nil), do: nil
+
+  defp member_option(m) when is_map(m),
+    do: %{"id" => m["id"], "name" => m["name"], "memberCode" => m["memberCode"]}
+
   defp member_by_id(db, id) do
     Enum.find(db["members"], fn m -> m["id"] == id end)
   end
@@ -1715,10 +1724,20 @@ defmodule Coop.Ui.Data.Store do
         nil
 
       member ->
+        # The member roster feeds the teller deposit picker, which is staff-only.
+        # Don't broadcast the member list to ordinary members at all; they only
+        # need their own record and transactions.
+        all_members =
+          if member["isEmployee"] or member["isDirector"] do
+            db["members"] |> Enum.filter(fn m -> m["status"] == "active" end) |> Enum.map(&member_option/1)
+          else
+            []
+          end
+
         %{
           "member" => sanitize_member(member),
           "transactions" => db["savingsTxns"] |> Enum.filter(fn t -> t["memberId"] == mid end) |> Enum.take(30),
-          "allMembers" => db["members"] |> Enum.filter(fn m -> m["status"] == "active" end) |> Enum.map(&sanitize_member/1)
+          "allMembers" => all_members
         }
     end
   end
@@ -1739,8 +1758,13 @@ defmodule Coop.Ui.Data.Store do
         is_nil(target) or target["status"] != "active" ->
           %{"ok" => false, "error" => "Target active member not found."}
 
-        actor["id"] != target["id"] and not actor["isEmployee"] and not actor["isDirector"] ->
-          %{"ok" => false, "error" => "Only staff or directors can deposit to another member."}
+        # Posting a deposit credits a balance (and treasury cash) with no funding
+        # source, so it is a teller action: only staff or directors may record one,
+        # for themselves or any member. A plain member self-crediting would mint
+        # funds out of nothing. Members add to savings via payroll/teller posting or
+        # the balance-checked withdraw/transfer flows.
+        not actor["isEmployee"] and not actor["isDirector"] ->
+          %{"ok" => false, "error" => "Only staff or directors can post a savings deposit."}
 
         amt <= 0 ->
           %{"ok" => false, "error" => "Amount must be greater than zero."}
@@ -3066,7 +3090,7 @@ defmodule Coop.Ui.Data.Store do
         %{
           "actor" => sanitize_member(actor),
           "employees" => db["members"] |> Enum.filter(fn m -> js_truthy?(m["isEmployee"]) end) |> Enum.map(&sanitize_member/1),
-          "allMembers" => db["members"] |> Enum.filter(fn m -> m["status"] == "active" end) |> Enum.map(&sanitize_member/1),
+          "allMembers" => db["members"] |> Enum.filter(fn m -> m["status"] == "active" end) |> Enum.map(&member_option/1),
           "loanConfigs" => db["loanConfigs"],
           "storeProducts" => db["storeProducts"],
           "auditLogs" => Enum.take(db["auditLogs"], 25)

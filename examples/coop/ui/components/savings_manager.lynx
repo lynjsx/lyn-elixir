@@ -36,7 +36,9 @@ defmodule Coop.Ui.Components.SavingsManager do
 
   def SavingsManager(initial) do
     data = state(initial)
-    tab = state("deposit")
+    can_admin = initial["member"]["isEmployee"] or initial["member"]["isDirector"]
+    # Only tellers (staff/directors) can post deposits, so members start on Withdraw.
+    tab = state(if can_admin, do: "deposit", else: "withdraw")
     target_member_id = state(initial["member"]["id"])
     dep_account = state("regular_savings")
     dep_amount = state("2000")
@@ -52,8 +54,6 @@ defmodule Coop.Ui.Components.SavingsManager do
     busy = state(false)
     feedback = state("")
     feedback_tone = state("info")
-
-    can_admin = initial["member"]["isEmployee"] or initial["member"]["isDirector"]
 
     <div style={%{"display" => "flex", "flex-direction" => "column", "gap" => "20px"}}>
       <div class="grid grid-3">
@@ -112,7 +112,11 @@ defmodule Coop.Ui.Components.SavingsManager do
 
       <div class="card">
         <div class="tabs" style={%{"margin-bottom" => "16px"}}>
-          <button type="button" class={["tab-btn", if(tab == "deposit", do: "active")]} onClick={fn -> tab = "deposit" end}>Deposit Funds</button>
+          {if can_admin do
+            <button type="button" class={["tab-btn", if(tab == "deposit", do: "active")]} onClick={fn -> tab = "deposit" end}>Deposit Funds</button>
+          else
+            nil
+          end}
           <button type="button" class={["tab-btn", if(tab == "withdraw", do: "active")]} onClick={fn -> tab = "withdraw" end}>Withdraw Funds</button>
           <button type="button" class={["tab-btn", if(tab == "transfer", do: "active")]} onClick={fn -> tab = "transfer" end}>Transfer Accounts</button>
           {if can_admin do
@@ -123,7 +127,7 @@ defmodule Coop.Ui.Components.SavingsManager do
         </div>
 
         {cond do
-          tab == "deposit" ->
+          tab == "deposit" and can_admin ->
             <form
               class="form-grid"
               onSubmit={fn evt ->
@@ -143,18 +147,14 @@ defmodule Coop.Ui.Components.SavingsManager do
                 end
               end}
             >
-              {if can_admin do
-                <div class="field">
-                  <label for="dep-member">Member Account (Teller)</label>
-                  <select id="dep-member" value={to_string(target_member_id)} onChange={fn evt -> target_member_id = parseInt(evt.target.value, 10) || 1 end}>
-                    {Enum.map(data["allMembers"], fn mem ->
-                      <option key={mem["id"]} value={to_string(mem["id"])}>{mem["name"]} ({mem["memberCode"]})</option>
-                    end)}
-                  </select>
-                </div>
-              else
-                nil
-              end}
+              <div class="field">
+                <label for="dep-member">Member Account (Teller)</label>
+                <select id="dep-member" value={to_string(target_member_id)} onChange={fn evt -> target_member_id = parseInt(evt.target.value, 10) || 1 end}>
+                  {Enum.map(data["allMembers"], fn mem ->
+                    <option key={mem["id"]} value={to_string(mem["id"])}>{mem["name"]} ({mem["memberCode"]})</option>
+                  end)}
+                </select>
+              </div>
               <div class="field">
                 <label for="dep-acct">Target Account</label>
                 <select id="dep-acct" value={dep_account} onChange={fn evt -> dep_account = evt.target.value end}>
