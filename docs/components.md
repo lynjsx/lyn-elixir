@@ -172,6 +172,7 @@ end
 - The first value comes from the server: `state(list_tasks())` runs the query while the page renders.
 - A variable computed from state, like `double`, follows it. It is computed in the browser, so it can use what is in
   [Elixir in the Browser](browser-stdlib.md).
+- Give a state variable a new value in event handlers or in the body, not in both (see [Conditions](#conditions-if)).
 - Only the server runs the component's body. The browser runs the handlers and the expressions that read state.
 
 State holds what JSON can hold: strings, numbers, booleans, `nil`, lists, and maps. Maps arrive in the browser with string
@@ -254,7 +255,8 @@ it renders the markup that now applies. These work too, in the body and inside `
 - `unless`, `cond`, `with`, `case`, and any of them nested; `&&`, `||`, `and`, `or`, `not`
 - patterns in `case`, `fn` and `=`: values, `^pin`, names, `_`, tuples, lists (`[first | rest]`), maps, `"id:" <> rest`,
   and `when`
-- a name that gets a new value (`label = label <> "!"`): what reads it sees the value it had there
+- a name that gets a new value (`label = label <> "!"`): what reads it sees the value it had there. The name may be declared
+  with `state()`, see below
 - markup in a local (`panel = <div>...</div>`), functions written in the component, and `for` without options
 - a handler that reads such a local sees its current value, and the branches can choose the handler itself
   (`onClick={if editing, do: save, else: edit}`)
@@ -321,17 +323,36 @@ The server decides when it renders the page, also for a branch the page doesn't 
 condition again for that, so a condition shouldn't change anything. Where it fails (`user["role"]` is fine for a `nil`
 user, `user.role` isn't), it counts as `nil`.
 
+When the body chooses a value, you can declare it with `state()` to show readers that it changes on the page:
+
+```elixir
+def Meter() do
+  count = state(0)
+  level = state("low")
+  level = if count > 2, do: "high", else: level
+
+  <button onClick={fn -> count = count + 1 end}>{count} is {level}</button>
+end
+```
+
+`level` starts at `"low"` and follows `count`. Because the body gives it a new value, it is a computed value and works exactly
+like `level = "low"`. If nothing it reads is state, it is computed once, on the server. Event handlers can't change it.
+
 ### What Can't Be Followed
 
 What the browser couldn't keep up to date is a compile error at its line, from `lynx check`, `compile` and `serve`, and in
 the editor:
 
 ```text
-ui/pages/cart.lynx:4:5: n is state, so n = ... in the component's body would show in the first page only. Give the
-computed value a name of its own, and change state in an event handler
+ui/pages/cart.lynx:4:5: state variable "n" is computed in the component body and also changed in an event handler. Change it
+in one place: compute it in the body, or let handlers change it and compute a second variable from it
 ```
 
-- Assigning state in the body, and `state()`, `context()`, `live()` or `call()` anywhere but as a statement of their own
+- Assigning the same `state()` variable in the body and in an event handler: what the handler set would be lost at the next
+  change. Let handlers change one variable, and compute a second one from it.
+- Assigning a `context()`, `live()` or `call()` variable in the body: its value comes from elsewhere. Give the computed value
+  a name of its own.
+- `state()`, `context()`, `live()` or `call()` anywhere but as a statement of their own
   at the top of the component.
 - Functions the browser doesn't have, given something that depends on state: a `defp`, `Date.diff/2`,
   `String.jaro_distance/2`. Use a `def`, which the browser calls on the server, or compute the value from props, where

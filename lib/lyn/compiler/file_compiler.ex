@@ -531,13 +531,16 @@ defmodule Lyn.Compiler.FileCompiler do
   end
 
   defp describe_component(decl) do
+    {stmts, _} = decl.body |> block_to_list() |> Flow.computed_states()
+    body = if match?({:__block__, _, _}, decl.body), do: put_elem(decl.body, 2, stmts), else: decl.body
+
     {_, stateful} =
-      Macro.prewalk(decl.body, false, fn
+      Macro.prewalk(body, false, fn
         {hook, _, args} = node, _ when hook in [:state, :use_state, :context, :live, :call] and is_list(args) -> {node, true}
         node, found -> {node, found}
       end)
 
-    %{stateful: stateful, guarded: decl.attrs.permissions != [], params: decl.params, body: decl.body}
+    %{stateful: stateful, guarded: decl.attrs.permissions != [], params: decl.params, body: body}
   end
 
   # The code in {...}, parsed once, at its own line

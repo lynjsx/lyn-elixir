@@ -201,8 +201,8 @@ defmodule Lyn.ConditionsTest do
       {e.line - 10, e.message}
     end
 
-    test "changing state in the body" do
-      assert {1, "n is state, so n = ..." <> _} = error("  n = n + 1\n  <p>{n}</p>")
+    test "changing state in the body and in a handler" do
+      assert {1, "state variable \"n\" is computed in the component body and also changed" <> _} = error("  n = n + 1\n  <p onClick={fn -> n = 0 end}>{n}</p>")
     end
 
     test "state() in a branch" do
