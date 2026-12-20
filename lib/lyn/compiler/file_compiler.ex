@@ -707,14 +707,15 @@ defmodule Lyn.Compiler.FileCompiler do
 
         reg_js = "window.__lyn && window.__lyn.register(#{JSON.encode!(decl.fqn)}, {#{Enum.join(def_parts, ", ")}});"
 
-        js =
+        marked_js =
           if hoisted_js != [] do
             "(() => { #{Enum.join(hoisted_js, " ")} #{reg_js} })();"
           else
             reg_js
           end
 
-        dbg = SourceMap.debug_code(js, "#{Path.basename(file)}.#{decl.name}.js", raw_source, file)
+        js = SourceMap.strip(marked_js)
+        dbg = SourceMap.debug_code(marked_js, "lyn:///#{decl.fqn}.js", raw_source, file)
 
         # What the browser gets besides the state: each value under the conditions it is read in
         sends = Flow.sends()

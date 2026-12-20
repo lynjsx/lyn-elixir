@@ -28,6 +28,8 @@ defmodule Lyn.Cli.AppScaffold do
         "default" -> default_files()
       end
 
+    files = Map.merge(files, vscode_files())
+
     Enum.each(files, fn {rel, content} ->
       full = Path.join(dir, rel)
       File.mkdir_p!(Path.dirname(full))
@@ -104,6 +106,56 @@ defmodule Lyn.Cli.AppScaffold do
     *.db
     /storage/
     """
+  end
+
+  # F5 in VS Code: breakpoints in event handlers. (Elixir's debugger for VS Code doesn't know .lynx files.)
+  defp vscode_files do
+    %{
+      ".vscode/launch.json" => """
+      {
+        "version": "0.2.0",
+        "configurations": [
+          {
+            "name": "Lyn: browser only",
+            "type": "chrome",
+            "request": "launch",
+            "url": "http://127.0.0.1:8080",
+            "webRoot": "${workspaceFolder}",
+            "preLaunchTask": "lynx serve",
+            "skipFiles": ["**/_lyn/**"]
+          }
+        ]
+      }
+      """,
+      ".vscode/tasks.json" => """
+      {
+        "version": "2.0.0",
+        "tasks": [
+          {
+            "label": "lynx serve",
+            "type": "shell",
+            "command": "lynx serve --reuse",
+            "options": { "cwd": "${workspaceFolder}" },
+            "isBackground": true,
+            "problemMatcher": {
+              "owner": "lyn",
+              "pattern": { "regexp": "^(__lyn_none__)(\\\\d+)(.*)$", "file": 1, "line": 2, "message": 3 },
+              "background": {
+                "activeOnStart": true,
+                "beginsPattern": "^__lyn_none__$",
+                "endsPattern": "Lyn Elixir dev server (listening on|already running at)"
+              }
+            }
+          }
+        ]
+      }
+      """,
+      ".vscode/settings.json" => """
+      {
+        "debug.allowBreakpointsEverywhere": true
+      }
+      """
+    }
   end
 
   defp minimal_files do

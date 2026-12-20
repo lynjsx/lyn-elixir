@@ -166,6 +166,16 @@ defmodule Lyn.Runtime.BrowserRuntime do
     |> Enum.join("\n")
   end
 
+  # Between the components of a page while debugging, each of which is a script of its own with its own source map
+  @next_script "\n//# lyn: next script\n"
+
+  def join_debug_scripts(scripts), do: Enum.join(scripts, @next_script)
+
+  @doc "The script tags for what `ComponentRegistry.collect_scripts/1` gives: one, or while debugging one per component."
+  def components_tag(js) do
+    js |> String.split(@next_script) |> Enum.map_join(&"<script data-lyn-components>#{escape_inline_script(&1)}</script>")
+  end
+
   def debug_tools do
     "window.__lyn&&(window.__lyn.islands=()=>Array.from(document.querySelectorAll('[data-pe-id]')).map(el=>({id:el.dataset.peId,component:el.dataset.peComp,state:el.__peState,el})));"
   end

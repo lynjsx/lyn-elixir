@@ -22,7 +22,7 @@ defmodule Lyn.Integration.Islands do
     else
       v = BrowserRuntime.version()
       rt = "<script data-lyn-runtime src=\"#{Html.escape(runtime_url)}?v=#{v}\"></script>"
-      comp = if comp_js != "", do: "<script data-lyn-components>#{BrowserRuntime.escape_inline_script(comp_js)}</script>", else: ""
+      comp = if comp_js != "", do: BrowserRuntime.components_tag(comp_js), else: ""
       rt <> "\n" <> comp
     end
   end

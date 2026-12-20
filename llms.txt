@@ -9,6 +9,7 @@ The code below and in docs/ is true for this port. Don't assume APIs from Phoeni
 ```bash
 lynx new my-app            # or --minimal, --api, --saas
 lynx serve --port=8080     # development: hot reloading, Studio (/_lyn/studio), admin console (/_lyn/admin)
+lynx serve --reuse         # exit 0 when this project's server already runs on the port (the VS Code task in .vscode/, which `lynx new` writes)
 lynx check                 # markup, syntax and names that don't exist, with file:line:column. Run it in CI
 lynx build --out=dist      # the folder to put on a server; ./start runs it
 lynx start                 # runs a project in production

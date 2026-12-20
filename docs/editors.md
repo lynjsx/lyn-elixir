@@ -9,6 +9,8 @@ The folder `editors/` of the repository has settings for Neovim, Helix, Zed and 
 | Zed | As Elixir | No |
 | VS Code | Lyn's own grammar and snippets, from a small local extension | No |
 
+To stop at breakpoints in event handlers, see [Debug in VS Code](hot-reloading.md#debug-in-vs-code).
+
 ## The language server
 
 `lynx lsp` speaks the Language Server Protocol over standard input and output. An editor starts it; you don't.

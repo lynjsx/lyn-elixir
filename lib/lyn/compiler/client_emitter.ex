@@ -9,6 +9,7 @@ defmodule Lyn.Compiler.ClientEmitter do
   """
 
   alias Lyn.Compiler.JsxAst.{Attribute, Element, Expr, Text}
+  alias Lyn.Compiler.SourceMap
 
   @js_globals MapSet.new(~w(
     window document console Math Date JSON Array Object FormData File Blob URL
@@ -191,7 +192,7 @@ defmodule Lyn.Compiler.ClientEmitter do
 
     # Ensure ev_param is never unused warning
     _ = ev_param
-    "#{async_kw}#{param_sig} => { #{body_js} }"
+    "#{async_kw}#{param_sig} => { #{body_js}#{SourceMap.end_mark()} }"
   end
 
   @doc """
@@ -207,7 +208,7 @@ defmodule Lyn.Compiler.ClientEmitter do
     body_js = emit_returning(body, env2)
     async? = Process.get(:lyn_ce_async, false)
     params_js = Enum.map_join(param_names, ", ", &js_id/1)
-    {async?, params_js, body_js}
+    {async?, params_js, body_js <> SourceMap.end_mark()}
   end
 
   def emit_render_expr(code_or_ast, env) do
@@ -352,7 +353,7 @@ defmodule Lyn.Compiler.ClientEmitter do
   defp emit_returning({:if, _, [test, blocks]}, env) do
     c = emit_ast(test, env)
     otherwise = Keyword.get(blocks, :else)
-    "if (__pe.php.ex_truthy(#{c})) { #{emit_returning(Keyword.get(blocks, :do), env)} } else { #{emit_returning(otherwise, env)} }"
+    "#{mark(test, env)}if (__pe.php.ex_truthy(#{c})) { #{emit_returning(Keyword.get(blocks, :do), env)} } else { #{emit_returning(otherwise, env)} }"
   end
 
   defp emit_returning({:__lyn_do__, _, [items, body]}, env) do
@@ -366,7 +367,26 @@ defmodule Lyn.Compiler.ClientEmitter do
   end
 
   defp emit_returning({kw, _, _} = stmt, env) when kw in [:=, :try, :unless, :__lyn_seq__], do: emit_statements(stmt, env)
-  defp emit_returning(ast, env), do: "return #{emit_ast(ast, env)}"
+  defp emit_returning(ast, env), do: "#{mark(ast, env)}return #{emit_ast(ast, env)}"
+
+  # Where a statement of a handler is written, for debugging (see SourceMap): at its own line, or the first one known in it
+  defp mark(ast, %{mode: :handler}) do
+    {_, places} =
+      Macro.prewalk(ast, [], fn
+        {_, meta, _} = node, acc when is_list(meta) -> {node, if(meta[:line], do: [{meta[:line], meta[:column] || 1} | acc], else: acc)}
+        node, acc -> {node, acc}
+      end)
+
+    case List.last(places) do
+      nil ->
+        SourceMap.end_mark()
+
+      {line, _} ->
+        SourceMap.mark(line, for({^line, column} <- places, do: column) |> Enum.min())
+    end
+  end
+
+  defp mark(_, _), do: ""
 
   # What a __lyn_do__ starts with: values computed on their first use, or at once in a handler
   defp emit_items(items, env) do
@@ -390,19 +410,26 @@ defmodule Lyn.Compiler.ClientEmitter do
     if inner, do: "(await (async () => { #{body} })())", else: "((() => { #{body} })())"
   end
 
-  defp emit_stmt({:__lyn_seq__, _, [stmts]}, env) do
+  defp emit_stmt({kind, _, _} = block, env) when kind in [:__lyn_seq__, :__lyn_do__, :__block__], do: emit_stmt1(block, env)
+
+  defp emit_stmt(stmt, env) do
+    {js, env2} = emit_stmt1(stmt, env)
+    {mark(stmt, env) <> js, env2}
+  end
+
+  defp emit_stmt1({:__lyn_seq__, _, [stmts]}, env) do
     {js, env2} = Enum.map_reduce(stmts, env, &emit_stmt/2)
     {Enum.join(js, "; "), env2}
   end
 
-  defp emit_stmt({:__lyn_do__, _, [items, body]}, env) do
+  defp emit_stmt1({:__lyn_do__, _, [items, body]}, env) do
     {js, env2} = emit_items(items, env)
     {"{ #{js}; #{emit_statements(body, env2)} }", env}
   end
 
-  defp emit_stmt({:__block__, _, stmts}, env) when stmts != [], do: {"{ #{emit_statements({:__block__, [], stmts}, env)} }", env}
+  defp emit_stmt1({:__block__, _, stmts}, env) when stmts != [], do: {"{ #{emit_statements({:__block__, [], stmts}, env)} }", env}
 
-  defp emit_stmt({:=, _, [{var, _, nil}, rhs]}, env) when is_atom(var) do
+  defp emit_stmt1({:=, _, [{var, _, nil}, rhs]}, env) when is_atom(var) do
     name = Atom.to_string(var)
     rhs_js = emit_ast(rhs, env)
 
@@ -425,7 +452,7 @@ defmodule Lyn.Compiler.ClientEmitter do
     end
   end
 
-  defp emit_stmt({:=, _, [{{:., _, [target, attr]}, _, _}, rhs]}, env) when is_atom(attr) do
+  defp emit_stmt1({:=, _, [{{:., _, [target, attr]}, _, _}, rhs]}, env) when is_atom(attr) do
     attr_s = Atom.to_string(attr)
 
     if attr_s in ["__proto__", "constructor", "prototype"] do
@@ -437,7 +464,7 @@ defmodule Lyn.Compiler.ClientEmitter do
     end
   end
 
-  defp emit_stmt({:if, _, [cond_ast, blocks]}, env) do
+  defp emit_stmt1({:if, _, [cond_ast, blocks]}, env) do
     c_js = emit_ast(cond_ast, env)
     do_js = emit_statements(Keyword.get(blocks, :do), env)
 
@@ -450,13 +477,13 @@ defmodule Lyn.Compiler.ClientEmitter do
     end
   end
 
-  defp emit_stmt({:unless, _, [cond_ast, blocks]}, env) do
+  defp emit_stmt1({:unless, _, [cond_ast, blocks]}, env) do
     c_js = emit_ast(cond_ast, env)
     do_js = emit_statements(Keyword.get(blocks, :do), env)
     {"if (!__pe.php.ex_truthy(#{c_js})) { #{do_js} }", env}
   end
 
-  defp emit_stmt({:try, _, [blocks]}, env) do
+  defp emit_stmt1({:try, _, [blocks]}, env) do
     do_js = emit_statements(Keyword.get(blocks, :do), env)
 
     catch_js =
@@ -474,11 +501,11 @@ defmodule Lyn.Compiler.ClientEmitter do
     {"try { #{do_js} } #{catch_js}#{after_js}", env}
   end
 
-  defp emit_stmt({:__lyn_match__, _, [test, pattern]}, env) do
+  defp emit_stmt1({:__lyn_match__, _, [test, pattern]}, env) do
     {"if (!__pe.php.ex_truthy(#{emit_ast(test, env)})) throw new Error(#{JSON.encode!("no match of right hand side value for " <> pattern)})", env}
   end
 
-  defp emit_stmt(expr, env) do
+  defp emit_stmt1(expr, env) do
     {emit_ast(expr, env), env}
   end
 
@@ -743,7 +770,7 @@ defmodule Lyn.Compiler.ClientEmitter do
       case body do
         {:__lyn_do__, _, _} -> "(#{ps}) => #{emit_returning(body, env2)}"
         {:__block__, _, [_, _ | _]} -> "(#{ps}) => { #{emit_returning(body, env2)}; }"
-        _ -> "(#{ps}) => (#{emit_ast(body, env2)})"
+        _ -> "(#{ps}) => (#{mark(body, env2)}#{emit_ast(body, env2)})"
       end
 
     # A function that waits for the server is async itself; what is around it isn't because of it

@@ -46,6 +46,7 @@ lynx serve --host=0.0.0.0 --port=4000
 | --- | --- | --- |
 | `--host` | `127.0.0.1` | `0.0.0.0` lets other machines in. An IP address, or `localhost` |
 | `--port` | `8080` | |
+| `--reuse` | | If this project's server already runs on the port, say so and exit with 0. [VS Code](hot-reloading.md#debug-in-vs-code) starts it like this |
 | `--no-hot` | | No hot reloading, Studio or admin console |
 | `--root=Name` | `App`, or the last one | With a single file: the component to show |
 | `--service=name` | none | Be this service: see [Microservices](microservices.md) |
@@ -53,7 +54,7 @@ lynx serve --host=0.0.0.0 --port=4000
 
 It is a server for development: error pages show your code. In production use [`lynx start`](#start).
 
-`Port 8080 is in use. Choose another one with --port` stops it when something else listens there.
+`Port 8080 is in use by another server. Stop it, or choose another port with --port` stops it when something else listens there.
 
 ## check
 

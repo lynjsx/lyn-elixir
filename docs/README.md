@@ -47,7 +47,7 @@ New here? Read [Getting Started](getting-started.md), then [Components](componen
 
 | Guide | About |
 | --- | --- |
-| [Hot Reloading](hot-reloading.md) | What updates by itself, and what doesn't |
+| [Hot Reloading](hot-reloading.md) | What updates by itself, and what doesn't; breakpoints in VS Code |
 | [Lyn Studio](studio.md) | Routes, database, requests and more at `/_lyn/studio` |
 | [Editors](editors.md) | Neovim, Helix, Zed, VS Code |
 | [Testing](testing.md) | Requests without a network, mail, jobs, uploads |

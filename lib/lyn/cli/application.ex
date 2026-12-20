@@ -13,6 +13,7 @@ defmodule Lyn.Cli.Application do
   alias Lyn.Compiler.FileCompiler
   alias Lyn.Config.Env
   alias Lyn.Db.Migrator
+  alias Lyn.Dev.Hmr
   alias Lyn.Http.{App, Server}
   alias Lyn.Lsp.Server, as: LspServer
   alias Lyn.Runtime.{BrowserRuntime, ComponentRegistry, PageRenderer, ServerRegistry}
@@ -126,9 +127,6 @@ defmodule Lyn.Cli.Application do
     target = resolve_target(List.first(pos))
     host = Map.get(flags, "host", "127.0.0.1")
     port = String.to_integer(Map.get(flags, "port", "8080"))
-    hot? = not Map.has_key?(flags, "no-hot")
-    split? = Map.has_key?(flags, "split")
-    replicas = min(8, max(1, String.to_integer(Map.get(flags, "replicas", "1"))))
 
     if not Lyn.Http.Request.valid_ip?(host) and host != "localhost" do
       existing = Env.raw("LYN_STUDIO_HOSTS") || ""
@@ -141,34 +139,24 @@ defmodule Lyn.Cli.Application do
     end
 
     Split.stop_with_parent()
-    ComponentRegistry.set_debug(true)
+    ComponentRegistry.set_debug(not Map.has_key?(flags, "no-hot"))
     ServerRegistry.configure(debug: true)
 
-    app =
-      if File.regular?(target) and String.ends_with?(target, ".lynx") do
-        proj = Project.from_file(target, root: flags["root"])
-        Project.boot(proj)
-        IO.puts("Serving single file #{target} at http://#{host}:#{port}")
-        App.new(proj) |> then(&if(hot?, do: App.hot(&1), else: &1))
-      else
-        proj = load_project(target)
-        Project.boot(proj)
+    single? = File.regular?(target) and String.ends_with?(target, ".lynx")
+    proj = if single?, do: Project.from_file(target, root: flags["root"]), else: load_project(target)
 
-        if split?, do: start_services(proj, target, port, replicas)
-
-        app = rescue_message(fn -> App.new(proj) |> Lyn.Production.middleware() end)
-        if hot?, do: App.hot(app), else: app
-      end
-
-    case Server.start(app, host: host, port: port) do
-      {:ok, _srv} ->
-        IO.puts("Lyn Elixir dev server listening on http://#{host}:#{port}")
-        if hot?, do: IO.puts("  Studio: http://#{host}:#{port}/_lyn/studio\n  Admin:  http://#{host}:#{port}/_lyn/admin")
-        Process.sleep(:infinity)
-        0
+    # The port first: a second server must not say that it runs, nor start the app's services
+    case Server.listen(host, port) do
+      {:ok, socket} ->
+        serve(proj, target, socket, host, port, flags)
 
       {:error, :eaddrinuse} ->
-        throw({:cli_error, "Port #{port} is in use. Choose another one with --port"})
+        if Map.has_key?(flags, "reuse") and Hmr.serves?(proj, host, port) do
+          IO.puts("Lyn Elixir dev server already running at http://#{host}:#{port}")
+          0
+        else
+          throw({:cli_error, "Port #{port} is in use by another server. Stop it, or choose another port with --port"})
+        end
 
       {:error, reason} ->
         throw({:cli_error, "Can't listen on #{host}:#{port}: #{:inet.format_error(reason)}"})
@@ -501,6 +489,31 @@ defmodule Lyn.Cli.Application do
     end
   end
 
+  defp serve(proj, target, socket, host, port, flags) do
+    hot? = not Map.has_key?(flags, "no-hot")
+    replicas = min(8, max(1, String.to_integer(Map.get(flags, "replicas", "1"))))
+
+    app =
+      if proj.single_file do
+        Project.boot(proj)
+        IO.puts("Serving single file #{proj.single_file} at http://#{host}:#{port}")
+        App.new(proj) |> then(&if(hot?, do: App.hot(&1), else: &1))
+      else
+        Project.boot(proj)
+
+        if Map.has_key?(flags, "split"), do: start_services(proj, target, port, replicas)
+
+        app = rescue_message(fn -> App.new(proj) |> Lyn.Production.middleware() end)
+        if hot?, do: App.hot(app), else: app
+      end
+
+    {:ok, _srv} = Server.start(app, host: host, socket: socket)
+    IO.puts("Lyn Elixir dev server listening on http://#{host}:#{port}")
+    if hot?, do: IO.puts("  Studio: http://#{host}:#{port}/_lyn/studio\n  Admin:  http://#{host}:#{port}/_lyn/admin")
+    Process.sleep(:infinity)
+    0
+  end
+
   defp resolve_target(nil), do: caller_cwd()
   defp resolve_target(path), do: resolve_cwd_path(path)
 
@@ -521,7 +534,7 @@ defmodule Lyn.Cli.Application do
 
     Usage:
       lynx new <dir> [--minimal|--api|--saas]    Scaffold a new Lyn Elixir project
-      lynx serve [target] [--host=127.0.0.1] [--port=8080] [--split] [--replicas=N] [--service=name] [--no-hot]
+      lynx serve [target] [--host=127.0.0.1] [--port=8080] [--reuse] [--split] [--replicas=N] [--service=name] [--no-hot]
       lynx check [target] [--format=text|github|json]
       lynx list [target] [--json]
       lynx compile <file.lynx> [--out-ex=...] [--out-js=...]

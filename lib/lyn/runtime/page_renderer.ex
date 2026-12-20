@@ -53,7 +53,7 @@ defmodule Lyn.Runtime.PageRenderer do
 
         comp_tag =
           if comp_js != "" do
-            "<script data-lyn-components>#{BrowserRuntime.escape_inline_script(comp_js)}</script>"
+            BrowserRuntime.components_tag(comp_js)
           else
             ""
           end

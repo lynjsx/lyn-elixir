@@ -14,13 +14,9 @@ defmodule Lyn.Http.Server do
   @doc "Returns `{:ok, server}`, or `{:error, reason}` when the port can't be used (`:eaddrinuse`, `:eacces`)."
   def start(app_or_handler, opts \\ []) do
     host = Keyword.get(opts, :host, "127.0.0.1")
-    port = Keyword.get(opts, :port, 8080)
     max_body_override = Keyword.get(opts, :max_body_bytes)
-    {:ok, ip_tuple} = parse_bind_host(host)
 
-    options = [:binary, {:ip, ip_tuple}, {:packet, :raw}, {:active, false}, {:reuseaddr, true}, {:backlog, 256}]
-
-    with {:ok, listen_sock} <- :gen_tcp.listen(port, options) do
+    with {:ok, listen_sock} <- if(opts[:socket], do: {:ok, opts[:socket]}, else: listen(host, Keyword.get(opts, :port, 8080))) do
       {:ok, actual_port} = :inet.port(listen_sock)
 
       pid =
@@ -30,6 +26,12 @@ defmodule Lyn.Http.Server do
 
       {:ok, %{pid: pid, socket: listen_sock, host: host, port: actual_port}}
     end
+  end
+
+  @doc "Takes the port without serving yet, for `start(app, socket: socket)`."
+  def listen(host, port) do
+    {:ok, ip_tuple} = parse_bind_host(host)
+    :gen_tcp.listen(port, [:binary, {:ip, ip_tuple}, {:packet, :raw}, {:active, false}, {:reuseaddr, true}, {:backlog, 256}])
   end
 
   def stop(%{pid: pid, socket: sock}) do
