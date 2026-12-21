@@ -1,6 +1,11 @@
 defmodule Forum.Ui.Actions.Auth do
   alias Forum.App.Auth, as: AppAuth
 
+  # Server-side, IP- and login-keyed brute-force protection (ETS/DB-backed, not
+  # session-based, so dropping the cookie can't reset it — unlike the app's own
+  # per-session lockout): at most 20 attempts/min per IP, 5/min per login.
+  @rate_limit max: 20, decay: 60
+  @rate_limit max: 5, decay: 60, by: :login
   def sign_in(login :: string, password :: string, next :: string \\ "/") do
     AppAuth.sign_in(login, password, next)
   end
