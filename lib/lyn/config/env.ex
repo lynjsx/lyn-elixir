@@ -353,4 +353,48 @@ defmodule Lyn.Config.Env do
       end
     end)
   end
+
+  @doc """
+  The loaded variables for Studio's .env view: a secret's value has its middle hidden (`sk_l••••••••3f9a`),
+  and `"masked"` says so. The full value is only sent when asked for, through `loaded/1`.
+  An empty secret is shown as `"(empty)"`, as `masked/0` shows it.
+  """
+  def partly_masked do
+    State.list_global(@ns)
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.map(fn {k, v} ->
+      cond do
+        not is_secret_key?(k) -> %{"key" => k, "value" => v, "masked" => false}
+        # Shown as "(empty)" as before; still marked masked, so Copy fetches the real (empty) value
+        v == "" -> %{"key" => k, "value" => "(empty)", "masked" => true}
+        true -> %{"key" => k, "value" => mask_middle(v), "masked" => true}
+      end
+    end)
+  end
+
+  @doc """
+  Hides the middle of a value, keeping a few characters at each end so two values can be told apart. Short
+  values are hidden whole, so the ends never give most of them away. Counts characters (graphemes), not bytes.
+  """
+  def mask_middle(value) when is_binary(value) do
+    chars = String.graphemes(value)
+    length = length(chars)
+
+    if length < 8 do
+      "••••••••"
+    else
+      keep = if length >= 16, do: 4, else: 2
+      Enum.join(Enum.take(chars, keep)) <> "••••••••" <> Enum.join(Enum.take(chars, -keep))
+    end
+  end
+
+  @doc "A value loaded from a .env file (not the process environment), or nil."
+  def loaded(key) when is_binary(key) do
+    case State.get_global(@ns, key, :__missing__) do
+      :__missing__ -> nil
+      val -> val
+    end
+  end
+
+  def loaded(_), do: nil
 end

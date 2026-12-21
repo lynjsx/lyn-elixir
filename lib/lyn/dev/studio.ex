@@ -207,7 +207,7 @@ defmodule Lyn.Dev.Studio do
       "errors" => err_cnt,
       "lastCompile" => Profiler.last_compile(studio.profiler),
       "refreshMs" => refresh_ms,
-      "env" => Env.masked()
+      "env" => Env.partly_masked()
     })
   end
 
@@ -366,6 +366,21 @@ defmodule Lyn.Dev.Studio do
         Response.json(Map.put(paged, "columns", cols))
       rescue
         e -> Response.json(%{"error" => Exception.message(e)}, 400)
+      end
+    end
+  end
+
+  # A secret's full value: a POST from Studio's own page only, so no other site can read it
+  defp handle_api(_studio, req, "env/reveal") do
+    with nil <- require_mutation(req) do
+      body = Request.json(req)
+      key = if is_map(body) and is_binary(body["key"]), do: body["key"], else: ""
+      value = if key == "", do: nil, else: Env.loaded(key)
+
+      if is_nil(value) do
+        Response.json(%{"error" => "Unknown .env variable"}, 404)
+      else
+        Response.json(%{"key" => key, "value" => value})
       end
     end
   end
