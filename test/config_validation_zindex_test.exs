@@ -63,6 +63,20 @@ defmodule Lyn.ConfigValidationZIndexTest do
       masked = Env.masked()
       assert masked["APP_NAME"] == "Lyn Elixir"
       assert masked["API_SECRET"] == "••••••••"
+
+      # Studio's view hides only the middle of a secret, and keeps whole values out of short ones
+      assert Env.mask_middle("sk_live_0123456789abcdef3f9a") == "sk_l••••••••3f9a"
+      assert Env.mask_middle("abcdefxyzyz") == "ab••••••••yz"
+      assert Env.mask_middle("short") == "••••••••"
+      assert Env.mask_middle("ééabcdefüü") == "éé••••••••üü"
+      rows = Map.new(Env.partly_masked(), &{&1["key"], &1})
+      assert rows["API_SECRET"]["masked"] == true
+      refute rows["API_SECRET"]["value"] == Env.loaded("API_SECRET")
+      assert rows["APP_NAME"] == %{"key" => "APP_NAME", "value" => "Lyn Elixir", "masked" => false}
+      assert Env.loaded("API_SECRET") == Env.get("API_SECRET")
+      System.put_env("LYN_TEST_PROCESS_ONLY", "from-process")
+      assert Env.loaded("LYN_TEST_PROCESS_ONLY") == nil
+      System.delete_env("LYN_TEST_PROCESS_ONLY")
     end
 
     test "H-02: detects production mode and rejects weak or placeholder secrets" do

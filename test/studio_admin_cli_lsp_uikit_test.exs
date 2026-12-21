@@ -66,6 +66,32 @@ defmodule Lyn.StudioAdminCliLspUiKitTest do
       assert ov.status == 200
       assert JSON.decode!(ov.body)["pages"] == 1
 
+      # .env: a secret's middle is hidden in the overview; Unmask and Copy fetch it with a POST from Studio's page only
+      secret = "sk_live_0123456789abcdef3f9a"
+      Env.set("STRIPE_SECRET", secret)
+      Env.set("APP_NAME", "Board")
+      System.put_env("LYN_TEST_PROCESS_ONLY_KEY", "from-process")
+      on_exit(fn -> System.delete_env("LYN_TEST_PROCESS_ONLY_KEY") end)
+      ov2 = App.handle(app, Request.new(method: "GET", path: "/_lyn/studio/api/overview", raw_peer: "127.0.0.1", headers: api_hdrs))
+      env_rows = Map.new(JSON.decode!(ov2.body)["env"], &{&1["key"], &1})
+      assert env_rows["STRIPE_SECRET"] == %{"key" => "STRIPE_SECRET", "value" => "sk_l••••••••3f9a", "masked" => true}
+      assert env_rows["APP_NAME"]["masked"] == false and env_rows["APP_NAME"]["value"] == "Board"
+      refute String.contains?(ov2.body, secret)
+
+      reveal = fn method, hdrs, key ->
+        App.handle(app, Request.new(method: method, path: "/_lyn/studio/api/env/reveal", raw_peer: "127.0.0.1",
+          headers: Map.put(hdrs, "content-type", "application/json"), body: JSON.encode!(%{"key" => key})))
+      end
+      shown = reveal.("POST", api_hdrs, "STRIPE_SECRET")
+      assert shown.status == 200
+      assert JSON.decode!(shown.body) == %{"key" => "STRIPE_SECRET", "value" => secret}
+      assert reveal.("GET", api_hdrs, "STRIPE_SECRET").status == 405
+      assert reveal.("POST", Map.delete(api_hdrs, "x-lyn-studio"), "STRIPE_SECRET").status == 403
+      assert reveal.("POST", Map.put(api_hdrs, "sec-fetch-site", "cross-site"), "STRIPE_SECRET").status == 403
+      assert reveal.("POST", Map.put(api_hdrs, "origin", "https://evil.example"), "STRIPE_SECRET").status == 403
+      assert reveal.("POST", api_hdrs, "LYN_TEST_PROCESS_ONLY_KEY").status == 404
+      assert reveal.("POST", api_hdrs, "NOT_LOADED_ANYWHERE").status == 404
+
       rt = App.handle(app, Request.new(method: "GET", path: "/_lyn/studio/api/routes", raw_peer: "127.0.0.1", headers: api_hdrs))
       assert rt.status == 200
 
