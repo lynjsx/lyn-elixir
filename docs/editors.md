@@ -1,13 +1,13 @@
 # Editors
 
-The folder `editors/` of the repository has settings for Neovim, Helix, Zed and VS Code. The first two can use Lyn's language server; all four can color `.lynx` files.
+Plugins for every editor, VS Code included, are in [lynjsx/lyn-editors](https://github.com/lynjsx/lyn-editors). The settings below need none of them: Neovim and Helix can use Lyn's language server, and all four can color `.lynx` files.
 
 | | Colors | Errors while you type, completion, go to definition |
 | --- | --- | --- |
 | Neovim | As Elixir, with one line | Yes |
 | Helix | As Elixir, with one line | Yes |
 | Zed | As Elixir | No |
-| VS Code | Lyn's own grammar and snippets, from a small local extension | No |
+| VS Code | Lyn's own grammar and snippets, from the Lyn extension | Yes |
 
 ## The language server
 
@@ -83,24 +83,10 @@ Elixir's own language server then looks at them too and reports the markup as mi
 
 ## VS Code
 
-`editors/vscode/` has a grammar and snippets, but not the file that makes them an extension. Copy the folder to `~/.vscode/extensions/lyn-elixir/` and add this `package.json` to it:
-
-```json
-{
-  "name": "lyn-elixir",
-  "displayName": "Lyn Elixir",
-  "publisher": "local",
-  "version": "0.0.1",
-  "engines": { "vscode": "^1.80.0" },
-  "contributes": {
-    "languages": [{ "id": "lynx", "extensions": [".lynx"], "aliases": ["Lyn Elixir"] }],
-    "grammars": [{ "language": "lynx", "scopeName": "source.lynx", "path": "./syntaxes/lynx.tmLanguage.json" }],
-    "snippets": [{ "language": "lynx", "path": "./snippets/lynx.json" }]
-  }
-}
-```
-
-Restart VS Code. Typing `lyncomp` offers a component, and `lynadmin` an endpoint for the admin console.
+The Lyn extension colours `.lynx`, suggests names, jumps to definitions and shows this language server's errors. It covers
+every Lyn language and works in VS Code, Cursor, Windsurf and VSCodium. Download the `.vsix` of its latest `vscode-v…` release
+from [lynjsx/lyn-editors](https://github.com/lynjsx/lyn-editors/releases?q=vscode-v&expanded=true) and run "Extensions:
+Install from VSIX". Plugins for the other editors are in the same repository.
 
 ## Checks outside the editor
 
