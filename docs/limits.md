@@ -50,4 +50,3 @@ Jobs, schedules, live data and permissions are in the database.
 | A client for browser tests | Wallaby or Playwright |
 | `lynx build` for another system: what it makes runs where it was made | Build on a machine like the server |
 | Translations | Gettext, called from server code |
-| A VS Code extension | [A local one](editors.md#vs-code) |

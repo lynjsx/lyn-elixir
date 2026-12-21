@@ -23,7 +23,7 @@ Security fixes are made on the latest release line only.
 ## Scope
 
 This policy covers the Elixir package `lyn` (`lib/`, `c_src/`, the `lynx` CLI in `bin/`),
-the browser runtime in `runtime/`, and the editor extensions in `editors/`. The apps in
+and the browser runtime in `runtime/`. Editor plugins are in [lynjsx/lyn-editors](https://github.com/lynjsx/lyn-editors). The apps in
 `examples/` are demos: report problems in them too, but they are not supported releases.
 
 Security-relevant defaults and verification against the common hardening baseline (H-01 to H-35)
