@@ -117,6 +117,41 @@ defmodule Lyn.Compiler.FileCompiler do
     }
   end
 
+  @doc """
+  The first steps of `compile_source/2` only: the file's markup, parsed, and its declarations, without compiling them.
+  Returns `%{module, namespace, declarations, jsx_nodes, aliases}`; `declarations` are those of the compiler
+  (`kind`, `name`, `fqn`, `params`, `head_ast`, `body`, `attrs`, `line`), `jsx_nodes` maps the `__LYN_JSX_n__`
+  placeholders in their code to the parsed markup. Raises `CompileError` when the file can't be read.
+  """
+  def outline(source, opts \\ []) when is_binary(source) do
+    file = Keyword.get(opts, :file, "<eval>.lynx")
+    namespace = Keyword.get(opts, :namespace, "App.Ui")
+    module_name = Keyword.get(opts, :module_name) || derive_module_name(namespace, file)
+
+    {template, jsx_nodes} = JsxParser.extract(source, file)
+    jsx_nodes = parse_jsx_code(jsx_nodes, source, file)
+    {rewritten, comp_names_set} = rewrite_component_defs(template)
+
+    ast =
+      case Code.string_to_quoted(rewritten, file: file, columns: true) do
+        {:ok, quoted} ->
+          quoted
+
+        {:error, {meta, err, token}} ->
+          raise CompileError,
+            message: format_syntax_error(err, token),
+            file: file,
+            line: Keyword.get(meta, :line, 1),
+            column: Keyword.get(meta, :column, 1),
+            offset: 0
+      end
+
+    {actual_mod, actual_ns, body_stmts} = unwrap_module(ast, module_name, namespace)
+    {decls, preamble_asts} = collect_declarations(body_stmts, comp_names_set, actual_ns, file)
+
+    %{module: actual_mod, namespace: actual_ns, declarations: decls, jsx_nodes: jsx_nodes, aliases: extract_module_aliases(preamble_asts)}
+  end
+
   @doc "Compiles `.lynx` source and loads the generated module directly into the BEAM VM."
   def compile_and_load!(source, opts \\ []) do
     compiled = compile_source(source, opts)

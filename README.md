@@ -93,7 +93,7 @@ Or look at an example: `lynx serve examples/kanban`.
 | [Auth](docs/auth-and-middleware.md) | Sessions, tokens, OAuth, guards, middleware |
 | [Admin console](docs/admin.md) | `/_lyn/admin`: your functions as tables, charts and forms, with roles and Permission Objects |
 | [Uploads](docs/uploads-and-storage.md) and [mail](docs/mail.md) | Local disks and S3; SMTP, Resend, Postmark, Mailgun |
-| [Studio](docs/studio.md) | `/_lyn/studio`: routes, queries, database and requests while you work |
+| [Studio](docs/studio.md) | `/_lyn/studio`: routes, the component graph, queries, database and requests while you work |
 | [Hot reloading](docs/hot-reloading.md) | Changes show at once, and the page keeps its state |
 | [Testing](docs/testing.md) | Requests, uploads, mail and jobs without a network |
 
