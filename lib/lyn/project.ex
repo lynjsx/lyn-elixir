@@ -389,6 +389,9 @@ defmodule Lyn.Project do
     :ok
   end
 
+  @doc "The component graph Lyn Studio draws: components, their props, what renders what, pages, layouts and contexts. See `Lyn.Dev.Graph`."
+  def graph(%__MODULE__{} = proj), do: Lyn.Dev.Graph.build(proj)
+
   def route_table(%__MODULE__{root: root} = proj) do
     case State.get_global(:project_routes, root) do
       nil -> boot(proj).route_table

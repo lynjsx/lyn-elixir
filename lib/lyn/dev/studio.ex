@@ -4,7 +4,7 @@ defmodule Lyn.Dev.Studio do
   - H-01 security gate: off in production, loopback raw peer IP, Host DNS-rebinding guard,
     `Sec-Fetch-Site`/Origin rejection on reads and mutations, `X-Lyn-Studio: 1` on mutations,
     runs BEFORE global middleware and CORS.
-  - All 7 tabs & 24+ API endpoints (Overview + masked `.env`, Routes/RPC/Services/Playground,
+  - All 8 tabs & 25+ API endpoints (Overview + masked `.env`, Routes/RPC/Services/Playground, Component graph,
     Auth/Impersonation + Middleware Matrix, DB Browser + SQL Runner + Migrations + Queue Monitor,
     UI Kit + Online Explorer + CRUD Generator + Export/Install, Profiler, Diagnostics).
   """
@@ -250,6 +250,13 @@ defmodule Lyn.Dev.Studio do
       end)
 
     Response.json(%{"pages" => pages, "endpoints" => endpoints, "serverFunctions" => rpcs})
+  end
+
+  # Components, props, what renders what, and the contexts each component reads or writes
+  defp handle_api(studio, _req, "graph") do
+    Response.json(Project.graph(studio.project))
+  rescue
+    e -> Response.json(%{"error" => "The component graph could not be built: " <> Exception.message(e)}, 500)
   end
 
   defp handle_api(_studio, _req, "services") do
@@ -674,8 +681,10 @@ defmodule Lyn.Dev.Studio do
   defp parse_int(_, def_val), do: def_val
 
   defp load_studio_html do
-    path = find_priv_file!("studio.html")
-    File.read!(path)
+    html = File.read!(find_priv_file!("studio.html"))
+    # The component graph view is one file shared by every Lyn port
+    graph = File.read!(find_priv_file!("studio-graph.js"))
+    String.replace(html, "</body>", "<script>\n" <> graph <> "</script>\n</body>")
   end
 
   def find_priv_file!(name) do
