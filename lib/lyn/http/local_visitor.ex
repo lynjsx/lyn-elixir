@@ -134,9 +134,10 @@ defmodule Lyn.Http.LocalVisitor do
     end)
   end
 
-  # The for= values of a Forwarded header (RFC 7239)
+  # The for= values of a Forwarded header (RFC 7239), each up to the next separator: what follows an address
+  # (`for=127.0.0.1 for=203.0.113.9`, `for="127.0.0.1"x`) belongs to it, and makes it unreadable
   defp forwarded_for(value) do
-    ~r/(?:\A|[;,])\s*for\s*=\s*("[^"]*"|[^;,\s]*)/i |> Regex.scan(value) |> Enum.map(fn [_, address] -> address end)
+    ~r/(?:\A|[;,])\s*for\s*=\s*([^;,]*)/i |> Regex.scan(value) |> Enum.map(fn [_, address] -> address end)
   end
 
   # (written in full: 127.1 and 0x7f.0.0.1 are no addresses here, whatever inet makes of them)
@@ -150,7 +151,8 @@ defmodule Lyn.Http.LocalVisitor do
   end
 
   defp blank_trim(text), do: String.replace(text, ~r/\A[ \t]+|[ \t]+\z/, "")
-  defp bare(text), do: String.replace(text, ~r/\A[ \t"]+|[ \t"]+\z/, "")
+  # (without the pair of quotes around it: one that is only opened stays, and makes it unreadable)
+  defp bare(text), do: Regex.replace(~r/\A"(.*)"\z/s, blank_trim(text), "\\1") |> blank_trim()
   defp title(name), do: name |> String.split("-") |> Enum.map_join("-", &String.capitalize/1)
 
   defp shown(value) do

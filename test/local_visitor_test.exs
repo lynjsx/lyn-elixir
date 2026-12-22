@@ -31,6 +31,13 @@ defmodule Lyn.LocalVisitorTest do
     {"Forwarded after a quote left open", %{"host" => "localhost", "forwarded" => "for=\"127.0.0.1:, for=\"203.0.113.9:4711\";host=\"localhost:8080\""}},
     {"the same with a bracket", %{"host" => "localhost", "forwarded" => "for=\"[::1], for=\"[2001:db8::7]:4711\""}},
     {"the same without quotes of its own", %{"host" => "localhost", "forwarded" => "for=\"127.0.0.1:, for=203.0.113.9"}},
+    {"two addresses in one place of Forwarded", %{"host" => "localhost", "forwarded" => "for=127.0.0.1 for=203.0.113.9;proto=https"}},
+    {"text after the quotes", %{"host" => "localhost", "forwarded" => "for=\"127.0.0.1\"x"}},
+    {"an address after the quotes", %{"host" => "localhost", "forwarded" => "for=\"127.0.0.1\"203.0.113.9"}},
+    {"an address after empty quotes", %{"host" => "localhost", "forwarded" => "proto=http;for=\"\" 203.0.113.9"}},
+    {"a separator in quotes", %{"host" => "localhost", "forwarded" => "for=\",\""}},
+    {"a quote that doesn't end", %{"host" => "localhost", "forwarded" => "for=\"127.0.0.1"}},
+    {"a quote left open before it", %{"host" => "localhost", "forwarded" => "by=\"x, For=203.0.113.9"}},
     {"Forwarded that hides the address", %{"host" => "localhost", "forwarded" => "for=_hidden"}},
     {"more than an address", %{"host" => "localhost", "x-forwarded-for" => "127.0.0.1:80 203.0.113.9"}},
     {"a name that begins like an address", %{"host" => "localhost", "x-forwarded-for" => "127.0.0.1.evil.test"}},
@@ -51,6 +58,7 @@ defmodule Lyn.LocalVisitorTest do
     {"a proxy that says 127.0.0.1", %{"host" => "localhost:8080", "x-forwarded-for" => "127.0.0.1", "x-forwarded-host" => "localhost:8080", "x-forwarded-proto" => "http"}},
     {"two local proxies", %{"host" => "localhost", "x-forwarded-for" => "127.0.0.1, ::1"}},
     {"a proxy with other headers", %{"host" => "localhost", "forwarded" => "for=\"[::1]:4711\";proto=http", "x-real-ip" => "::1"}},
+    {"a proxy that writes spaces", %{"host" => "localhost", "forwarded" => "for = \"127.0.0.1\" ; proto=http , For=127.0.0.1 ;by=\"203.0.113.1\""}},
     {"an empty header", %{"host" => "localhost", "x-forwarded-for" => "", "x-forwarded-host" => " "}}
   ]
 
@@ -513,7 +521,7 @@ defmodule Lyn.LocalVisitorTest do
         assert {path, port |> raw(@ok, path, {127, 0, 0, 1}, method) |> code()} == {path, here}
         assert {path, port |> raw(@ok ++ ["X-Forwarded-For: 127.0.0.1"], path, {127, 0, 0, 1}, method) |> code()} == {path, here}
 
-        for line <- ["X-Forwarded-For: 203.0.113.9", "Forwarded: for=203.0.113.9", "CF-Connecting-IP: 203.0.113.9", "X-Forwarded-Host: abc.example-tunnel.dev", "X-FORWARDED-FOR:203.0.113.9"] do
+        for line <- ["X-Forwarded-For: 203.0.113.9", "Forwarded: for=203.0.113.9", "Forwarded: for=127.0.0.1 for=203.0.113.9", "CF-Connecting-IP: 203.0.113.9", "X-Forwarded-Host: abc.example-tunnel.dev", "X-FORWARDED-FOR:203.0.113.9"] do
           assert {path, line, port |> raw(@ok ++ [line], path, {127, 0, 0, 1}, method) |> code()} == {path, line, "403"}
         end
       end
