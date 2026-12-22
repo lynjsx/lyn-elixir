@@ -11,6 +11,7 @@ defmodule Lyn.Runtime.ServerRegistry do
   alias Lyn.Admin.AdminPanel
   alias Lyn.Auth
   alias Lyn.Config.Env
+  alias Lyn.Dev.Profiler
   alias Lyn.Http.{Attributes, Request, Response}
   alias Lyn.Runtime.RpcError
   alias Lyn.Service.{Mesh, ServiceAuth}
@@ -235,6 +236,8 @@ defmodule Lyn.Runtime.ServerRegistry do
   end
 
   defp dispatch_payload(%{"batch" => items}, req) when is_list(items) do
+    Profiler.note_route("rpc", "batch", "batch")
+
     cond do
       items == [] ->
         Response.json(%{"ok" => false, "error" => "Batch cannot be empty"}, 400)
@@ -266,6 +269,7 @@ defmodule Lyn.Runtime.ServerRegistry do
   end
 
   defp dispatch_payload(%{"fn" => fn_name} = payload, req) when is_binary(fn_name) do
+    Profiler.note_route("rpc", fn_name, fn_name)
     args = Map.get(payload, "args", [])
 
     case invoke(fn_name, args, req) do
@@ -303,18 +307,7 @@ defmodule Lyn.Runtime.ServerRegistry do
   end
 
   defp do_invoke(entry, args, req) do
-    # Check global RPC guard
-    case State.get_global(@ns, :guard) do
-      guard when is_function(guard, 2) ->
-        if guard.(entry.fqn, args) !== true do
-          {:error, 403, "Forbidden", nil}
-        else
-          execute_entry(entry, args, req)
-        end
-
-      _ ->
-        execute_entry(entry, args, req)
-    end
+    if guard_allows?(entry.fqn, args), do: execute_entry(entry, args, req), else: {:error, 403, "Forbidden", nil}
   end
 
   defp execute_entry(entry, args, req) do
@@ -461,7 +454,16 @@ defmodule Lyn.Runtime.ServerRegistry do
   defp normalize_rpc_result(a) when is_atom(a) and a not in [nil, true, false], do: Atom.to_string(a)
   defp normalize_rpc_result(other), do: other
 
-  defp map_exception(e) do
+  @doc "Whether the app's own guard for RPC lets this function be called with these arguments."
+  def guard_allows?(fqn, args) do
+    case State.get_global(@ns, :guard) do
+      guard when is_function(guard, 2) -> guard.(fqn, args) === true
+      _ -> true
+    end
+  end
+
+  @doc "The `RpcError` that the app's exception mapper makes of an error, or nil."
+  def map_exception(e) do
     case State.get_global(@ns, :exception_mapper) do
       fun when is_function(fun, 1) -> fun.(e)
       _ -> nil

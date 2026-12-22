@@ -450,9 +450,10 @@ defmodule Lyn.Http.Request do
     end
   end
 
-  defp decode_part(text) do
-    Regex.replace(~r/%([0-9a-fA-F]{2})/, String.replace(text, "+", " "), fn _, hex -> Base.decode16!(hex, case: :mixed) end)
-  end
+  defp decode_part(text), do: text |> String.replace("+", " ") |> decode_path()
+
+  @doc "A part of a path, or of a query, with its escapes decoded. A % that starts no escape stays."
+  def decode_path(text), do: Regex.replace(~r/%([0-9a-fA-F]{2})/, text, fn _, hex -> Base.decode16!(hex, case: :mixed) end)
 
   defp normalize_form(m) when is_map(m), do: Map.new(m, fn {k, v} -> {to_string(k), v} end)
   defp normalize_form(_), do: %{}

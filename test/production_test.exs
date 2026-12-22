@@ -100,7 +100,10 @@ defmodule Lyn.ProductionTest do
 
       File.rm_rf!(root)
       {url, _} = base |> app(%{"admin" => %{"ability" => "admin", "title" => "Tea"}}) |> start()
-      assert {status, _, _} = OsProcess.get(url <> "/_lyn/admin")
+      # (nobody is signed in: the page asks, and tells nothing)
+      assert {200, _, page} = OsProcess.get(url <> "/_lyn/admin")
+      assert page =~ "<title>Sign In — Tea"
+      assert {status, _, _} = OsProcess.get(url <> "/_lyn/admin/api/schema")
       assert status in [302, 401, 403]
       assert {404, _, _} = OsProcess.get(url <> "/_lyn/studio")
     end

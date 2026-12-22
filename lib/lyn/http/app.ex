@@ -1,11 +1,11 @@
 defmodule Lyn.Http.App do
   @moduledoc """
   Standalone HTTP front controller matching `phpeir`'s exact dispatch & security order:
-  1. Studio (`/_lyn/studio*`, raw peer IP, BEFORE middleware/CORS/SecurityHeaders, off in prod — H-01)
-  2. HMR (`/_lyn/hmr`, raw peer IP, `Studio.refuse_request`, BEFORE middleware/CORS, off in prod — H-01)
+  1. Studio (`/_lyn/studio*`, for the developer only, BEFORE middleware/CORS/SecurityHeaders, off in prod — H-01)
+  2. HMR (`/_lyn/hmr`, Studio's checks of `Host` and of other sites, BEFORE middleware/CORS, off in prod — H-01)
   3. Session load + Default `SecurityHeaders` (H-05) + Global Middleware Pipeline + Profiler
   4. RPC (`/_lyn/rpc`)
-  5. Admin Console (`/_lyn/admin*`, raw peer IP, fail-closed in prod)
+  5. Admin Console (`/_lyn/admin*`, fail-closed in prod)
   6. Realtime `Live` (`/_lyn/live`, GET only, 1..32 channels, deny-by-default, ETag 304, native SSE — H-19)
   7. Runtime JS (`/_lyn/lyn.js`, `?part=nav|hmr`, immutable cache)
   8. Dev refresh + `Server-Timing`
@@ -16,7 +16,6 @@ defmodule Lyn.Http.App do
   alias Lyn.Admin.AdminPanel
   alias Lyn.Auth
   alias Lyn.Auth.{RateLimiter, Session}
-  alias Lyn.Compiler.CompileError
   alias Lyn.Config.Env
   alias Lyn.Db
   alias Lyn.Dev.{ErrorPage, Hmr, Profiler, Studio}
@@ -24,6 +23,7 @@ defmodule Lyn.Http.App do
   alias Lyn.Live
   alias Lyn.Live.Push
   alias Lyn.Project
+  alias Lyn.Project.RealPath
   alias Lyn.Routing.{Endpoints, Pages}
   alias Lyn.Runtime.{BrowserRuntime, ComponentRegistry, ServerRegistry}
   alias Lyn.Service.Mesh
@@ -72,7 +72,7 @@ defmodule Lyn.Http.App do
     hmr = Hmr.new(app.project, pub)
     app = %{app | hmr: hmr, public_dir: pub}
     app = if is_nil(app.studio), do: studio(app, opts), else: app
-    app = if is_nil(app.admin), do: %{app | admin: AdminPanel.new(app.project, allow_loopback_dev: true, has_studio: true, rpc_path: app.rpc_path)}, else: app
+    app = if is_nil(app.admin), do: %{app | admin: AdminPanel.new(app.project, allow_loopback_dev: true, rpc_path: app.rpc_path)}, else: app
     ComponentRegistry.set_debug(true)
     ServerRegistry.configure(debug: true)
     app
@@ -82,7 +82,7 @@ defmodule Lyn.Http.App do
     refuse_in_production!("App.studio/2 (Lyn Studio)")
     prof = Profiler.new(app.project.cache_dir)
     Db.enable_query_log(true)
-    st = Studio.new(app.project, prof, Keyword.put(opts, :middlewares_fn, fn -> describe_middlewares(app) end))
+    st = Studio.new(app.project, prof, opts)
     %{app | studio: st, profiler: prof}
   end
 
@@ -128,23 +128,21 @@ defmodule Lyn.Http.App do
         # 1. Studio runs BEFORE global middleware & SecurityHeaders, using raw peer IP (H-01)
         app.studio != nil and Studio.handles?(app.studio, req.path) ->
           Session.load_from_request(req)
-          raw_req = %{req | ip: req.raw_peer}
-          resp = Studio.handle(%{app.studio | app_middlewares_fn: fn -> describe_middlewares(app) end}, raw_req)
+          resp = Studio.handle(%{app.studio | middlewares: fn -> describe_middlewares(app) end}, req)
           attach_session_cookies(resp, req)
 
         # 2. HMR runs BEFORE global middleware & CORS, guarded by Studio.refuse_request (H-01)
         app.hmr != nil and req.path == Hmr.path() ->
-          raw_req = %{req | ip: req.raw_peer}
-
-          case Studio.refuse_request(app.studio, raw_req) do
+          case Studio.refuse_request(app.studio, req) do
             %Response{} = denied -> denied
-            nil -> Hmr.response(app.hmr, raw_req)
+            nil -> Hmr.response(app.hmr, req)
           end
 
         true ->
           Session.load_from_request(req)
           t0 = System.monotonic_time(:microsecond)
-          if app.profiler, do: Db.flush_query_log()
+          profiler = if profiled?(app, req.path), do: app.profiler
+          if profiler, do: Db.flush_query_log()
 
           resp =
             try do
@@ -153,31 +151,20 @@ defmodule Lyn.Http.App do
                   dispatch_core(app, r)
                 end)
 
-              apply_default_security_headers(app, inner, req)
+              resp = apply_default_security_headers(app, inner, req)
+              if profiler, do: Profiler.record_request(profiler, req, resp, since(t0))
+              resp
             rescue
               e ->
-                if app.profiler do
-                  dur_ms = (System.monotonic_time(:microsecond) - t0) / 1000.0
-                  Profiler.record_exception(app.profiler, req, e, dur_ms)
-                end
+                if profiler, do: Profiler.record_exception(profiler, req, e, since(t0), __STACKTRACE__)
 
-                cond do
-                  app.hmr != nil and not match?(%CompileError{}, e) ->
-                    ErrorPage.render(e, __STACKTRACE__, req, app.project)
-
-                  app.hmr != nil ->
-                    ErrorPage.render(e, __STACKTRACE__, req, app.project)
-
-                  true ->
-                    ServerRegistry.report(e, "#{req.method} #{req.path}")
-                    generic_500(req)
+                if app.hmr != nil do
+                  ErrorPage.render(e, __STACKTRACE__, req, app.project)
+                else
+                  ServerRegistry.report(e, "#{req.method} #{req.path}")
+                  generic_500(req)
                 end
             end
-
-          if app.profiler != nil and req.path != app.runtime_path and req.path != Hmr.path() do
-            dur_ms = (System.monotonic_time(:microsecond) - t0) / 1000.0
-            Profiler.record_request(app.profiler, req, resp, dur_ms)
-          end
 
           attach_session_cookies(resp, req)
       end
@@ -186,10 +173,19 @@ defmodule Lyn.Http.App do
     end
   end
 
+  defp since(t0), do: (System.monotonic_time(:microsecond) - t0) / 1000.0
+
+  # Not the browser's own script, and not the console: what people type there (passwords too) is nobody else's to read
+  defp profiled?(app, path) do
+    path != app.runtime_path and path != Hmr.path() and not (app.admin != nil and AdminPanel.handles?(app.admin, path))
+  end
+
   defp dispatch_core(app, req) do
     Mesh.boot_from_env()
     # Functions marked @admin ask the console who may call them, at every way in
-    if app.admin, do: State.pput(:lyn_admin_panel, app.admin)
+    # (hot/2 and studio/2 may be called before or after admin/2)
+    admin = app.admin && %{app.admin | has_studio: app.studio != nil, development: app.hmr != nil}
+    if admin, do: State.pput(:lyn_admin_panel, admin)
     State.pput(:lyn_req_current, req)
     path = req.path
 
@@ -204,7 +200,7 @@ defmodule Lyn.Http.App do
       # 2. Admin Console
       app.admin != nil and AdminPanel.handles?(app.admin, path) ->
         Project.boot(app.project)
-        AdminPanel.handle(app.admin, req)
+        AdminPanel.handle(admin, req)
 
       # 3. Realtime Live endpoint (H-19)
       path == Live.path() ->
@@ -370,11 +366,11 @@ defmodule Lyn.Http.App do
         if dotfile? do
           Response.text("Forbidden", 403)
         else
-          root_real = resolve_realpath(pub_dir)
+          root_real = RealPath.of(pub_dir)
           cand = Path.join([root_real | segs])
 
           if File.regular?(cand) do
-            cand_real = resolve_realpath(cand)
+            cand_real = RealPath.of(cand)
 
             if is_binary(cand_real) and String.starts_with?(cand_real, root_real <> "/") do
               body = if req.method == "HEAD", do: "", else: File.read!(cand_real)
@@ -393,28 +389,6 @@ defmodule Lyn.Http.App do
     URI.decode(s)
   rescue
     _ -> s
-  end
-
-  defp resolve_realpath(path), do: follow_links(Path.expand(path), 16)
-  defp follow_links(_, 0), do: nil
-
-  defp follow_links(path, depth) do
-    case File.read_link(path) do
-      {:ok, target} ->
-        follow_links(Path.expand(target, Path.dirname(path)), depth - 1)
-
-      {:error, _} ->
-        parent = Path.dirname(path)
-
-        if parent == path do
-          path
-        else
-          case follow_links(parent, depth - 1) do
-            nil -> nil
-            rp -> Path.join(rp, Path.basename(path))
-          end
-        end
-    end
   end
 
   defp mime_for_path(path) do

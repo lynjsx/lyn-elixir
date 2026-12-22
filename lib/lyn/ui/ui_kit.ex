@@ -1,13 +1,16 @@
 defmodule Lyn.Ui.UiKit do
   @moduledoc """
-  Built-in shareable UI components (`DataTable`, `Pagination`, `VirtualList`, `CrudPanel`)
-  and `.lyn-ui.json` (`lyn-ui/v1`) export/install tooling.
+  The components to copy into a project (`DataTable`, `Pagination`, `VirtualList`, `CrudPanel`), and `.lyn-ui.json`
+  bundles (`lyn-ui/v1`): one file that holds a component, to share it.
   """
 
-  alias Lyn.Compiler.FileCompiler
-  alias Lyn.Dev.Studio
+  alias Lyn.Compiler.{CompileError, FileCompiler}
+  alias Lyn.Dev.SharedPages
+  alias Lyn.Project
 
   @schema "lyn-ui/v1"
+  # A component to install is a few KB. Compiling takes a lot more memory than its text
+  @max_source 200_000
 
   def schema, do: @schema
 
@@ -17,298 +20,205 @@ defmodule Lyn.Ui.UiKit do
         "name" => "DataTable",
         "version" => "1.0.0",
         "category" => "Data",
-        "description" => "Interactive searchable, sortable, selectable, paginated data table component."
+        "description" => "Interactive searchable, sortable, selectable, paginated data table component.",
+        "tags" => ["table", "list", "sort", "search", "pagination"]
       },
       %{
         "name" => "Pagination",
         "version" => "1.0.0",
         "category" => "Navigation",
-        "description" => "Zero-JS static SSR/SPA pagination bar with page window and ellipses."
+        "description" => "Static pagination bar with a page window and ellipses, for spa and mpa navigation.",
+        "tags" => ["pagination", "navigation", "mpa", "spa"]
       },
       %{
         "name" => "VirtualList",
         "version" => "1.0.0",
         "category" => "Data",
-        "description" => "Viewport-windowed virtual scrolling list for large datasets."
+        "description" => "Viewport-windowed virtual scrolling list for large datasets.",
+        "tags" => ["virtual", "list", "performance", "scroll"]
       },
       %{
         "name" => "CrudPanel",
         "version" => "1.0.0",
-        "category" => "Forms",
-        "description" => "Client-side searchable Create/Read/Update/Delete table and inline form panel."
+        "category" => "CRUD",
+        "description" => "Client-side searchable Create/Read/Update/Delete table and inline form panel.",
+        "tags" => ["crud", "table", "form", "admin"]
       }
     ]
   end
 
-  def add(component_name, dest_dir, opts \\ []) when is_binary(component_name) do
-    overwrite = Keyword.get(opts, :overwrite, false)
-    clean = component_name |> String.trim() |> String.replace(~r/[^A-Za-z0-9_]/, "")
-    src_path = Studio.find_priv_file!("ui_components/#{clean}.lynx")
-    File.mkdir_p!(dest_dir)
-    dest = Path.join(dest_dir, "#{Macro.underscore(clean)}.lynx")
-
-    if File.exists?(dest) and not overwrite do
-      raise RuntimeError, "Component file already exists: #{dest} (pass force: true to overwrite)"
-    end
-
-    File.write!(dest, File.read!(src_path))
-    dest
+  @doc "Whether `folder` has a file for the component: `data_table.lynx` or `DataTable.lynx`."
+  def installed?(name, folder) when is_binary(name) do
+    Regex.match?(~r/\A[A-Za-z][A-Za-z0-9_]*\z/, name) and Enum.any?([file_name(name), name <> ".lynx"], &File.regular?(Path.join(folder, &1)))
   end
 
-  def export(lynx_file, out_file \\ nil, meta \\ %{}) when is_binary(lynx_file) do
-    source = File.read!(lynx_file)
-    compiled = FileCompiler.compile_source(source, file: lynx_file)
+  @doc "The file a component goes to: `DataTable` is in `data_table.lynx`."
+  def file_name(component), do: Macro.underscore(component) <> ".lynx"
 
-    if compiled.components == [] do
-      raise RuntimeError, "Cannot export #{lynx_file}: file declares no components"
+  @doc "Copies a component of the catalog into `dest_dir` and gives its path. `overwrite: true` replaces the file."
+  def add(component_name, dest_dir, opts \\ []) when is_binary(component_name) do
+    wanted = component_name |> String.trim() |> String.downcase()
+
+    case Enum.find(catalog(), &(String.downcase(&1["name"]) == wanted)) do
+      %{"name" => name} ->
+        dest = Path.join(dest_dir, file_name(name))
+        write_new(dest, File.read!(SharedPages.priv!("ui_components/#{name}.lynx")), Keyword.get(opts, :overwrite, false))
+        dest
+
+      nil ->
+        raise ArgumentError, "Unknown UI component #{inspect(component_name)}. Available: #{Enum.map_join(catalog(), ", ", & &1["name"])}"
     end
+  end
 
-    default_name = hd(compiled.components).name
+  @doc """
+  The bundle of a `.lynx` file, which has to compile. `meta` may have `name`, `version`, `description`, `author`, `license`
+  and `tags`. A file of `project:` may use the project's other components: the bundle names them under `requires`, and can
+  be installed where they are too.
+  """
+  def export(lynx_file, out_file \\ nil, meta \\ %{}, opts \\ []) when is_binary(lynx_file) do
+    if not File.regular?(lynx_file), do: raise(ArgumentError, "Component file not found: #{lynx_file}")
+    source = File.read!(lynx_file)
+    meta = Map.new(meta, fn {key, value} -> {to_string(key), value} end)
+    project = Keyword.get(opts, :project)
+    namespace = if project, do: Project.namespace_for_file(project, lynx_file), else: "App.Ui"
+    compiled = FileCompiler.compile_source(source, file: lynx_file, namespace: namespace)
+
+    if compiled.components == [], do: raise(ArgumentError, "No Lyn components found in #{lynx_file}")
+    if not String.valid?(source), do: raise(ArgumentError, "#{lynx_file} isn't UTF-8 text")
+
+    name = component_name!(text(meta, "name") || hd(compiled.components).name)
+    requires = if project, do: requires(project, lynx_file, compiled), else: []
 
     bundle = %{
       "schema" => @schema,
-      "name" => Map.get(meta, "name") || Map.get(meta, :name) || default_name,
-      "version" => Map.get(meta, "version") || Map.get(meta, :version) || "1.0.0",
-      "description" => Map.get(meta, "description") || Map.get(meta, :description) || "",
-      "author" => Map.get(meta, "author") || Map.get(meta, :author) || "",
-      "license" => "MIT",
-      "tags" => List.wrap(Map.get(meta, "tags") || Map.get(meta, :tags) || []),
+      "name" => name,
+      "version" => text(meta, "version") || "1.0.0",
+      "description" => text(meta, "description") || "Shareable Lyn UI component (#{name})",
+      "author" => text(meta, "author") || "",
+      "license" => text(meta, "license") || "MIT",
+      "tags" => meta["tags"] |> List.wrap() |> Enum.filter(&is_binary/1) |> then(&if(&1 == [], do: ["lyn-ui"], else: &1)),
       "components" => Enum.map(compiled.components, & &1.name),
       "source" => source
     }
 
+    bundle = if requires == [], do: bundle, else: Map.put(bundle, "requires", requires)
+
     if is_binary(out_file) and out_file != "" do
       File.mkdir_p!(Path.dirname(out_file))
-      File.write!(out_file, JSON.encode!(bundle))
+      File.write!(out_file, JSON.encode!(bundle) <> "\n")
     end
 
     bundle
   end
 
+  # The components of other files that this one renders, by their full names
+  defp requires(project, file, compiled) do
+    own = Enum.map(compiled.components, & &1.fqn)
+
+    for(
+      component <- Project.graph(project)["components"],
+      Path.expand(component["file"], project.root) == Path.expand(file),
+      %{"component" => used} when is_binary(used) <- component["renders"],
+      used not in own,
+      uniq: true,
+      do: used
+    )
+    |> Enum.sort()
+  end
+
+  @doc """
+  Installs a bundle: its path, its JSON text, or the map. The component has to compile first; `overwrite: true` replaces a
+  file that is there. `project:` is where it goes: what the bundle `requires` has to be in it.
+  """
   def install(path_or_json, dest_dir, opts \\ []) do
-    overwrite = Keyword.get(opts, :overwrite, false)
+    bundle = bundle!(path_or_json)
 
-    bundle =
-      cond do
-        is_map(path_or_json) -> path_or_json
-        is_binary(path_or_json) and File.regular?(path_or_json) -> path_or_json |> File.read!() |> JSON.decode!()
-        is_binary(path_or_json) -> JSON.decode!(path_or_json)
-      end
-
-    if bundle["schema"] != @schema do
-      raise ArgumentError, "Unsupported UI bundle schema: #{inspect(bundle["schema"])}"
+    if not is_map(bundle) or bundle["schema"] != @schema do
+      raise ArgumentError, "Unsupported UI bundle schema (expected #{@schema})"
     end
 
-    name = to_string(bundle["name"] || "")
+    for key <- ["name", "source"], bundle[key] != nil and not is_binary(bundle[key]), do: raise(ArgumentError, "The UI bundle's \"#{key}\" must be text")
 
-    if not Regex.match?(~r/^[A-Za-z][A-Za-z0-9_]*\z/, name) do
-      raise ArgumentError, "Unsafe UI bundle component name: #{inspect(name)}"
-    end
+    name = component_name!(bundle["name"] || "")
+    source = bundle["source"] || ""
+    if source == "", do: raise(ArgumentError, "UI bundle is missing component source")
 
-    source = bundle["source"] || raise(ArgumentError, "UI bundle missing 'source'")
-    _ = FileCompiler.compile_source(source, file: "#{name}.lynx")
-
-    File.mkdir_p!(dest_dir)
-    dest = Path.join(dest_dir, "#{Macro.underscore(name)}.lynx")
-
-    if File.exists?(dest) and not overwrite do
-      raise RuntimeError, "Destination file already exists: #{dest}"
-    end
-
-    File.write!(dest, source)
+    dest = Path.join(dest_dir, file_name(name))
+    check!(source, name, dest, Keyword.get(opts, :project), bundle["requires"] |> List.wrap() |> Enum.filter(&is_binary/1))
+    write_new(dest, source, Keyword.get(opts, :overwrite, false))
     dest
   end
-end
 
-defmodule Lyn.Ui.RemoteRegistry do
-  @moduledoc """
-  Supply-chain-hardened remote component registry with commit-SHA pinning,
-  `lyn-ui.lock.json` integrity verification, and tamper detection.
-  """
+  defp bundle!(bundle) when is_map(bundle), do: bundle
 
-  alias Lyn.Http.Outbound
-  alias Lyn.State
-  alias Lyn.Ui.UiKit
+  defp bundle!(path_or_json) when is_binary(path_or_json) do
+    json = if not String.contains?(path_or_json, <<0>>) and File.regular?(path_or_json), do: File.read!(path_or_json), else: path_or_json
 
-  @ns :remote_registry
-  @default_repo "lyn-framework/components"
-  @default_branch "main"
-  @lock_file "lyn-ui.lock.json"
-
-  def default_repo, do: @default_repo
-  def default_branch, do: @default_branch
-  def lock_file, do: @lock_file
-
-  def set_fetcher(fun), do: State.put_global(@ns, :fetcher, fun)
-  def reset, do: State.clear_global(@ns)
-
-  def list(opts \\ []) do
-    repo = validate_repo!(Keyword.get(opts, :repo, @default_repo))
-    branch = validate_branch!(Keyword.get(opts, :branch, @default_branch))
-    commit = resolve_commit(repo, branch)
-    url = "https://raw.githubusercontent.com/#{repo}/#{commit}/registry.json"
-
-    case fetch_url(url) do
-      {:ok, raw} ->
-        case JSON.decode(raw) do
-          {:ok, %{"components" => list}} when is_list(list) ->
-            Enum.map(list, &Map.put(&1, "commit", commit))
-
-          _ ->
-            []
-        end
-
-      _ ->
-        []
+    case JSON.decode(json) do
+      {:ok, bundle} -> bundle
+      {:error, _} -> raise ArgumentError, "Invalid .lyn-ui.json bundle: it isn't JSON"
     end
   end
 
-  def preview(file, opts \\ []) do
-    repo = validate_repo!(Keyword.get(opts, :repo, @default_repo))
-    branch = validate_branch!(Keyword.get(opts, :branch, @default_branch))
-    clean = validate_rel_path!(file)
-    commit = resolve_commit(repo, branch)
-    url = "https://raw.githubusercontent.com/#{repo}/#{commit}/#{clean}"
+  @doc false
+  # Looks at a component that is about to be installed at `dest`: how large it is, whether it compiles, and what it needs
+  def check!(source, name, dest, project, requires \\ []) do
+    if byte_size(source) > @max_source do
+      raise ArgumentError, "#{name} is larger than #{@max_source} bytes, the most a component to install may have"
+    end
 
-    case fetch_url(url) do
-      {:ok, source} -> %{"file" => clean, "repo" => repo, "branch" => branch, "commit" => commit, "source" => source}
-      {:error, r} -> %{"error" => "Failed to fetch #{clean}: #{inspect(r)}"}
+    if not String.valid?(source), do: raise(ArgumentError, "#{name} isn't UTF-8 text")
+
+    if project do
+      have = for c <- Project.graph(project)["components"], key <- [c["id"], c["name"]], into: MapSet.new(), do: String.downcase(key)
+      missing = Enum.reject(requires, &(String.downcase(&1) in have or (&1 |> String.split(".") |> List.last() |> String.downcase()) in have))
+
+      if missing != [] do
+        raise ArgumentError, "#{name} needs #{Enum.join(missing, ", ")}, which this project doesn't have: install that first"
+      end
+    end
+
+    namespace = if project, do: Project.namespace_for_file(project, dest), else: "App.Ui"
+    compiled = FileCompiler.compile_source(source, file: Path.basename(dest), namespace: namespace)
+    if compiled.components == [], do: raise(ArgumentError, "#{name} has no component in its source")
+
+    # (the app's own .ex files may not be loaded: that isn't the component's mistake)
+    elsewhere = if project, do: Project.modules_elsewhere(project), else: MapSet.new()
+
+    case Enum.reject(FileCompiler.diagnose(compiled), &Project.about_module_elsewhere?(&1.message, elsewhere)) do
+      [] -> :ok
+      [%{line: line, message: message} | _] -> raise CompileError, message: message |> String.split("\n\n") |> hd(), file: Path.basename(dest), line: line, column: 1
     end
   end
 
-  def install_pinned(file, dest_dir, opts \\ []) do
-    repo = validate_repo!(Keyword.get(opts, :repo, @default_repo))
-    branch = validate_branch!(Keyword.get(opts, :branch, @default_branch))
-    clean = validate_rel_path!(file)
-    commit = Keyword.get(opts, :commit) || resolve_commit(repo, branch)
-    project_root = Keyword.get(opts, :project_root, File.cwd!())
-    force = Keyword.get(opts, :force, false)
+  @doc false
+  # Writes an installed file, never through a symbolic link: that would change a file outside the folder it goes to, even
+  # when the link's file doesn't exist yet. Of two installs at once, one writes the file and the other says it exists.
+  def write_new(path, contents, overwrite) do
+    if match?({:ok, _}, File.read_link(path)), do: raise(ArgumentError, "#{path} is a symbolic link; not writing through it")
 
-    url = "https://raw.githubusercontent.com/#{repo}/#{commit}/#{clean}"
-
-    source =
-      case fetch_url(url) do
-        {:ok, s} -> s
-        {:error, r} -> raise RuntimeError, "Failed to download #{url}: #{inspect(r)}"
-      end
-
-    source_sha = sha256_hex(source)
-    lock_path = Path.join(project_root, @lock_file)
-    lock_data = read_lock(lock_path)
-    lock_key = "#{repo}:#{clean}"
-
-    # Tamper detection: refuse if same repo+file+commit has different sourceSha256
-    case get_in(lock_data, ["components", lock_key]) do
-      %{"commit" => ^commit, "sourceSha256" => prev_sha} when prev_sha != source_sha ->
-        raise RuntimeError, "Tamper detected for #{lock_key} at #{commit}: SHA-256 mismatch!"
-
-      _ ->
-        :ok
-    end
-
-    dest =
-      if String.ends_with?(clean, ".lyn-ui.json") do
-        UiKit.install(source, dest_dir, overwrite: force)
-      else
-        File.mkdir_p!(dest_dir)
-        out = Path.join(dest_dir, Path.basename(clean))
-        if File.exists?(out) and not force, do: raise(RuntimeError, "File already exists: #{out}")
-        File.write!(out, source)
-        out
-      end
-
-    installed_sha = sha256_hex(File.read!(dest))
-
-    entry = %{
-      "repo" => repo,
-      "branch" => branch,
-      "commit" => commit,
-      "file" => clean,
-      "url" => url,
-      "installedPath" => Path.relative_to(dest, project_root),
-      "sourceSha256" => source_sha,
-      "sha256" => installed_sha,
-      "installedAt" => DateTime.utc_now() |> DateTime.to_iso8601()
-    }
-
-    new_lock = %{
-      "lockfileVersion" => 1,
-      "components" => Map.put(lock_data["components"] || %{}, lock_key, entry)
-    }
-
-    File.write!(lock_path, JSON.encode!(new_lock))
-    %{"path" => dest, "commit" => commit, "sha256" => installed_sha}
-  end
-
-  def verify_lock(lock_path) when is_binary(lock_path) do
-    root = Path.dirname(lock_path)
-    lock_data = read_lock(lock_path)
-
-    (lock_data["components"] || %{})
-    |> Enum.flat_map(fn {key, entry} ->
-      full = Path.expand(entry["installedPath"] || "", root)
-
-      cond do
-        not File.regular?(full) -> [%{"key" => key, "status" => "missing"}]
-        sha256_hex(File.read!(full)) != entry["sha256"] -> [%{"key" => key, "status" => "modified"}]
-        true -> []
-      end
-    end)
-  end
-
-  defp resolve_commit(repo, branch) do
-    if Regex.match?(~r/^[0-9a-f]{40,64}\z/i, branch) do
-      branch
+    with :ok <- File.mkdir_p(Path.dirname(path)),
+         :ok <- File.write(path, contents, if(overwrite, do: [], else: [:exclusive])) do
+      :ok
     else
-      url = "https://api.github.com/repos/#{repo}/commits/#{URI.encode_www_form(branch)}"
-
-      case fetch_url(url) do
-        {:ok, raw} ->
-          case JSON.decode(raw) do
-            {:ok, %{"sha" => sha}} when is_binary(sha) -> sha
-            _ -> branch
-          end
-
-        _ ->
-          branch
-      end
+      {:error, :eexist} -> raise ArgumentError, "#{path} already exists (pass force to overwrite)"
+      {:error, reason} -> raise ArgumentError, "Cannot write #{path}: #{:file.format_error(reason)}"
     end
   end
 
-  defp fetch_url(url) do
-    case State.get_global(@ns, :fetcher) do
-      fun when is_function(fun, 1) ->
-        fun.(url)
+  @doc false
+  def component_name!(name) do
+    clean = String.replace(name, ~r/[^A-Za-z0-9_]/, "")
 
-      _ ->
-        case Outbound.request(:get, url, headers: [{"User-Agent", "Lyn-Elixir/0.8"}], timeout: 10.0) do
-          {:ok, %{status: s, body: b}} when s in 200..299 -> {:ok, b}
-          {:ok, %{status: s}} -> {:error, {:http, s}}
-          {:error, r} -> {:error, r}
-        end
+    if String.contains?(name, ["/", "\\", ".."]) or not Regex.match?(~r/\A[A-Za-z]/, clean) do
+      raise ArgumentError, "Invalid component name: #{inspect(name)}"
     end
+
+    String.upcase(String.first(clean)) <> String.slice(clean, 1..-1//1)
   end
 
-  defp read_lock(path) do
-    case File.read(path) do
-      {:ok, raw} -> case JSON.decode(raw) do {:ok, m} when is_map(m) -> m; _ -> %{} end
-      _ -> %{}
-    end
+  defp text(meta, key) do
+    value = meta[key] |> to_string() |> String.trim()
+    if value != "", do: value
   end
-
-  defp validate_repo!(repo) do
-    if Regex.match?(~r/^[A-Za-z0-9_.\-]+\/[A-Za-z0-9_.\-]+\z/, to_string(repo)), do: to_string(repo), else: raise(ArgumentError, "Invalid repo")
-  end
-
-  defp validate_branch!(b) do
-    s = to_string(b)
-    if s == "" or String.contains?(s, ["..", "\\", <<0>>]), do: raise(ArgumentError, "Invalid branch"), else: s
-  end
-
-  defp validate_rel_path!(p) do
-    s = to_string(p)
-    if s == "" or String.contains?(s, ["..", "\\", <<0>>]) or String.starts_with?(s, "/"), do: raise(ArgumentError, "Invalid path"), else: s
-  end
-
-  defp sha256_hex(bin), do: :crypto.hash(:sha256, bin) |> Base.encode16(case: :lower)
 end

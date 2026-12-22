@@ -267,7 +267,8 @@ defmodule Lyn.Permissions do
   defp resolve_for_user(user) when is_map(user) do
     uid = Map.get(user, Auth.id_column()) || Map.get(user, "id") || Map.get(user, "sub")
     role_slug = Map.get(user, "role") || ""
-    cache_key = "u:#{uid}|r:#{role_slug}"
+    # (and the permissions the user carries: a token may have fewer than the same user's other one)
+    cache_key = {uid, role_slug, Map.get(user, "permissions")}
     cache = State.pget(:lyn_perm_cache, %{})
 
     case Map.get(cache, cache_key) do
@@ -355,495 +356,468 @@ defmodule Lyn.Permissions do
     (group_role_ids ++ direct_role_ids ++ slug_role_ids) |> Enum.uniq()
   end
 
-  # --- CRUD for Roles, User Groups, Custom Permission Objects & Discovery
+  # --- Permission objects, roles and user groups: what the Admin Console's Access Control and app/boot.exs change. What
+  # isn't allowed is an ArgumentError that says so. -------------------------------------------------------------------
+
+  @doc "Saves a permission object of your own, and gives it: `%{\"key\", \"label\", \"category\", \"description\", \"isCustom\"}`."
   def save_custom_permission(key, opts \\ []) do
-    ensure_tables()
     k = normalize_key(key)
-    if k == "", do: raise(ArgumentError, "Permission key cannot be empty")
-    label = Keyword.get(opts, :label, humanize_key(k))
-    category = Keyword.get(opts, :category, Keyword.get(opts, :group, infer_category(k)))
-    description = Keyword.get(opts, :description, "")
-    now = utc_now()
 
-    existing = Db.table(@table_permissions) |> Query.where("perm_key", k) |> Query.first()
-
-    if existing do
-      Db.table(@table_permissions)
-      |> Query.where("id", existing["id"])
-      |> Query.update(%{"label" => label, "category" => category, "description" => description, "updated_at" => now})
-
-      existing["id"]
-    else
-      Db.table(@table_permissions)
-      |> Query.insert_get_id(%{
-        "perm_key" => k,
-        "label" => label,
-        "category" => category,
-        "description" => description,
-        "is_custom" => 1,
-        "created_at" => now,
-        "updated_at" => now
-      })
-      |> String.to_integer()
+    if not Regex.match?(~r/\A(?:\*|[a-z0-9][a-z0-9._:*-]{0,188})\z/, k) do
+      raise ArgumentError,
+            "Invalid permission key #{inspect(to_string(key))}. Use lowercase letters, numbers, dots, colons, underscores or hyphens (like \"tasks.delete\")."
     end
+
+    ensure_tables()
+
+    fields = %{
+      "label" => text(opts[:label], humanize_key(k)),
+      "category" => text(opts[:category] || opts[:group], infer_category(k)),
+      "description" => text(opts[:description], "")
+    }
+
+    once(fn ->
+      now = utc_now()
+
+      case Db.table(@table_permissions) |> Query.where("perm_key", k) |> Query.first() do
+        nil ->
+          row = Map.merge(fields, %{"perm_key" => k, "is_custom" => 1, "created_at" => now, "updated_at" => now})
+          Db.table(@table_permissions) |> Query.insert(row)
+
+        %{"id" => id} ->
+          Db.table(@table_permissions) |> Query.where("id", id) |> Query.update(Map.put(fields, "updated_at", now))
+      end
+    end)
+
+    Map.merge(fields, %{"key" => k, "isCustom" => true})
   end
 
+  @doc "Deletes a permission object of your own, and takes it from every role. Whether there was one."
   def delete_custom_permission(key) do
-    if has_tables?() do
-      k = normalize_key(key)
-      Db.table(@table_permissions) |> Query.where("perm_key", k) |> Query.delete()
-      Db.table(@table_role_permissions) |> Query.where("permission_key", k) |> Query.delete()
-      clear_cache()
-    end
+    k = normalize_key(key)
 
-    :ok
+    deleted =
+      has_tables?() and k != "" and
+        once(fn ->
+          Db.table(@table_role_permissions) |> Query.where("permission_key", k) |> Query.delete()
+          (Db.table(@table_permissions) |> Query.where("perm_key", k) |> Query.delete()) > 0
+        end)
+
+    clear_cache()
+    deleted
   end
 
+  @doc "Makes a role. Options: `slug:` (what `role` in the users table says), `description:`, `permissions:`, `is_system:`."
   def create_role(name, opts \\ []) do
     ensure_tables()
-    slug = slugify(Keyword.get(opts, :slug) || name)
-    desc = Keyword.get(opts, :description, "")
-    perms = Keyword.get(opts, :permissions, [])
-    is_system = if Keyword.get(opts, :is_system, false), do: 1, else: 0
-    now = utc_now()
+    name = required_name(name, "Role")
 
     id =
-      Db.table(@table_roles)
-      |> Query.insert_get_id(%{
-        "slug" => slug,
-        "name" => name,
-        "description" => desc,
-        "is_system" => is_system,
-        "created_at" => now,
-        "updated_at" => now
-      })
-      |> String.to_integer()
+      once(fn ->
+        slug = free_slug!(@table_roles, "Role", text(opts[:slug], name), nil)
+        now = utc_now()
 
-    if perms != [], do: set_role_permissions(id, perms)
+        id =
+          Db.table(@table_roles)
+          |> Query.insert_get_id(%{
+            "slug" => slug,
+            "name" => name,
+            "description" => text(opts[:description], ""),
+            "is_system" => if(opts[:is_system], do: 1, else: 0),
+            "created_at" => now,
+            "updated_at" => now
+          })
+          |> String.to_integer()
+
+        replace(@table_role_permissions, "role_id", id, "permission_key", permission_list(opts[:permissions] || []))
+        id
+      end)
+
     clear_cache()
     get_role(id)
   end
 
+  @doc "Changes what `opts` names of a role: `name:`, `slug:`, `description:`, `permissions:`."
   def update_role(id, opts \\ []) do
     ensure_tables()
-    now = utc_now()
-    updates = %{"updated_at" => now}
-    updates = if Keyword.has_key?(opts, :name), do: Map.put(updates, "name", opts[:name]), else: updates
-    updates = if Keyword.has_key?(opts, :slug) and opts[:slug] not in [nil, ""], do: Map.put(updates, "slug", slugify(opts[:slug])), else: updates
-    updates = if Keyword.has_key?(opts, :description), do: Map.put(updates, "description", opts[:description]), else: updates
-    Db.table(@table_roles) |> Query.where("id", id) |> Query.update(updates)
-    if Keyword.has_key?(opts, :permissions), do: set_role_permissions(id, opts[:permissions])
+
+    once(fn ->
+      update_named!(@table_roles, "Role", id, opts)
+      if Keyword.has_key?(opts, :permissions), do: replace(@table_role_permissions, "role_id", id, "permission_key", permission_list(opts[:permissions]))
+    end)
+
     clear_cache()
     get_role(id)
   end
 
   def set_role_permissions(role_id, perms) when is_list(perms) do
     ensure_tables()
-
-    Db.transaction(fn ->
-      Db.table(@table_role_permissions) |> Query.where("role_id", role_id) |> Query.delete()
-
-      perms
-      |> Enum.map(&normalize_key/1)
-      |> Enum.reject(&(&1 == ""))
-      |> Enum.uniq()
-      |> Enum.each(fn k ->
-        Db.table(@table_role_permissions) |> Query.insert(%{"role_id" => role_id, "permission_key" => k})
-      end)
-    end)
-
+    once(fn -> replace(@table_role_permissions, "role_id", role_id, "permission_key", permission_list(perms)) end)
     clear_cache()
     :ok
   end
 
+  @doc "Deletes a role, and takes it from its groups and users. Whether there was one."
   def delete_role(id) do
-    if has_tables?() do
-      Db.transaction(fn ->
-        Db.table(@table_role_permissions) |> Query.where("role_id", id) |> Query.delete()
-        Db.table(@table_group_roles) |> Query.where("role_id", id) |> Query.delete()
-        Db.table(@table_user_roles) |> Query.where("role_id", id) |> Query.delete()
-        Db.table(@table_roles) |> Query.where("id", id) |> Query.delete()
-      end)
+    deleted =
+      has_tables?() and
+        once(fn ->
+          for table <- [@table_role_permissions, @table_group_roles, @table_user_roles], do: Db.table(table) |> Query.where("role_id", id) |> Query.delete()
+          (Db.table(@table_roles) |> Query.where("id", id) |> Query.delete()) > 0
+        end)
 
-      clear_cache()
-    end
-
-    :ok
+    clear_cache()
+    deleted
   end
 
-  def get_role(id) do
-    if has_tables?() do
-      case Db.table(@table_roles) |> Query.find(id) do
-        nil ->
-          nil
+  @doc "A role as `list_roles/0` has it, or nil."
+  def get_role(id), do: Enum.find(list_roles(), &(to_string(&1["id"]) == to_string(id)))
 
-        r ->
-          perms = Db.table(@table_role_permissions) |> Query.where("role_id", r["id"]) |> Query.pluck("permission_key") |> Enum.sort()
-          r |> Map.put("permissions", perms) |> Map.put("permissionCount", length(perms))
-      end
-    else
-      nil
-    end
-  end
-
+  @doc """
+  The roles by name, each `%{"id", "slug", "name", "description", "isSystem", "permissions", "permissionCount", "groupIds",
+  "groupCount"}`.
+  """
   def list_roles do
     if has_tables?() do
-      roles = Db.table(@table_roles) |> Query.order_by("name", "ASC") |> Query.get()
-      rp = Db.table(@table_role_permissions) |> Query.get() |> Enum.group_by(& &1["role_id"], & &1["permission_key"])
+      permissions = pairs(@table_role_permissions, "role_id", "permission_key")
+      groups = pairs(@table_group_roles, "role_id", "group_id")
 
-      Enum.map(roles, fn r ->
-        perms = Enum.sort(Map.get(rp, r["id"], []))
-        r |> Map.put("permissions", perms) |> Map.put("permissionCount", length(perms))
-      end)
+      for role <- Db.table(@table_roles) |> Query.order_by("name", "ASC") |> Query.get() do
+        keys = permission_list(permissions[role["id"]] || [])
+        group_ids = Enum.uniq(groups[role["id"]] || [])
+
+        %{
+          "id" => role["id"],
+          "slug" => role["slug"],
+          "name" => role["name"],
+          "description" => role["description"] || "",
+          "isSystem" => role["is_system"] in [1, true],
+          "permissions" => keys,
+          "permissionCount" => length(keys),
+          "groupIds" => group_ids,
+          "groupCount" => length(group_ids)
+        }
+      end
     else
       []
     end
   end
 
+  @doc "Makes a user group. Options: `slug:`, `description:`, `role_ids:`, `member_ids:`."
   def create_user_group(name, opts \\ []) do
     ensure_tables()
-    slug = slugify(Keyword.get(opts, :slug) || name)
-    desc = Keyword.get(opts, :description, "")
-    now = utc_now()
+    name = required_name(name, "User group")
 
     id =
-      Db.table(@table_groups)
-      |> Query.insert_get_id(%{
-        "slug" => slug,
-        "name" => name,
-        "description" => desc,
-        "created_at" => now,
-        "updated_at" => now
-      })
-      |> String.to_integer()
+      once(fn ->
+        slug = free_slug!(@table_groups, "User group", text(opts[:slug], name), nil)
+        now = utc_now()
+        row = %{"slug" => slug, "name" => name, "description" => text(opts[:description], ""), "created_at" => now, "updated_at" => now}
+        id = Db.table(@table_groups) |> Query.insert_get_id(row) |> String.to_integer()
+        replace(@table_group_roles, "group_id", id, "role_id", Enum.uniq(opts[:role_ids] || []))
+        replace(@table_group_members, "group_id", id, "user_id", member_list(opts[:member_ids] || []))
+        id
+      end)
 
-    if role_ids = Keyword.get(opts, :role_ids), do: set_group_roles(id, role_ids)
-    if member_ids = Keyword.get(opts, :member_ids), do: set_group_members(id, member_ids)
     clear_cache()
     get_user_group(id)
   end
 
+  @doc "Changes what `opts` names of a user group: `name:`, `slug:`, `description:`, `role_ids:`, `member_ids:`."
   def update_user_group(id, opts \\ []) do
     ensure_tables()
-    now = utc_now()
-    updates = %{"updated_at" => now}
-    updates = if Keyword.has_key?(opts, :name), do: Map.put(updates, "name", opts[:name]), else: updates
-    updates = if Keyword.has_key?(opts, :slug) and opts[:slug] not in [nil, ""], do: Map.put(updates, "slug", slugify(opts[:slug])), else: updates
-    updates = if Keyword.has_key?(opts, :description), do: Map.put(updates, "description", opts[:description]), else: updates
-    Db.table(@table_groups) |> Query.where("id", id) |> Query.update(updates)
-    if Keyword.has_key?(opts, :role_ids), do: set_group_roles(id, opts[:role_ids])
-    if Keyword.has_key?(opts, :member_ids), do: set_group_members(id, opts[:member_ids])
+
+    once(fn ->
+      update_named!(@table_groups, "User group", id, opts)
+      if Keyword.has_key?(opts, :role_ids), do: replace(@table_group_roles, "group_id", id, "role_id", Enum.uniq(opts[:role_ids]))
+      if Keyword.has_key?(opts, :member_ids), do: replace(@table_group_members, "group_id", id, "user_id", member_list(opts[:member_ids]))
+    end)
+
     clear_cache()
     get_user_group(id)
   end
 
   def assign_role_to_group(group_id, role_id) do
-    ensure_tables()
-    exists? = Db.table(@table_group_roles) |> Query.where("group_id", group_id) |> Query.where("role_id", role_id) |> Query.exists?()
-    unless exists?, do: Db.table(@table_group_roles) |> Query.insert(%{"group_id" => group_id, "role_id" => role_id})
-    clear_cache()
-    :ok
+    add_pair(@table_group_roles, %{"group_id" => group_id, "role_id" => role_id})
   end
 
   def set_group_roles(group_id, role_ids) when is_list(role_ids) do
     ensure_tables()
-
-    Db.transaction(fn ->
-      Db.table(@table_group_roles) |> Query.where("group_id", group_id) |> Query.delete()
-
-      role_ids
-      |> Enum.uniq()
-      |> Enum.each(fn rid ->
-        Db.table(@table_group_roles) |> Query.insert(%{"group_id" => group_id, "role_id" => rid})
-      end)
-    end)
-
+    once(fn -> replace(@table_group_roles, "group_id", group_id, "role_id", Enum.uniq(role_ids)) end)
     clear_cache()
     :ok
   end
 
   def add_user_to_group(group_id, user_id) do
-    ensure_tables()
-    uid = to_string(user_id)
-    exists? = Db.table(@table_group_members) |> Query.where("group_id", group_id) |> Query.where("user_id", uid) |> Query.exists?()
-    unless exists?, do: Db.table(@table_group_members) |> Query.insert(%{"group_id" => group_id, "user_id" => uid})
-    clear_cache()
-    :ok
+    add_pair(@table_group_members, %{"group_id" => group_id, "user_id" => to_string(user_id)})
   end
 
   def set_group_members(group_id, member_ids) when is_list(member_ids) do
     ensure_tables()
-
-    Db.transaction(fn ->
-      Db.table(@table_group_members) |> Query.where("group_id", group_id) |> Query.delete()
-
-      member_ids
-      |> Enum.map(&to_string/1)
-      |> Enum.uniq()
-      |> Enum.each(fn uid ->
-        Db.table(@table_group_members) |> Query.insert(%{"group_id" => group_id, "user_id" => uid})
-      end)
-    end)
-
+    once(fn -> replace(@table_group_members, "group_id", group_id, "user_id", member_list(member_ids)) end)
     clear_cache()
     :ok
   end
 
   def assign_role_to_user(user_id, role_id) do
-    ensure_tables()
-    uid = to_string(user_id)
-    exists? = Db.table(@table_user_roles) |> Query.where("user_id", uid) |> Query.where("role_id", role_id) |> Query.exists?()
-    unless exists?, do: Db.table(@table_user_roles) |> Query.insert(%{"user_id" => uid, "role_id" => role_id})
-    clear_cache()
-    :ok
+    add_pair(@table_user_roles, %{"user_id" => to_string(user_id), "role_id" => role_id})
   end
 
+  @doc "Deletes a user group. Whether there was one."
   def delete_user_group(id) do
-    if has_tables?() do
-      Db.transaction(fn ->
-        Db.table(@table_group_roles) |> Query.where("group_id", id) |> Query.delete()
-        Db.table(@table_group_members) |> Query.where("group_id", id) |> Query.delete()
-        Db.table(@table_groups) |> Query.where("id", id) |> Query.delete()
-      end)
+    deleted =
+      has_tables?() and
+        once(fn ->
+          for table <- [@table_group_roles, @table_group_members], do: Db.table(table) |> Query.where("group_id", id) |> Query.delete()
+          (Db.table(@table_groups) |> Query.where("id", id) |> Query.delete()) > 0
+        end)
 
-      clear_cache()
-    end
-
-    :ok
+    clear_cache()
+    deleted
   end
 
-  def get_user_group(id) do
-    if has_tables?() do
-      case Db.table(@table_groups) |> Query.find(id) do
-        nil -> nil
-        g -> hydrate_group(g)
-      end
-    else
-      nil
-    end
-  end
+  @doc "A user group as `list_user_groups/0` has it, or nil."
+  def get_user_group(id), do: Enum.find(list_user_groups(), &(to_string(&1["id"]) == to_string(id)))
 
+  @doc """
+  The user groups by name, each `%{"id", "slug", "name", "description", "roleIds", "roles", "memberIds", "memberCount",
+  "effectivePermissions"}`.
+  """
   def list_user_groups do
     if has_tables?() do
-      Db.table(@table_groups) |> Query.order_by("name", "ASC") |> Query.get() |> Enum.map(&hydrate_group/1)
+      roles = Map.new(list_roles(), &{&1["id"], &1})
+      role_ids = pairs(@table_group_roles, "group_id", "role_id")
+      members = pairs(@table_group_members, "group_id", "user_id")
+
+      for group <- Db.table(@table_groups) |> Query.order_by("name", "ASC") |> Query.get() do
+        ids = Enum.uniq(role_ids[group["id"]] || [])
+        own = for id <- ids, role = roles[id], do: role
+        member_ids = members[group["id"]] |> List.wrap() |> Enum.uniq()
+
+        %{
+          "id" => group["id"],
+          "slug" => group["slug"],
+          "name" => group["name"],
+          "description" => group["description"] || "",
+          "roleIds" => ids,
+          "roles" => Enum.map(own, &Map.take(&1, ["id", "slug", "name", "permissionCount"])),
+          "memberIds" => member_ids,
+          "memberCount" => length(member_ids),
+          "effectivePermissions" => own |> Enum.flat_map(& &1["permissions"]) |> permission_list()
+        }
+      end
     else
       []
     end
   end
 
-  defp hydrate_group(g) do
-    role_ids = Db.table(@table_group_roles) |> Query.where("group_id", g["id"]) |> Query.pluck("role_id")
-    member_ids = Db.table(@table_group_members) |> Query.where("group_id", g["id"]) |> Query.pluck("user_id")
+  @doc """
+  What a user may do and why, for a user's map or id: `%{"user", "groups", "roles", "permissions"}`. Each role has
+  `"sources"`: `direct assignment`, `group: Desk` or `user.role (admin)`.
+  """
+  def inspect_user(user) when is_map(user) do
+    user = Auth.strip_password(user)
+    uid = to_string(Map.get(user, Auth.id_column()) || Map.get(user, "id") || "")
+    column = user |> Map.get("role") |> role_text()
+    groups = Enum.filter(list_user_groups(), &(uid != "" and uid in &1["memberIds"]))
+    roles = list_roles()
 
-    eff_perms =
-      if role_ids == [] do
-        []
-      else
-        Db.table(@table_role_permissions) |> Query.where_in("role_id", role_ids) |> Query.pluck("permission_key") |> Enum.uniq() |> Enum.sort()
-      end
-
-    g
-    |> Map.put("roleIds", role_ids)
-    |> Map.put("memberIds", member_ids)
-    |> Map.put("effectivePermissions", eff_perms)
-  end
-
-  def inspect_user(user_or_id) do
-    user_map =
-      cond do
-        is_map(user_or_id) ->
-          Auth.strip_password(user_or_id)
-
-        Db.has_connection?() and Schema.has_table?(Auth.table_name()) ->
-          case Db.table(Auth.table_name()) |> Query.find(user_or_id, Auth.id_column()) do
-            nil -> %{Auth.id_column() => user_or_id}
-            row -> Auth.strip_password(row)
-          end
-
-        true ->
-          %{Auth.id_column() => user_or_id}
-      end
-
-    uid = to_string(Map.get(user_map, Auth.id_column()) || Map.get(user_map, "id") || "")
-    role_slug = to_string(Map.get(user_map, "role") || "")
-
-    {groups, roles} =
-      if has_tables?() do
-        gids = Db.table(@table_group_members) |> Query.where("user_id", uid) |> Query.pluck("group_id")
-        gs = if gids == [], do: [], else: Db.table(@table_groups) |> Query.where_in("id", gids) |> Query.get()
-
-        all_roles = list_roles()
-        by_id = Map.new(all_roles, &{&1["id"], &1})
-
-        g_roles =
-          if gids == [] do
-            []
-          else
-            Db.table(@table_group_roles)
-            |> Query.where_in("group_id", gids)
-            |> Query.get()
-            |> Enum.map(fn gr ->
-              case Map.get(by_id, gr["role_id"]) do
-                nil -> nil
-                r -> Map.put(r, "source", "group:#{gr["group_id"]}")
-              end
-            end)
-            |> Enum.reject(&is_nil/1)
-          end
-
-        d_roles =
-          Db.table(@table_user_roles)
-          |> Query.where("user_id", uid)
-          |> Query.pluck("role_id")
-          |> Enum.map(fn rid ->
-            case Map.get(by_id, rid) do
-              nil -> nil
-              r -> Map.put(r, "source", "direct")
-            end
-          end)
-          |> Enum.reject(&is_nil/1)
-
-        s_roles =
-          if role_slug != "" do
-            all_roles
-            |> Enum.filter(&(&1["slug"] == String.downcase(role_slug)))
-            |> Enum.map(&Map.put(&1, "source", "user.role"))
-          else
-            []
-          end
-
-        {gs, g_roles ++ d_roles ++ s_roles}
-      else
-        {[], []}
-      end
+    through =
+      for(group <- groups, id <- group["roleIds"], do: {id, "group: " <> group["name"]}) ++
+        for(id <- direct_role_ids(uid), do: {id, "direct assignment"}) ++
+        for(role <- roles, column != "" and String.downcase(role["slug"]) == column, do: {role["id"], "user.role (#{column})"})
 
     %{
-      "user" => user_map,
-      "groups" => groups,
-      "roles" => roles,
-      "effectivePermissions" => effective_permissions(user_map)
+      "user" => user,
+      "groups" => Enum.map(groups, &Map.take(&1, ["id", "slug", "name"])),
+      "roles" =>
+        for role <- roles, sources = for({id, source} <- through, id == role["id"], do: source), sources != [] do
+          role |> Map.take(["id", "slug", "name", "permissions"]) |> Map.put("sources", Enum.uniq(sources))
+        end,
+      "permissions" => effective_permissions(user)
     }
   end
 
-  @doc "Scans project `.lynx` files + `define/2` + DB custom objects to build the Permission Objects catalog."
-  def discover_in_project(project) do
-    acc = %{}
+  def inspect_user(id), do: inspect_user(Auth.find_account(id) || %{Auth.id_column() => id})
 
-    # 1. Programmatically defined
-    acc =
-      Enum.reduce(defined(), acc, fn {k, v}, a ->
-        Map.put(a, k, %{
-          "key" => k,
-          "label" => v["label"],
-          "category" => v["category"],
-          "description" => v["description"],
-          "isCustom" => false,
-          "sources" => [%{"kind" => "define", "location" => "bootstrap"}]
-        })
-      end)
+  defp role_text(role) when is_binary(role) or is_atom(role), do: role |> to_string() |> String.trim() |> String.downcase()
+  defp role_text(_), do: ""
 
-    # 2. Scan .lynx files
-    files = if project, do: Lyn.Project.source_files(project), else: []
-
-    acc =
-      Enum.reduce(files, acc, fn file, a ->
-        case File.read(file) do
-          {:ok, src} -> scan_source_permissions(src, file, project && project.root, a)
-          _ -> a
-        end
-      end)
-
-    # 3. DB custom objects
-    acc =
-      if has_tables?() and Schema.has_table?(@table_permissions) do
-        Db.table(@table_permissions)
-        |> Query.get()
-        |> Enum.reduce(acc, fn row, a ->
-          k = normalize_key(row["perm_key"])
-
-          Map.update(
-            a,
-            k,
-            %{
-              "key" => k,
-              "label" => if(row["label"] in [nil, ""], do: humanize_key(k), else: row["label"]),
-              "category" => row["category"] || infer_category(k),
-              "description" => row["description"] || "",
-              "isCustom" => row["is_custom"] != 0,
-              "sources" => [%{"kind" => "custom", "location" => "database"}]
-            },
-            fn existing ->
-              existing
-              |> Map.put("label", if(row["label"] not in [nil, ""], do: row["label"], else: existing["label"]))
-              |> Map.put("category", row["category"] || existing["category"])
-              |> Map.put("description", row["description"] || existing["description"])
-              |> Map.put("isCustom", existing["isCustom"] or row["is_custom"] != 0)
-            end
-          )
-        end)
-      else
-        acc
-      end
-
-    acc |> Map.values() |> Enum.sort_by(&{&1["category"], &1["key"]})
+  defp direct_role_ids(uid) do
+    if uid != "" and has_tables?(), do: Db.table(@table_user_roles) |> Query.where("user_id", uid) |> Query.pluck("role_id"), else: []
   end
 
-  defp scan_source_permissions(src, file, root, acc) do
-    rel = if root, do: Path.relative_to(file, root), else: file
+  # One change at a time, whole or not at all: two people who save the same role get one of them, not a mix. What another
+  # server put there first shows as a row that is taken.
+  defp once(fun) do
+    Db.transaction(fun)
+  rescue
+    e in Db.Error ->
+      if e.message =~ ~r/unique|duplicate/i, do: reraise(ArgumentError, [message: "Somebody has just saved the same name. Look again."], __STACKTRACE__), else: reraise(e, __STACKTRACE__)
+  end
 
-    patterns = [
-      {~r/<([A-Za-z][A-Za-z0-9_-]*)[^>]*\bpermission\s*=\s*["']([^"']+)["']/, :jsx},
-      {~r/\b(?:is_allowed|isAllowed|Permissions\.allowed\?)\s*\(\s*["']([^"']+)["']/, :call},
-      {~r/@permission\s+["']([^"']+)["']([^\n]*)/, :attr}
-    ]
+  defp add_pair(table, pair) do
+    ensure_tables()
 
-    Enum.reduce(patterns, acc, fn {re, kind}, a ->
-      Regex.scan(re, src, return: :index)
-      |> Enum.reduce(a, fn matches, inner ->
-        {full_start, _} = hd(matches)
-        line = 1 + (binary_part(src, 0, full_start) |> String.split("\n") |> length() |> Kernel.-(1))
-
-        {raw_keys, kind_label, extra_label, extra_group} =
-          case {kind, matches} do
-            {:jsx, [_, {ts, tl}, {ks, kl}]} ->
-              tag = binary_part(src, ts, tl)
-              klabel = if String.first(tag) =~ ~r/[A-Z]/, do: "component", else: "jsx"
-              {binary_part(src, ks, kl), klabel, nil, nil}
-
-            {:call, [_, {ks, kl}]} ->
-              {binary_part(src, ks, kl), "code", nil, nil}
-
-            {:attr, [_, {ks, kl}, {os, ol}]} ->
-              opts_str = binary_part(src, os, ol)
-              lbl = case Regex.run(~r/label:\s*["']([^"']+)["']/, opts_str) do [_, v] -> v; _ -> nil end
-              grp = case Regex.run(~r/group:\s*["']([^"']+)["']/, opts_str) do [_, v] -> v; _ -> nil end
-              {binary_part(src, ks, kl), "attribute", lbl, grp}
-          end
-
-        Enum.reduce(split_keys(raw_keys), inner, fn k, m ->
-          src_ref = %{"kind" => kind_label, "location" => "#{rel}:#{line}"}
-
-          Map.update(
-            m,
-            k,
-            %{
-              "key" => k,
-              "label" => extra_label || humanize_key(k),
-              "category" => extra_group || infer_category(k),
-              "description" => "",
-              "isCustom" => false,
-              "sources" => [src_ref]
-            },
-            fn ex ->
-              ex
-              |> Map.put("label", extra_label || ex["label"])
-              |> Map.put("category", extra_group || ex["category"])
-              |> Map.update("sources", [src_ref], &Enum.uniq(&1 ++ [src_ref]))
-            end
-          )
-        end)
-      end)
+    once(fn ->
+      query = Enum.reduce(pair, Db.table(table), fn {column, value}, query -> Query.where(query, column, value) end)
+      if not Query.exists?(query), do: Db.table(table) |> Query.insert(pair)
     end)
+
+    clear_cache()
+    :ok
+  end
+
+  defp replace(table, owner, id, column, values) do
+    Db.table(table) |> Query.where(owner, id) |> Query.delete()
+    for value <- values, do: Db.table(table) |> Query.insert(%{owner => id, column => value})
+  end
+
+  defp pairs(table, key, value), do: Db.table(table) |> Query.order_by("id", "ASC") |> Query.get() |> Enum.group_by(& &1[key], & &1[value])
+
+  defp update_named!(table, what, id, opts) do
+    if is_nil(Db.table(table) |> Query.find(id)), do: raise(ArgumentError, "#{what} ##{id} not found.")
+    changes = %{"updated_at" => utc_now()}
+    changes = if Keyword.has_key?(opts, :name), do: Map.put(changes, "name", required_name(opts[:name], what)), else: changes
+    changes = if text(opts[:slug], "") != "", do: Map.put(changes, "slug", free_slug!(table, what, opts[:slug], id)), else: changes
+    changes = if Keyword.has_key?(opts, :description), do: Map.put(changes, "description", text(opts[:description], "")), else: changes
+    Db.table(table) |> Query.where("id", id) |> Query.update(changes)
+  end
+
+  defp required_name(name, what) do
+    case text(name, "") do
+      "" -> raise ArgumentError, "#{what} name is required."
+      name -> if String.length(name) > 160, do: raise(ArgumentError, "#{what} name is longer than 160 characters."), else: name
+    end
+  end
+
+  # `role` in the users table is compared in lower case, and so are slugs
+  defp free_slug!(table, what, text, own_id) do
+    slug = text |> slugify() |> String.slice(0, 120)
+    taken = Db.table(table) |> Query.where("slug", slug) |> Query.first()
+    if taken != nil and to_string(taken["id"]) != to_string(own_id), do: raise(ArgumentError, "#{what} slug '#{slug}' already exists.")
+    slug
+  end
+
+  defp text(nil, default), do: default
+
+  defp text(value, default) do
+    case value |> to_string() |> String.trim() do
+      "" -> default
+      text -> text
+    end
+  end
+
+  defp permission_list(keys), do: keys |> Enum.map(&normalize_key/1) |> Enum.reject(&(&1 == "")) |> Enum.uniq() |> Enum.sort()
+  defp member_list(ids), do: ids |> Enum.map(&(&1 |> to_string() |> String.trim())) |> Enum.reject(&(&1 == "")) |> Enum.uniq()
+
+  # --- The catalog ------------------------------------------------------------------------------------------------------
+
+  @doc """
+  Every permission that the project names, and those saved in the database, by category and key: `%{"key", "label",
+  "category", "description", "isCustom", "sources"}`.
+
+  A source says where: `kind` is `jsx_tag` (`<div permission="x">`), `jsx_component` (`<Panel permission="x">`),
+  `jsx_flow` (`is_allowed("x")` in the markup), `component_body` (anywhere else in a function), `component_attr`
+  (`@permission "x"`) or `custom` (defined in code, or saved in the console).
+  """
+  def discover_in_project(project) do
+    from_project = if project, do: from_files(project) ++ from_attributes(project), else: []
+
+    from_code =
+      for {key, d} <- defined() do
+        {key, %{"kind" => "custom", "tag" => "Permissions.define()"}, d["label"], d["category"], d["description"], false}
+      end
+
+    saved =
+      if has_tables?() do
+        for row <- Db.table(@table_permissions) |> Query.order_by("perm_key", "ASC") |> Query.get() do
+          {row["perm_key"], %{"kind" => "custom", "tag" => "Admin Custom"}, row["label"], row["category"], row["description"], row["is_custom"] not in [0, false]}
+        end
+      else
+        []
+      end
+
+    (from_project ++ from_code ++ saved)
+    |> Enum.reduce(%{}, &catalog/2)
+    |> Map.values()
+    |> Enum.sort_by(&{String.downcase(&1["category"]), &1["key"]})
+  end
+
+  defp from_files(project) do
+    for file <- Lyn.Project.source_files(project), {:ok, source} <- [File.read(file)], entry <- named_in(source, Lyn.Project.display(project, file)), do: entry
+  end
+
+  # A name or category that somebody chose comes before the one made of the key
+  defp catalog({keys, source, label, category, description, custom?}, all) do
+    Enum.reduce(split_keys(keys), all, fn key, all ->
+      own = %{"label" => humanize_key(key), "category" => infer_category(key), "description" => ""}
+      entry = all[key] || Map.merge(own, %{"key" => key, "isCustom" => false, "sources" => []})
+      given = %{"label" => label, "category" => category, "description" => description}
+
+      entry =
+        for {name, value} <- given, value = text(value, ""), value != "" and entry[name] == own[name], into: entry, do: {name, value}
+
+      Map.put(all, key, %{entry | "isCustom" => entry["isCustom"] or custom?, "sources" => Enum.uniq(entry["sources"] ++ [source])})
+    end)
+  end
+
+  @in_markup ~r/<([A-Za-z][A-Za-z0-9_.:-]*)\b(?:[^>"'{]|"[^"]*"|'[^']*'|\{(?:[^{}]|\{[^{}]*\})*\})*?\spermission\s*=\s*(?:"([^"]+)"|'([^']+)')/s
+  @in_code ~r/(?:\b(is_allowed|isAllowed)|Permissions\.(allowed)\?)\s*\(\s*"([^"]+)"/
+
+  defp named_in(source, file) do
+    functions = for [{at, _}, {start, size}] <- Regex.scan(~r/^[ \t]*defp?\s+([A-Za-z_]\w*[?!]?)/m, source, return: :index), do: {at, binary_part(source, start, size)}
+    markup = markup_ranges(source)
+    where = fn at -> %{"component" => around(functions, at), "file" => file, "line" => line_of(source, at)} end
+
+    tags =
+      for [{at, _}, {tag_at, size} | keys] <- Regex.scan(@in_markup, source, return: :index) do
+        tag = binary_part(source, tag_at, size)
+        kind = if tag =~ ~r/\A[A-Z]/, do: "jsx_component", else: "jsx_tag"
+        {last_part(source, keys), Map.merge(where.(at), %{"kind" => kind, "tag" => "<#{tag} permission>"}), nil, nil, nil, false}
+      end
+
+    calls =
+      for [{at, _} | parts] <- Regex.scan(@in_code, source, return: :index) do
+        kind = if Enum.any?(markup, fn {from, to} -> at > from and at < to end), do: "jsx_flow", else: "component_body"
+        name = if match?([{-1, 0} | _], parts), do: "Permissions.allowed?()", else: "is_allowed()"
+        {last_part(source, parts), Map.merge(where.(at), %{"kind" => kind, "tag" => name}), nil, nil, nil, false}
+      end
+
+    tags ++ calls
+  end
+
+  defp last_part(source, parts) do
+    {at, size} = parts |> Enum.reject(&(&1 == {-1, 0})) |> List.last()
+    binary_part(source, at, size)
+  end
+
+  # From a line that begins with a tag to the end of its function: a function's markup is the last thing in it
+  defp markup_ranges(source) do
+    for [{at, size}] <- Regex.scan(~r/^[ \t]*<[A-Za-z>].*?(?=^[ \t]*(?:@|defp?\s)|\z)/ms, source, return: :index), do: {at, at + size}
+  end
+
+  defp around(functions, at) do
+    case functions |> Enum.take_while(fn {start, _} -> start <= at end) |> List.last() do
+      nil -> ""
+      {_, name} -> name
+    end
+  end
+
+  defp line_of(source, at), do: 1 + (source |> binary_part(0, at) |> :binary.matches("\n") |> length())
+
+  defp from_attributes(project) do
+    for unit <- Lyn.Project.units(project), function <- unit.components ++ unit.server_functions, permission <- Map.get(function, :permissions, []) do
+      source = %{
+        "kind" => "component_attr",
+        "tag" => "@permission",
+        "component" => function.name,
+        "file" => Lyn.Project.display(project, to_string(function.file)),
+        "line" => function.line
+      }
+
+      {permission.key, source, permission[:label], permission[:group], permission[:description], false}
+    end
   end
 
   def clear_cache do
@@ -875,7 +849,7 @@ defmodule Lyn.Permissions do
     s
     |> to_string()
     |> String.downcase()
-    |> String.replace(~r/[^a-z0-9]+/, "-")
+    |> String.replace(~r/[^a-z0-9_]+/, "-")
     |> String.trim("-")
     |> case do
       "" -> "role"

@@ -5,6 +5,8 @@ defmodule Lyn.Routing.RouteTable do
   matching, type casting, and reverse URL generation (`url_for/3`).
   """
 
+  alias Lyn.Http.Request
+
   defstruct pages: [],
             endpoints: [],
             not_found: nil,
@@ -260,7 +262,7 @@ defmodule Lyn.Routing.RouteTable do
 
         Enum.zip(route.param_names, captures)
         |> Enum.reduce_while({:ok, %{}}, fn {pname, raw_val}, {:ok, acc} ->
-          decoded = URI.decode(raw_val)
+          decoded = Request.decode_path(raw_val)
           type = case Map.get(params_meta, pname) do nil -> nil; pm -> pm.type end
 
           case cast(decoded, type) do

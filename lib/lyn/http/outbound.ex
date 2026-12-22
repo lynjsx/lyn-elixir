@@ -58,6 +58,9 @@ defmodule Lyn.Http.Outbound do
   Supports injectable `:sender` callback for deterministic tests.
 
   Addresses on this machine and in private networks are refused, so that a URL that a visitor gives can't reach them.
+  With `max_bytes:`, an answer that is larger is given up: `{:error, :too_large}`. The time limit then also counts for the
+  whole of the answer, however slowly it comes: `{:error, :timeout}`.
+
   `allow_hosts: ["http://10.0.0.5:9000"]` lets through exactly these (scheme, host and port). Pass addresses from your
   own configuration there, never one that came with a request.
   """
@@ -115,19 +118,51 @@ defmodule Lyn.Http.Outbound do
               ssl: ssl_opts(uri.host)
             ]
 
-            case :httpc.request(method_atom, req, http_opts, body_format: :binary) do
-              {:ok, {{_ver, status, _reason}, resp_headers, resp_body}} ->
-                hmap =
-                  Enum.reduce(resp_headers, %{}, fn {k, v}, acc ->
-                    Map.put(acc, String.downcase(to_string(k)), to_string(v))
-                  end)
-
-                {:ok, %{status: status, headers: hmap, body: resp_body}}
-
-              {:error, reason} ->
-                {:error, reason}
+            case Keyword.get(opts, :max_bytes) do
+              nil -> :httpc.request(method_atom, req, http_opts, body_format: :binary)
+              max -> request_limited(method_atom, req, http_opts, max, timeout_ms)
+            end
+            |> case do
+              {:ok, {{_ver, status, _reason}, resp_headers, resp_body}} -> {:ok, %{status: status, headers: header_map(resp_headers), body: resp_body}}
+              {:error, reason} -> {:error, reason}
             end
         end
+    end
+  end
+
+  defp header_map(headers), do: Map.new(headers, fn {k, v} -> {String.downcase(to_string(k)), to_string(v)} end)
+
+  # The answer comes in parts, so that a large or slow one can be given up
+  defp request_limited(method, req, http_opts, max, timeout_ms) do
+    until = System.monotonic_time(:millisecond) + timeout_ms
+
+    with {:ok, ref} <- :httpc.request(method, req, http_opts, sync: false, stream: :self, body_format: :binary) do
+      result = receive_parts(ref, max, until, [], 0)
+      if match?({:error, _}, result), do: :httpc.cancel_request(ref)
+      drop_parts(ref)
+      result
+    end
+  end
+
+  defp receive_parts(ref, max, until, parts, size) do
+    receive do
+      {:http, {^ref, :stream_start, _}} -> receive_parts(ref, max, until, parts, size)
+      {:http, {^ref, :stream, part}} when size + byte_size(part) > max -> {:error, :too_large}
+      {:http, {^ref, :stream, part}} -> receive_parts(ref, max, until, [part | parts], size + byte_size(part))
+      # (only a 200 comes in parts)
+      {:http, {^ref, :stream_end, headers}} -> {:ok, {{~c"HTTP/1.1", 200, ~c"OK"}, headers, parts |> Enum.reverse() |> IO.iodata_to_binary()}}
+      {:http, {^ref, {:error, reason}}} -> {:error, reason}
+      {:http, {^ref, {{_, _, _}, _, body} = answer}} -> if byte_size(body) > max, do: {:error, :too_large}, else: {:ok, answer}
+    after
+      max(0, until - System.monotonic_time(:millisecond)) -> {:error, :timeout}
+    end
+  end
+
+  defp drop_parts(ref) do
+    receive do
+      {:http, reply} when elem(reply, 0) == ref -> drop_parts(ref)
+    after
+      0 -> :ok
     end
   end
 

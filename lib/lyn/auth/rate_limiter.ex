@@ -124,6 +124,18 @@ defmodule Lyn.Auth.RateLimiter do
     end
   end
 
+  @doc """
+  An address for a limit's key. One person has a whole /64 of IPv6 addresses to try from, so it counts as one address; an
+  IPv4 address written as IPv6 (`::ffff:192.0.2.1`) is that address.
+  """
+  def address_key(ip) do
+    case ip |> to_string() |> String.to_charlist() |> :inet.parse_address() do
+      {:ok, {0, 0, 0, 0, 0, 0xFFFF, high, low}} -> Enum.join([div(high, 256), rem(high, 256), div(low, 256), rem(low, 256)], ".")
+      {:ok, {a, b, c, d, _, _, _, _}} -> Enum.map_join([a, b, c, d], ":", &Integer.to_string(&1, 16)) <> "::/64"
+      _ -> to_string(ip)
+    end
+  end
+
   def hit(key, decay_seconds \\ 60, now \\ nil) do
     ts = now || System.system_time(:second)
     decay = max(1, trunc(decay_seconds))

@@ -146,7 +146,8 @@ defmodule Lyn.AdminAccessTest do
         customer = signed_in(client, name)
         assert schema_status(customer) == 401
         assert add_role(customer, "Boss", ["*"]) == 401
-        assert AppTester.get(customer, "/_lyn/admin") |> TestResponse.header("location") == "/_lyn/admin/login"
+        page = AppTester.get(customer, "/_lyn/admin")
+        assert TestResponse.status(page) == 200 and TestResponse.body(page) =~ "Sign In"
       end
 
       assert {401, _} = login(client, "admin", "wrong")
@@ -203,8 +204,11 @@ defmodule Lyn.AdminAccessTest do
       {200, root} = login(client, "root@x.io", "pw-root")
 
       Db.table("users") |> Query.where("name", "root") |> Query.update(%{"role" => "member"})
-      assert schema_status(root) in [401, 403]
+      assert schema_status(root) == 401
       Db.table("users") |> Query.where("name", "root") |> Query.update(%{"role" => "admin"})
+      # (it is over, not on hold)
+      assert schema_status(root) == 401
+      {200, root} = login(client, "root@x.io", "pw-root")
       assert schema_status(root) == 200
       Db.table("users") |> Query.where("name", "root") |> Query.update(%{"password" => Auth.hash("new")})
       assert schema_status(root) == 401
@@ -227,7 +231,8 @@ defmodule Lyn.AdminAccessTest do
       root = with_session(client, response)
       assert schema_status(root) == 200
 
-      assert client |> dev.(%{"id" => row("mia")["id"]}) |> TestResponse.status() == 404
+      assert client |> dev.(%{"id" => row("mia")["id"]}) |> TestResponse.status() == 403
+      assert client |> dev.(%{}) |> TestResponse.status() == 422
       assert client |> AppTester.with_ip("10.0.0.9") |> dev.(%{}) |> TestResponse.status() == 403
       assert client |> AppTester.with_header("host", "rebound.example") |> dev.(%{}) |> TestResponse.status() == 403
 
@@ -237,13 +242,15 @@ defmodule Lyn.AdminAccessTest do
       assert schema_status(root) == 401
     end
 
-    test "signs nobody in to the app when there is no administrator to pick", %{project: project} do
+    test "signs nobody in when there is no administrator to pick", %{project: project} do
       Db.table("users") |> Query.where("role", "admin") |> Query.delete()
       client = project |> App.new() |> App.admin(allow_loopback_dev: true) |> AppTester.new()
-      response = AppTester.post(client, "/_lyn/admin/api/dev-login", %{}, @admin_headers)
-      dev = with_session(client, response)
-      assert schema_status(dev) == 200
-      refute TestResponse.body(ops(dev, "guarded")) =~ "mia"
+
+      for body <- [%{}, %{"id" => nil}, %{"id" => row("mia")["id"]}, %{"id" => 99}] do
+        response = AppTester.post(client, "/_lyn/admin/api/dev-login", body, @admin_headers)
+        assert TestResponse.status(response) in [403, 422]
+        assert client |> with_session(response) |> schema_status() == 401
+      end
     end
   end
 
@@ -334,8 +341,8 @@ defmodule Lyn.AdminAccessTest do
 
     test "shows as guarded in Studio, and one that is public as open", %{project: project} do
       client = project |> App.new() |> App.hot() |> AppTester.new()
-      matrix = client |> AppTester.get("/_lyn/studio/api/middlewares", %{"x-lyn-studio" => "1"}) |> TestResponse.json() |> Map.get("matrix")
-      guarded = Map.new(matrix, &{{&1["kind"], &1["target"] |> String.split(".") |> List.last()}, &1["protected"]})
+      matrix = client |> AppTester.get("/_lyn/studio/api/middlewares") |> TestResponse.json() |> Map.get("routes")
+      guarded = Map.new(matrix, &{{&1["kind"], &1["symbol"] |> String.split(".") |> List.last()}, &1["protected"]})
       assert guarded[{"rpc", "purge"}] and guarded[{"endpoint", "purge_rest"}] and guarded[{"rpc", "guarded"}]
       refute guarded[{"endpoint", "status_page"}] or guarded[{"rpc", "ordinary"}]
     end

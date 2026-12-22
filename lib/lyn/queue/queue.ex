@@ -371,7 +371,8 @@ defmodule Lyn.Queue do
   end
 
   def work(queues \\ "default", opts \\ []) do
-    q_list = queues |> to_string() |> String.split(",") |> Enum.map(&String.trim/1) |> Enum.reject(&(&1 == ""))
+    # (a list for names that may have a comma in them)
+    q_list = if is_list(queues), do: queues, else: queues |> to_string() |> String.split(",") |> Enum.map(&String.trim/1) |> Enum.reject(&(&1 == ""))
     sleep_ms = max(10, trunc(Keyword.get(opts, :sleep_ms, 250)))
     max_jobs = max(0, trunc(Keyword.get(opts, :max_jobs, 0)))
     stop_when_empty = !!Keyword.get(opts, :stop_when_empty, false)
@@ -626,6 +627,7 @@ defmodule Lyn.Queue do
           "status" => row["status"],
           "progress" => row["progress"],
           "message" => row["message"],
+          "result" => row["result"] && (case JSON.decode(row["result"]) do {:ok, v} -> v; _ -> row["result"] end),
           "error" => row["error"],
           "updatedAt" => row["updated_at"]
         }
@@ -640,13 +642,24 @@ defmodule Lyn.Queue do
     if not initialized?(c) do
       %{"pending" => 0, "delayed" => 0, "reserved" => 0, "failed" => 0, "queues" => %{}}
     else
-      jobs = Db.table(@jobs_table, c) |> Query.get()
-      reserved = Enum.count(jobs, &(&1["reserved_at"] != nil))
-      delayed = Enum.count(jobs, &(&1["reserved_at"] == nil and (&1["available_at"] || 0) > ts))
-      pending = Enum.count(jobs, &(&1["reserved_at"] == nil and (&1["available_at"] || 0) <= ts))
-      failed_cnt = Db.table(@failed_table, c) |> Query.count()
-      queues = Enum.frequencies_by(jobs, &(&1["queue"] || "default"))
-      %{"pending" => pending, "delayed" => delayed, "reserved" => reserved, "failed" => failed_cnt, "queues" => queues}
+      rows =
+        Db.select(
+          "SELECT \"queue\", COUNT(*) AS jobs, COUNT(\"reserved_at\") AS reserved," <>
+            " SUM(CASE WHEN \"reserved_at\" IS NULL AND \"available_at\" > ? THEN 1 ELSE 0 END) AS delayed" <>
+            " FROM \"#{@jobs_table}\" GROUP BY \"queue\"",
+          [ts],
+          c
+        )
+
+      total = fn key -> rows |> Enum.map(& &1[key]) |> Enum.sum() end
+
+      %{
+        "pending" => total.("jobs") - total.("reserved") - total.("delayed"),
+        "delayed" => total.("delayed"),
+        "reserved" => total.("reserved"),
+        "failed" => Db.table(@failed_table, c) |> Query.count(),
+        "queues" => Map.new(rows, &{&1["queue"] || "default", &1["jobs"]})
+      }
     end
   end
 
@@ -673,30 +686,55 @@ defmodule Lyn.Queue do
   end
 
   def retry(failed_id, connection \\ nil, now \\ nil) do
+    retry_failed(failed_id, connection, now) || raise(RuntimeError, "Failed job #{failed_id} not found")
+  end
+
+  @doc "Puts a failed job back into its queue and gives the new job's id, or nil when no failed job has this id (any more)."
+  def retry_failed(failed_id, connection \\ nil, now \\ nil) do
     c = connection || default_connection()
     ts = now || System.system_time(:second)
-    ensure_tables(c)
 
-    Db.transaction(
-      fn ->
-        row = Db.table(@failed_table, c) |> Query.find(failed_id) || raise(RuntimeError, "Failed job #{failed_id} not found")
-        payload = case JSON.decode(row["payload"] || "{}") do {:ok, m} -> m; _ -> %{} end
-        new_id = dispatch(row["name"], payload, queue: row["queue"], connection: c, now: ts)
-        Db.table(@failed_table, c) |> Query.where("id", failed_id) |> Query.delete()
-        new_id
-      end,
-      connection: c
-    )
+    if initialized?(c) do
+      # (inside the transaction: of two who ask at once, one finds it gone)
+      Db.transaction(
+        fn ->
+          with %{} = row <- failed_row(failed_id, c) do
+            payload = case JSON.decode(row["payload"] || "{}") do {:ok, m} -> m; _ -> %{} end
+            new_id = dispatch(row["name"], payload, queue: row["queue"], connection: c, now: ts)
+            Db.table(@failed_table, c) |> Query.where("id", row["id"]) |> Query.delete()
+            new_id
+          end
+        end,
+        connection: c
+      )
+    end
   end
+
+  # Ids are compared as texts: the database would take "7.0" or 7.0 for 7
+  defp failed_row(id, c) when is_integer(id) or is_binary(id) do
+    if not String.contains?(to_string(id), <<0>>) do
+      case Db.table(@failed_table, c) |> Query.where("id", id) |> Query.first() do
+        %{"id" => found} = row -> if to_string(found) == to_string(id), do: row
+        nil -> nil
+      end
+    end
+  end
+
+  defp failed_row(_, _), do: nil
 
   def retry_all(connection \\ nil) do
     c = connection || default_connection()
-    failed(500, c) |> Enum.map(&retry(&1["id"], c))
+    failed(500, c) |> Enum.map(&retry_failed(&1["id"], c)) |> Enum.reject(&is_nil/1)
   end
 
   def forget(failed_id, connection \\ nil) do
     c = connection || default_connection()
-    if not initialized?(c), do: false, else: (Db.table(@failed_table, c) |> Query.where("id", failed_id) |> Query.delete()) > 0
+
+    with true <- initialized?(c), %{"id" => id} <- failed_row(failed_id, c) do
+      (Db.table(@failed_table, c) |> Query.where("id", id) |> Query.delete()) > 0
+    else
+      _ -> false
+    end
   end
 
   def flush_failed(connection \\ nil) do
@@ -763,7 +801,10 @@ defmodule Lyn.Queue do
     :ok
   end
 
-  defp default_connection, do: State.get_global(@ns, :connection, "default")
+  @doc "The name of the database connection that jobs are kept in."
+  def connection, do: State.get_global(@ns, :connection, "default")
+
+  defp default_connection, do: connection()
 
   defp safe_live_publish(channel, payload, conn) do
     if Code.ensure_loaded?(Live) do

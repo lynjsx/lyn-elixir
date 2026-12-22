@@ -35,7 +35,10 @@ defmodule Lyn.Db.Migrator do
     )
   end
 
-  def migrate(%__MODULE__{} = m) do
+  @doc "Runs what hasn't run yet, and gives the names. Somebody who asks for the same at the same time waits, and finds nothing to do."
+  def migrate(%__MODULE__{} = m), do: alone(m, fn -> run_pending(m) end)
+
+  defp run_pending(m) do
     ensure_table(m)
     ran = ran_map(m)
     files = migration_files(m.directory)
@@ -58,7 +61,12 @@ defmodule Lyn.Db.Migrator do
     end)
   end
 
-  def rollback(%__MODULE__{} = m, steps \\ 1) do
+  @doc "Undoes the last batch, or the last `steps` batches, and gives the names."
+  def rollback(%__MODULE__{} = m, steps \\ 1), do: alone(m, fn -> undo_batches(m, steps) end)
+
+  defp alone(m, fun), do: :global.trans({{__MODULE__, m.connection}, self()}, fun, [node()])
+
+  defp undo_batches(m, steps) do
     ensure_table(m)
     steps = max(1, trunc(steps))
 
@@ -91,9 +99,9 @@ defmodule Lyn.Db.Migrator do
     end
   end
 
+  @doc "Every migration and whether it has run. Only looks: where nothing has run yet, no table is made for it."
   def status(%__MODULE__{} = m) do
-    ensure_table(m)
-    ran = ran_map(m)
+    ran = if Schema.has_table?(@table, m.connection), do: ran_map(m), else: %{}
     files = migration_files(m.directory) |> Enum.map(&Path.basename/1)
     all_names = (files ++ Map.keys(ran)) |> Enum.uniq() |> Enum.sort()
 

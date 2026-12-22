@@ -27,7 +27,11 @@ defmodule Lyn.Compiler.FileCompiler do
   alias Lyn.Compiler.{ClientEmitter, CompiledFile, CompileError, Flow, JsxParser, SourceMap}
   alias Lyn.Compiler.JsxAst.{Attribute, Element, Expr, Text}
 
-  @doc "Compiles `.lynx` source string and returns `%CompiledFile{}`."
+  @doc """
+  Compiles `.lynx` source string and returns `%CompiledFile{}`. `inspect: fn ast, jsx_nodes -> ... end` gets the parsed code
+  and markup before any of it is compiled (literals in attributes such as `@admin` are evaluated while it is), and raises
+  for what it won't have.
+  """
   def compile_source(source, opts \\ []) when is_binary(source) do
     file = Keyword.get(opts, :file, "<eval>.lynx")
     namespace = Keyword.get(opts, :namespace, "App.Ui")
@@ -52,6 +56,8 @@ defmodule Lyn.Compiler.FileCompiler do
           msg = format_syntax_error(err, token)
           raise CompileError, message: msg, file: file, line: line, column: col, offset: 0
       end
+
+    if look = Keyword.get(opts, :inspect), do: look.(ast, jsx_nodes)
 
     # 4. Unwrap optional `defmodule Mod do ... end`
     {actual_mod, actual_ns, body_stmts} = unwrap_module(ast, module_name, namespace)

@@ -313,33 +313,33 @@ defmodule Lyn.Http.Attributes do
       case Map.get(meta, :auth) do
         nil -> badges
         %{ability: nil} -> badges ++ ["@auth"]
-        %{ability: ab} -> badges ++ ["@auth(\"#{ab}\")"]
+        %{ability: ab} -> badges ++ ["@auth #{inspect(ab)}"]
       end
 
     badges =
       badges ++
         Enum.map(Map.get(meta, :rate_limits, []), fn rl ->
           by_s = if rl[:by], do: ", by: :#{rl[:by]}", else: ""
-          "@rate_limit(#{rl.max}/#{rl.decay}s#{by_s})"
+          "@rate_limit max: #{rl.max}, decay: #{rl.decay}#{by_s}"
         end)
 
     badges =
       badges ++
         Enum.map(Map.get(meta, :permissions, []), fn p ->
-          "@permission(\"#{p.key}\")"
+          "@permission #{inspect(p.key)}"
         end)
 
     badges =
       badges ++
         Enum.map(Map.get(meta, :middlewares, []), fn mw ->
-          "@middleware(#{inspect(mw)})"
+          "@middleware #{inspect(mw)}"
         end)
 
     badges =
       case Map.get(meta, :admin) do
         nil -> badges
         %{hidden: true} -> badges
-        adm -> badges ++ ["@admin(#{Map.get(adm, :type, :action)})"]
+        adm -> badges ++ [if(adm[:type], do: "@admin type: #{inspect(adm[:type])}", else: "@admin")]
       end
 
     badges

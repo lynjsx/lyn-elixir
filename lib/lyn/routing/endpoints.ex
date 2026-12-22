@@ -5,6 +5,7 @@ defmodule Lyn.Routing.Endpoints do
   depth-64 JSON decoding, `Request`/`UploadedFile` injection, and uniform attribute guards (H-13).
   """
 
+  alias Lyn.Dev.Profiler
   alias Lyn.Http.{Attributes, Request, Response, UploadedFile}
   alias Lyn.Project
   alias Lyn.Routing.RouteTable
@@ -34,6 +35,7 @@ defmodule Lyn.Routing.Endpoints do
 
     case Enum.find(matches, fn {r, _params} -> r.method == effective_method end) do
       {route, path_params} ->
+        Profiler.note_route("endpoint", route.path, route.function.fqn, path_params)
         resp = execute_endpoint(route, path_params, req)
         if req.method == "HEAD", do: %{resp | body: ""}, else: resp
 

@@ -7,7 +7,7 @@ defmodule Lyn.AdminSchemaTest do
   alias Lyn.Testing.{AppTester, TestResponse}
 
   @headers %{"x-lyn-admin" => "1"}
-  @page File.read!(Path.expand("../priv/admin_main.html", __DIR__))
+  @page File.read!(Path.expand("../priv/ui/admin.html", __DIR__))
 
   setup do
     State.reset_all()
@@ -61,7 +61,8 @@ defmodule Lyn.AdminSchemaTest do
     schema = schema(client)
     used = fn name -> ~r/\b#{name}\??\.([a-zA-Z]+)/ |> Regex.scan(@page, capture: :all_but_first) |> List.flatten() |> Enum.uniq() end
 
-    missing = used.("schema") -- (Map.keys(schema) ++ ["luaVersion"])
+    # (a language version of one port, which the framework's runtimeVersion took over)
+    missing = used.("schema") -- (Map.keys(schema) ++ ["phpVersion", "luaVersion"])
     assert missing == [], "schema lacks #{inspect(missing)}"
     assert used.("schema\\.counts") -- Map.keys(schema["counts"]) == []
     for item <- schema["items"], do: assert(used.("it") -- Map.keys(item) == [], "#{item["id"]} lacks #{inspect(used.("it") -- Map.keys(item))}")
@@ -81,12 +82,12 @@ defmodule Lyn.AdminSchemaTest do
     form = client |> schema() |> item("admin_rpc:SchemaTest.Ui.Admin.create_order")
     assert form["submitLabel"] == "Submit"
     assert form["fn"] == "SchemaTest.Ui.Admin.create_order"
-    assert %{"phpType" => "float", "required" => true, "min" => 1, "step" => "any", "options" => [%{"value" => "5", "label" => "Five"}]} = param(form, "total")
-    assert %{"phpType" => "int", "step" => "1", "input" => "number"} = param(form, "count")
+    assert %{"valueType" => "float", "required" => true, "min" => 1, "step" => "any", "options" => [%{"value" => "5", "label" => "Five"}]} = param(form, "total")
+    assert %{"valueType" => "int", "step" => "1", "input" => "number"} = param(form, "count")
     assert %{"required" => true, "nullable" => false} = param(form, "note")
     assert %{"input" => "select", "options" => [%{"value" => "open", "label" => "open"}, %{"value" => "paid", "label" => "paid"}]} = param(form, "status")
     assert %{"options" => [%{"value" => "de", "label" => "Germany"}], "nullable" => false, "default" => "de"} = param(form, "place")
-    assert %{"phpType" => "array", "input" => "json"} = param(form, "tags")
+    assert %{"valueType" => "array", "input" => "json"} = param(form, "tags")
     assert %{"input" => "checkbox"} = param(form, "vip")
     assert %{"nullable" => true} = param(form, "city")
   end
@@ -98,7 +99,7 @@ defmodule Lyn.AdminSchemaTest do
     assert item(schema, "endpoint:DELETE:/api/orders/{id}/lines/{line}")["placeholders"] == ["id", "line"]
     assert item(schema, "endpoint:POST:/api/orders/import")["hasUpload"] == true
     # (no page calls it, so the console runs it itself)
-    ping = item(schema, "rpc:SchemaTest.Ui.Admin.admin_ping")
+    ping = item(schema, "admin_rpc:SchemaTest.Ui.Admin.admin_ping")
     assert %{"kind" => "admin_rpc", "fn" => "SchemaTest.Ui.Admin.admin_ping", "hasUpload" => false} = ping
   end
 
@@ -106,6 +107,6 @@ defmodule Lyn.AdminSchemaTest do
     Admin.register("flush", fn args -> args end, submit_label: "Go", fields: [{"tag", %{"options" => ["all"], "default" => "all"}}, {"days", %{"type" => "number"}}])
     flush = client |> schema() |> item("registered:flush")
     assert flush["submitLabel"] == "Go"
-    assert [%{"name" => "tag", "label" => "Tag", "input" => "select", "default" => "all"}, %{"name" => "days", "phpType" => "float"}] = flush["params"]
+    assert [%{"name" => "tag", "label" => "Tag", "input" => "select", "default" => "all"}, %{"name" => "days", "valueType" => "float"}] = flush["params"]
   end
 end

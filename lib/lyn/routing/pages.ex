@@ -5,6 +5,7 @@ defmodule Lyn.Routing.Pages do
   """
 
   alias Lyn.Auth
+  alias Lyn.Dev.Profiler
   alias Lyn.Http.{Attributes, Request, Response}
   alias Lyn.Page
   alias Lyn.Permissions
@@ -69,6 +70,7 @@ defmodule Lyn.Routing.Pages do
 
     case RouteTable.match_page(routes, req.path) do
       {route, path_params} ->
+        Profiler.note_route("page", route.path, route.component.fqn, path_params)
         query_props = bind_query_props(route.component.params, path_params, req.query)
         props = Map.merge(query_props, path_params)
         render_with_layouts(pages, routes, route.component, route.layouts, props, req, 200, false)

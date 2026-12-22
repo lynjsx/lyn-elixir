@@ -122,6 +122,9 @@ defmodule Lyn.Project do
   @doc "A path as Studio and the command line show it: from the project's folder, when it is in there."
   def display(%__MODULE__{root: root}, path), do: Path.relative_to(path, root)
 
+  @doc "Whether a file is in the project's folder, also when its links are followed."
+  def inside?(%__MODULE__{root: root}, path), do: Lyn.Project.RealPath.inside?(path, root)
+
   @doc "The path as the app means it: from the folder of the project that was started last, or from the current one."
   def expand_path(path) when is_binary(path), do: Path.expand(path, State.get_global(:project, :root) || File.cwd!())
 

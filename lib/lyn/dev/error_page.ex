@@ -6,7 +6,7 @@ defmodule Lyn.Dev.ErrorPage do
   """
 
   alias Lyn.Db
-  alias Lyn.Dev.Profiler
+  alias Lyn.Dev.Redact
   alias Lyn.Http.{Request, Response}
   alias Lyn.Project
   alias Lyn.Runtime.Html
@@ -23,7 +23,7 @@ defmodule Lyn.Dev.ErrorPage do
       snippet_html = render_snippet(file, line)
       trace_html = render_trace(stacktrace, project)
       queries_html = render_queries(Db.query_log())
-      headers_html = render_headers(Profiler.redact_headers(req.headers))
+      headers_html = render_headers(Redact.headers(req.headers, []))
 
       html = """
       <!doctype html>

@@ -297,7 +297,8 @@ defmodule Lyn.DemoAppsTest do
 
       # Admin Console login + schema + RBAC
       hdrs = %{"host" => "127.0.0.1:8080", "x-lyn-admin" => "1", "sec-fetch-site" => "same-origin", "content-type" => "application/json"}
-      login = App.handle(app, Request.new(method: "POST", path: "/_lyn/admin/api/dev-login", raw_peer: "127.0.0.1", headers: hdrs, body: "{}"))
+      admin = Lyn.Auth.impersonatable_accounts() |> Enum.find(&(&1["role"] == "admin"))
+      login = App.handle(app, Request.new(method: "POST", path: "/_lyn/admin/api/dev-login", raw_peer: "127.0.0.1", headers: hdrs, body: JSON.encode!(%{"id" => admin["id"]})))
       assert login.status == 200
 
       cookies =
@@ -310,7 +311,7 @@ defmodule Lyn.DemoAppsTest do
       schema_r = App.handle(app, Request.new(method: "GET", path: "/_lyn/admin/api/schema", raw_peer: "127.0.0.1", headers: hdrs, cookies: cookies))
       assert schema_r.status == 200
       schema = JSON.decode!(schema_r.body)
-      assert schema["counts"]["items"] >= 10
+      assert schema["counts"]["total"] >= 10
 
       rbac_r = App.handle(app, Request.new(method: "GET", path: "/_lyn/admin/api/rbac", raw_peer: "127.0.0.1", headers: hdrs, cookies: cookies))
       assert rbac_r.status == 200

@@ -1,7 +1,7 @@
 defmodule Lyn.Http.LocalVisitor do
   @moduledoc """
-  Whether a request comes from this computer, for what only the developer may use: Lyn Studio, hot reloading, and the
-  Admin Console without a password.
+  Whether a request comes from this computer, for what only the developer may use: Lyn Studio, the Admin Console without a
+  password, and its quick sign-in.
 
   A connection from 127.0.0.1 isn't enough: a tunnel (ngrok, cloudflared) or a reverse proxy runs on this computer too,
   and connects from 127.0.0.1 for a visitor anywhere. Most say who they connect for in a header, so every address in such

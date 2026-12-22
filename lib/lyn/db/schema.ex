@@ -221,7 +221,7 @@ defmodule Lyn.Db.Schema do
     case Db.driver(connection) do
       "sqlite" ->
         Db.select(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name",
           [],
           connection
         )

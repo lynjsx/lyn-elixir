@@ -521,12 +521,22 @@ defmodule Lyn.Db do
         if Process.alive?(pid) do
           conn
         else
-          open_from_config!(name)
+          open_once!(name)
         end
 
       _ ->
-        open_from_config!(name)
+        open_once!(name)
     end
+  end
+
+  # Two requests may both be the first to use a connection: one opens it, and the other takes what that one opened
+  defp open_once!(name) do
+    :global.trans({{__MODULE__, name}, self()}, fn ->
+      case State.get_global(@ns, {:conn, name}) do
+        %{pid: pid} = conn when is_pid(pid) -> if Process.alive?(pid), do: conn, else: open_from_config!(name)
+        _ -> open_from_config!(name)
+      end
+    end, [node()])
   end
 
   defp open_from_config!(name) do
@@ -540,20 +550,19 @@ defmodule Lyn.Db do
 
         if path != ":memory:" and not String.starts_with?(path, "file:") do
           dir = Path.dirname(path)
-          if dir != "." and dir != "", do: File.mkdir_p!(dir)
+          if dir != "." and dir != "", do: _ = File.mkdir_p(dir)
         end
 
         wal = cfg.wal and path != ":memory:"
 
         pid =
           case Process.whereis(Lyn.Db.PortSupervisor) do
-            sup when is_pid(sup) ->
-              {:ok, p} = DynamicSupervisor.start_child(sup, {SqlitePort, path: path, wal: wal})
-              p
-
-            nil ->
-              {:ok, p} = SqlitePort.start_link(path: path, wal: wal)
-              p
+            sup when is_pid(sup) -> DynamicSupervisor.start_child(sup, {SqlitePort, path: path, wal: wal})
+            nil -> SqlitePort.start_link(path: path, wal: wal)
+          end
+          |> case do
+            {:ok, p} -> p
+            {:error, why} -> raise Error, message: "Can't open the database #{path}: #{open_problem(why)}", code: 14
           end
 
         conn = %{pid: pid, driver: "sqlite", dsn: cfg.dsn}
@@ -564,6 +573,11 @@ defmodule Lyn.Db do
         raise RuntimeError, "Database driver '#{other}' requires an external adapter; built-in zero-dep driver supports sqlite:"
     end
   end
+
+  defp open_problem({%{__exception__: true} = e, _}), do: Exception.message(e)
+  defp open_problem(why) when is_binary(why), do: why
+  defp open_problem({_code, why}) when is_binary(why), do: why
+  defp open_problem(why), do: inspect(why)
 
   defp parse_driver(dsn) do
     case String.split(dsn, ":", parts: 2) do
