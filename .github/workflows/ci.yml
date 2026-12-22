@@ -18,8 +18,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
       - name: Compile
         run: mix compile --warnings-as-errors
-      - name: Run Elixir test suite
-        run: mix test
+      - name: Run Elixir test suite, with the line coverage of lib/ (at least the threshold in mix.exs)
+        run: mix test --cover
       - name: Click through the pages with conditions
         run: node test/js/test_conditions.mjs
 

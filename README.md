@@ -51,7 +51,7 @@ end
 - `live` updates the list for everyone who has the page open.
 - A page without state ships none of its own JavaScript.
 
-Version 0.3.0 is a preview: read [Limits](docs/limits.md) before you rely on it. Lyn also exists for [PHP, Rails, Python, Go and other languages](https://lynjsx.com).
+Version 0.4.0 is a preview: read [Limits](docs/limits.md) before you rely on it. Lyn also exists for [PHP, Rails, Python, Go and other languages](https://lynjsx.com).
 
 ## Quickstart
 

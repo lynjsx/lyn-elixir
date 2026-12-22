@@ -47,7 +47,7 @@ defmodule Lyn.SplitTest do
 
   defp serve(base, port, replicas) do
     run = "Application.ensure_all_started(:lyn); Lyn.Cli.Application.main(System.argv())"
-    ebin = Path.dirname(to_string(:code.which(Lyn)))
+    ebin = :lyn |> :code.lib_dir() |> to_string() |> Path.join("ebin")
     args = ["--erl", "+Bd", "-pa", ebin, "-e", run, "--", "serve", base, "--split", "--port=#{port}", "--replicas=#{replicas}"]
     OsProcess.start(System.find_executable("elixir"), args, env: [{"INTERNAL_SERVICE_KEY", nil}, {"LYN_ENV", nil}, {"APP_ENV", nil}])
   end
