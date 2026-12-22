@@ -1,7 +1,7 @@
 defmodule Lyn.MixProject do
   use Mix.Project
 
-  @version "0.3.0"
+  @version "0.4.0"
 
   def project do
     [
@@ -11,6 +11,8 @@ defmodule Lyn.MixProject do
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
       test_ignore_filters: [~r"^test/fixtures/"],
+      # `mix test --cover` (CI) fails when the line coverage of lib/ is under this
+      test_coverage: [summary: [threshold: 71]],
       compilers: [:lyn_sqlite] ++ Mix.compilers(),
       deps: deps(),
       aliases: aliases(),
