@@ -169,7 +169,9 @@ defmodule Lyn.Compiler.FileCompiler do
   What the Elixir compiler has against a compiled file, without starting to use it: mistakes, and calls of functions that
   don't exist, as `[%{line, message}]`.
   """
-  def diagnose(%CompiledFile{elixir_code: code, file: file}) do
+  def diagnose(%CompiledFile{} = compiled), do: alone(compiled, fn -> diagnose_alone(compiled) end)
+
+  defp diagnose_alone(%CompiledFile{elixir_code: code, file: file}) do
     Code.compiler_options(ignore_module_conflict: true)
 
     {result, diagnostics} =
@@ -193,7 +195,12 @@ defmodule Lyn.Compiler.FileCompiler do
     end
   end
 
-  def load_compiled!(%CompiledFile{elixir_code: code, file: file}) do
+  def load_compiled!(%CompiledFile{} = compiled), do: alone(compiled, fn -> load_alone!(compiled) end)
+
+  # Elixir refuses a module that another process is compiling: two requests after one change, or two installs, take turns
+  defp alone(%CompiledFile{module_name: name}, fun), do: :global.trans({{__MODULE__, name}, self()}, fun, [node()])
+
+  defp load_alone!(%CompiledFile{elixir_code: code, file: file}) do
     Code.compiler_options(ignore_module_conflict: true)
 
     # (Elixir says where an error is in what it logs, not in what it raises)

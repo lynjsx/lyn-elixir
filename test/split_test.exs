@@ -35,10 +35,11 @@ defmodule Lyn.SplitTest do
     {:ok, base: base}
   end
 
-  # A port with free ones after it
+  # A port with free ones after it. The system takes the ports of other programs, and of `port: 0`, from 32768 up: one from
+  # there may be free here and somebody's a second later, when the service starts
   defp base_port do
-    port = OsProcess.free_port()
-    if Enum.all?(1..2, &free?(port + &1)), do: port, else: base_port()
+    port = Enum.random(20_000..32_000)
+    if Enum.all?(0..2, &free?(port + &1)), do: port, else: base_port()
   end
 
   defp free?(port) do
