@@ -15,13 +15,18 @@ Plugins for every editor, VS Code included, are in [lynjsx/lyn-editors](https://
 
 | It does | |
 | --- | --- |
-| Diagnostics | Mistakes in markup and syntax, as `lynx check` finds them, while you type |
+| Diagnostics | Mistakes in markup and syntax while you type; then the Elixir compiler's errors and warnings, as `lynx check` finds them |
 | Completion | `state`, `context`, `live`, `call`, `Page.*`, the attributes such as `@auth`, and the components and functions of the open file |
 | Hover | One line about Lyn's own functions |
 | Go to definition | Functions and components in the same file |
 | Outline | The functions and components of the file |
 
-It knows one file at a time, and nothing about Elixir's own modules.
+When Lyn's compiler has nothing against the file, the server compiles the code the file becomes with the Elixir compiler
+(the text in the editor, saved or not, with the other files of the app loaded), in the background and shortly after you
+stop typing. Variables and functions that don't exist and the compiler's other errors show at their lines, as errors;
+its warnings, such as an unused variable or a call of a function another module doesn't have, as warnings. As in
+`lynx check`, the modules of the app's own `.ex` files aren't loaded, so calls of them aren't checked. Completion,
+hover and go to definition know one file at a time.
 
 ## Neovim
 

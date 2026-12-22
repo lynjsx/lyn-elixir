@@ -236,16 +236,23 @@ defmodule Lyn.Project do
 
   defp check_names(proj, units) do
     elsewhere = modules_elsewhere(proj)
-    loaded = fn name -> Code.ensure_loaded?(Module.concat([name])) end
 
     # (what a file uses of one further down is only there the second time)
     for(unit <- units, FileCompiler.diagnose(unit) != [], do: unit)
     |> Enum.flat_map(fn unit ->
       for %{line: line, message: message} <- FileCompiler.diagnose(unit),
           # Modules in the app's own .ex files are loaded by its bootstrap file, which `check` doesn't run
-          not Enum.any?(mentioned(message), &(not loaded.(&1) and (elsewhere == :any or &1 in elsewhere))),
+          not about_module_elsewhere?(message, elsewhere),
           do: %{file: unit.file, line: line, column: 1, message: message |> String.split("\n\n") |> hd() |> String.trim()}
     end)
+  end
+
+  @doc """
+  Whether the Elixir compiler's `message` is about a module of the app's own `.ex` files (`elsewhere`, from
+  `modules_elsewhere/1`) that isn't loaded: their bootstrap file loads them, which `check` and the language server don't run.
+  """
+  def about_module_elsewhere?(message, elsewhere) do
+    Enum.any?(mentioned(message), &(not Code.ensure_loaded?(Module.concat([&1])) and (elsewhere == :any or &1 in elsewhere)))
   end
 
   defp mentioned(message) do
@@ -255,8 +262,8 @@ defmodule Lyn.Project do
     |> Enum.map(&String.replace_prefix(&1, "Elixir.", ""))
   end
 
-  # A Mix project has more modules than those in its folder
-  defp modules_elsewhere(proj) do
+  @doc "The modules of the app's own `.ex` files, or `:any` in a Mix project (it has more modules than those in its folder)."
+  def modules_elsewhere(proj) do
     if Enum.any?([proj.root, Path.dirname(proj.root)], &File.regular?(Path.join(&1, "mix.exs"))) do
       :any
     else
