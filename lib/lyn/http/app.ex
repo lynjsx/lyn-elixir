@@ -45,14 +45,13 @@ defmodule Lyn.Http.App do
   def new(%Project{} = project, opts \\ []) do
     project = Project.run_bootstrap(project)
     RateLimiter.use_default_directory(Path.join(project.cache_dir, "ratelimit"))
-    default_pub = Path.join(project.root, "public")
 
     %__MODULE__{
       project: project,
       rpc_path: Keyword.get(opts, :rpc_path, "/_lyn/rpc"),
       runtime_path: Keyword.get(opts, :runtime_path, "/_lyn/lyn.js"),
       lang: Keyword.get(opts, :lang, "en"),
-      public_dir: Keyword.get(opts, :public_dir, if(File.dir?(default_pub), do: default_pub, else: nil)),
+      public_dir: Keyword.get(opts, :public_dir, project.public_dir),
       head_fn: Keyword.get(opts, :head_fn)
     }
   end

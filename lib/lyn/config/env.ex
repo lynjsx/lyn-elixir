@@ -150,7 +150,7 @@ defmodule Lyn.Config.Env do
   defp scan_dq_chunk(<<"\\\\", rest::binary>>, out), do: scan_dq_chunk(rest, ["\\" | out])
   defp scan_dq_chunk(<<"\\$", rest::binary>>, out), do: scan_dq_chunk(rest, ["$" | out])
   defp scan_dq_chunk(<<"\\", c::utf8, rest::binary>>, out), do: scan_dq_chunk(rest, [<<"\\", c::utf8>> | out])
-  defp scan_dq_chunk(<<c::utf8, rest::binary>>, out), do: scan_dq_chunk(rest, [<<c::utf8>> | out])
+  defp scan_dq_chunk(<<c, rest::binary>>, out), do: scan_dq_chunk(rest, [<<c>> | out])
 
   defp scan_single_quoted(chunk, lines, idx, total, acc) do
     case :binary.match(chunk, "'") do
@@ -175,9 +175,10 @@ defmodule Lyn.Config.Env do
   defp strip_comment_loop(<<"#", _rest::binary>>, true, out),
     do: IO.iodata_to_binary(Enum.reverse(out))
 
-  defp strip_comment_loop(<<c::utf8, rest::binary>>, _prev_space, out) do
+  # (byte by byte: the file may be in another encoding than UTF-8)
+  defp strip_comment_loop(<<c, rest::binary>>, _prev_space, out) do
     space? = c in [?\s, ?\t, ?\r, ?\n]
-    strip_comment_loop(rest, space?, [<<c::utf8>> | out])
+    strip_comment_loop(rest, space?, [<<c>> | out])
   end
 
   defp resolve_interpolation(str, raw_map, resolved, override, visiting) do
@@ -364,13 +365,16 @@ defmodule Lyn.Config.Env do
     |> Enum.sort_by(&elem(&1, 0))
     |> Enum.map(fn {k, v} ->
       cond do
-        not is_secret_key?(k) -> %{"key" => k, "value" => v, "masked" => false}
+        not is_secret_key?(k) and not password_in_url?(v) -> %{"key" => k, "value" => v, "masked" => false}
         # Shown as "(empty)" as before; still marked masked, so Copy fetches the real (empty) value
         v == "" -> %{"key" => k, "value" => "(empty)", "masked" => true}
         true -> %{"key" => k, "value" => mask_middle(v), "masked" => true}
       end
     end)
   end
+
+  # DATABASE_URL=postgres://user:password@host/app
+  defp password_in_url?(value), do: value =~ ~r{://[^/\s@:]*:[^/\s@]+@}
 
   @doc """
   Hides the middle of a value, keeping a few characters at each end so two values can be told apart. Short

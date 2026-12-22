@@ -1,78 +1,62 @@
 defmodule Lyn.Project do
   @moduledoc """
-  Project manager reading `lyn.json` (`sources`, `cache`, `pages`, `navigation`, `bootstrap`, `server`, `middleware`, `admin`),
-  discovering `.lynx` files, running incremental compilation + BEAM loading, `check/1`,
+  A project: its folder, and what its `lyn.json` says (see `Lyn.Project.Config`). Discovering `.lynx` files, running incremental compilation + BEAM loading, `check/1`,
   `refresh/1`, `freeze/1`, `clear/1`, and mapping compiled files back to `.lynx` sources.
   """
 
   alias Lyn.Compiler.{CompileError, FileCompiler}
+  alias Lyn.Db
+  alias Lyn.Project.Config
   alias Lyn.Routing.RouteTable
   alias Lyn.Runtime.{ComponentRegistry, ServerRegistry}
   alias Lyn.State
 
   defstruct root: nil,
             config_path: nil,
+            name: nil,
             sources: %{},
+            first_source: nil,
             cache_dir: nil,
             pages_dir: nil,
+            components_dir: nil,
+            public_dir: nil,
             navigation: "spa",
             bootstrap: nil,
+            database: nil,
+            migrations_dir: nil,
+            port: nil,
             server: %{},
             middleware: [],
             admin: nil,
+            problems: [],
             booted_bootstrap: false,
             single_file: nil,
             single_root: nil
 
   def from_config(lyn_json_path) when is_binary(lyn_json_path) do
-    abs_cfg = Path.expand(lyn_json_path)
-    root = Path.dirname(abs_cfg)
-    raw = File.read!(abs_cfg)
-    cfg = JSON.decode!(raw)
-
-    sources = Map.get(cfg, "sources", %{"ui" => "App.Ui"})
-    cache_rel = Map.get(cfg, "cache", ".lyn-cache")
-    cache_dir = Path.expand(cache_rel, root)
-
-    pages_dir =
-      case Map.get(cfg, "pages", :default) do
-        false ->
-          nil
-
-        :default ->
-          first_src = sources |> Map.keys() |> List.first() || "ui"
-          cand_lower = Path.join([root, first_src, "pages"])
-          cand_upper = Path.join([root, first_src, "Pages"])
-
-          cond do
-            File.dir?(cand_lower) -> cand_lower
-            File.dir?(cand_upper) -> cand_upper
-            true -> cand_lower
-          end
-
-        rel when is_binary(rel) ->
-          Path.expand(rel, root)
-      end
-
-    navigation = Map.get(cfg, "navigation", "spa")
-
-    bootstrap =
-      case Map.get(cfg, "bootstrap") do
-        b when is_binary(b) and b != "" -> Path.expand(b, root)
-        _ -> nil
-      end
+    path = Path.expand(lyn_json_path)
+    config = Config.read!(path)
+    Config.tell(path, config)
 
     %__MODULE__{
-      root: root,
-      config_path: abs_cfg,
-      sources: sources,
-      cache_dir: cache_dir,
-      pages_dir: pages_dir,
-      navigation: navigation,
-      bootstrap: bootstrap,
-      server: if(is_map(cfg["server"]), do: cfg["server"], else: %{}),
-      middleware: List.wrap(cfg["middleware"]),
-      admin: cfg["admin"]
+      root: Path.dirname(path),
+      config_path: path,
+      name: config.name,
+      sources: config.sources,
+      first_source: config.first_source,
+      cache_dir: config.cache,
+      pages_dir: config.pages,
+      components_dir: config.components,
+      public_dir: config.public,
+      navigation: config.navigation,
+      bootstrap: config.bootstrap,
+      database: config.database,
+      migrations_dir: config.migrations,
+      port: config.port,
+      server: config.server,
+      middleware: config.middleware,
+      admin: config.admin,
+      problems: config.problems
     }
   end
 
@@ -87,10 +71,12 @@ defmodule Lyn.Project do
         root: abs,
         config_path: nil,
         sources: %{"." => "App.Ui"},
+        first_source: ".",
         cache_dir: Path.join(abs, ".lyn-cache"),
         pages_dir: if(File.dir?(Path.join(abs, "pages")), do: Path.join(abs, "pages"), else: nil),
-        navigation: "spa",
-        bootstrap: nil
+        components_dir: Config.folder(abs, "components"),
+        public_dir: if(File.dir?(Path.join(abs, "public")), do: Path.join(abs, "public")),
+        migrations_dir: Path.join(abs, "database/migrations")
       }
     end
   end
@@ -103,10 +89,11 @@ defmodule Lyn.Project do
       root: dir,
       config_path: nil,
       sources: %{"." => "App"},
+      first_source: ".",
       cache_dir: Path.join(dir, ".lyn-cache"),
-      pages_dir: nil,
-      navigation: "spa",
-      bootstrap: nil,
+      components_dir: Path.join(dir, "components"),
+      public_dir: if(File.dir?(Path.join(dir, "public")), do: Path.join(dir, "public")),
+      migrations_dir: Path.join(dir, "database/migrations"),
       single_file: abs,
       single_root: Keyword.get(opts, :root)
     }
@@ -115,8 +102,25 @@ defmodule Lyn.Project do
   def run_bootstrap(%__MODULE__{} = proj) do
     # Relative paths in the app's settings are meant from its folder, wherever the command was started
     State.put_global(:project, :root, proj.root)
-    eval_bootstrap(proj)
+    proj = eval_bootstrap(proj)
+    # The file that lyn.json names, when the bootstrap connects no database. It is opened with the first query
+    if proj.database != nil and not Db.has_connection?(), do: Db.register("sqlite:" <> proj.database, wal: true)
+    proj
   end
+
+  @doc "Where generators and Studio put a component, and the namespace it gets there: `{folder, namespace}`."
+  def components_target(%__MODULE__{} = proj), do: target(proj, proj.components_dir, "components")
+
+  @doc "Where generators put a page, and the namespace it gets there: `{folder, namespace}`."
+  def pages_target(%__MODULE__{} = proj), do: target(proj, proj.pages_dir, "pages")
+
+  defp target(proj, dir, name) do
+    dir = dir || Path.expand(Path.join(proj.first_source || "ui", name), proj.root)
+    {dir, namespace_for_file(proj, Path.join(dir, "x.lynx"))}
+  end
+
+  @doc "A path as Studio and the command line show it: from the project's folder, when it is in there."
+  def display(%__MODULE__{root: root}, path), do: Path.relative_to(path, root)
 
   @doc "The path as the app means it: from the folder of the project that was started last, or from the current one."
   def expand_path(path) when is_binary(path), do: Path.expand(path, State.get_global(:project, :root) || File.cwd!())
@@ -126,7 +130,7 @@ defmodule Lyn.Project do
   defp eval_bootstrap(%__MODULE__{bootstrap: boot} = proj) do
     key = {:bootstrapped, boot}
 
-    if not State.get_global(:project, key, false) and File.regular?(boot) do
+    if not State.get_global(:project, key, false) do
       Code.eval_file(boot)
       State.put_global(:project, key, true)
     end
@@ -231,7 +235,12 @@ defmodule Lyn.Project do
 
     problems = List.flatten(problems)
     names = if problems == [] and Keyword.get(opts, :names, false), do: check_names(proj, units), else: []
-    %{files: length(files), problems: problems ++ names}
+    %{files: length(files), problems: config_problems(proj) ++ problems ++ names}
+  end
+
+  @doc "What is wrong in lyn.json, as problems of that file."
+  def config_problems(%__MODULE__{} = proj) do
+    for %{line: line, message: message} <- proj.problems, do: %{file: proj.config_path, line: line, column: 1, message: message}
   end
 
   defp check_names(proj, units) do

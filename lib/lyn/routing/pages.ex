@@ -164,7 +164,7 @@ defmodule Lyn.Routing.Pages do
 
   defp build_document(pages, body_html, meta, layouts) do
     title = meta.title || "Lyn App"
-    nav_mode = if pages.project.navigation == "ssr", do: "mpa", else: "spa"
+    nav_mode = if pages.project.navigation == "spa", do: "spa", else: "mpa"
     layouts_csv = Enum.map_join(layouts, ",", & &1.fqn)
     rt_ver = BrowserRuntime.version()
 
