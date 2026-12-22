@@ -517,7 +517,7 @@ defmodule Lyn.Cli.Application do
 
   defp help_text do
     """
-    Lyn Elixir (lynx v0.3.0) — Full-stack Elixir + JSX (.lynx) framework
+    Lyn Elixir (lynx v0.4.0) — Full-stack Elixir + JSX (.lynx) framework
 
     Usage:
       lynx new <dir> [--minimal|--api|--saas]    Scaffold a new Lyn Elixir project
