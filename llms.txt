@@ -1,4 +1,4 @@
-# Lyn Elixir (.lynx · v0.3.0)
+# Lyn Elixir (.lynx · v0.4.0)
 
 > Server-first web framework for Elixir 1.18+ / OTP 27+. Pages, components and server functions are written in `.lynx` files: Elixir with JSX markup. The server renders HTML; only interactive components ship JavaScript. No Hex dependencies; SQLite through a small C port. Preview: see docs/limits.md for what doesn't work.
 

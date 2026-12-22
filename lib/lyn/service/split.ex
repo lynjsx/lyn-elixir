@@ -131,7 +131,8 @@ defmodule Lyn.Service.Split do
   # the web server is the one to decide)
   defp command do
     elixir = System.find_executable("elixir") || raise(RuntimeError, "`elixir` isn't in the PATH. `--split` needs it")
-    ebin = Path.dirname(to_string(:code.which(Lyn)))
+    # (the folder of the app, not of a module: under `mix test --cover` modules are compiled in memory)
+    ebin = :lyn |> :code.lib_dir() |> to_string() |> Path.join("ebin")
     run = "Application.ensure_all_started(:lyn); Lyn.Cli.Application.main(System.argv())"
     {elixir, ["--erl", "+Bi", "-pa", ebin, "-e", run, "--"]}
   end
