@@ -9,7 +9,9 @@ defmodule Lyn.Ui.RemoteDemo do
     * only the environment variables in `@environment`: nothing from .env, no keys, no tokens;
     * no code that runs while it is compiled (macros, `unquote`, `use`, computed attributes), and no functions but those
       that compute and those that build a page: a demo that would call `System.cmd/2`, read a file, open a connection,
-      start a process, or call a module by a name it made up is refused before it runs;
+      start a process, call a module by a name it made up, or make a struct of another module is refused before it runs;
+    * on macOS, the system's sandbox as well: no network, no programs, nothing written outside its folder, and nothing
+      read but that folder, Erlang, Elixir and the system's own files;
     * a limit on its time, output and memory; the whole process group is killed when it goes over one;
     * one run at a time per demo.
 
@@ -20,7 +22,8 @@ defmodule Lyn.Ui.RemoteDemo do
 
   alias Lyn.Compiler.{CompileError, FileCompiler}
   alias Lyn.Compiler.JsxAst.{Attribute, Element, Expr}
-  alias Lyn.Runtime.PageRenderer
+  alias Lyn.Project.RealPath
+  alias Lyn.Runtime.{BrowserFunctions, PageRenderer}
 
   # Milliseconds, and bytes of output
   @limits %{time: 10_000, output: 5_000_000}
@@ -84,7 +87,7 @@ defmodule Lyn.Ui.RemoteDemo do
         :in,
         :use_stdio,
         :hide,
-        args: ["-c", script, erl() | arguments()],
+        args: ["-c", script | sandbox(dir) ++ [erl() | arguments()]],
         cd: dir,
         env: environment(dir)
       ])
@@ -164,10 +167,49 @@ defmodule Lyn.Ui.RemoteDemo do
       ["-run", inspect(__MODULE__) |> then(&"Elixir.#{&1}"), "child"]
   end
 
+  @mac_sandbox "/usr/bin/sandbox-exec"
+
+  @doc false
+  # The start of the command that puts it in macOS's sandbox; elsewhere nothing
+  def sandbox(dir, program \\ @mac_sandbox) do
+    if :os.type() == {:unix, :darwin} and File.exists?(program) do
+      # (the paths behind links: /var is /private/var, and Homebrew's folders are links)
+      own = RealPath.of(dir)
+      erlang = to_string(:code.root_dir())
+      code = for app <- [:elixir, :logger, :lyn], do: app |> :code.lib_dir() |> to_string() |> Path.join("ebin")
+      runtime = "elixir.json" |> BrowserFunctions.file!() |> Path.dirname()
+      read = Enum.uniq(for path <- [erlang, Path.dirname(erl()), runtime | code], folder <- [path, RealPath.of(path)], do: folder)
+      # `erl` is a script of the shell; it starts these programs, and they no others
+      run = for folder <- [erlang, RealPath.of(erlang)], do: "(subpath #{quoted(folder)})"
+
+      rules = """
+      (version 1)
+      (allow default)
+      (deny network*)
+      (deny process-exec*)
+      (allow process-exec* (literal "/bin/sh") (literal "/bin/bash") (literal "/usr/bin/dirname") #{Enum.join(run, " ")})
+      (deny file-write*)
+      (allow file-write* (literal "/dev/null") (literal "/dev/tty") (subpath #{quoted(own)}))
+      (deny file-read-data)
+      (allow file-read-data (literal "/") (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/dev") (subpath "/Library/Apple")
+        (subpath "/opt/homebrew/opt") (subpath "/opt/homebrew/Cellar") (subpath "/private/var/db/timezone") (literal "/private/etc/localtime") (literal "/private/var/select/sh")
+        #{Enum.map_join(read, " ", &"(subpath #{quoted(&1)})")} (subpath #{quoted(own)}))
+      (deny file-map-executable (subpath #{quoted(own)}))
+      """
+
+      [program, "-p", rules]
+    else
+      []
+    end
+  end
+
+  defp quoted(path), do: "\"" <> String.replace(path, ~r/["\\]/, "\\\\\\0") <> "\""
+
+  defp package_root, do: [System.get_env("LYN_PACKAGE_ROOT"), Path.dirname(to_string(:code.priv_dir(:lyn)))] |> Enum.find(&(is_binary(&1) and &1 != ""))
+
   @doc false
   def environment(dir) do
-    root = [System.get_env("LYN_PACKAGE_ROOT"), Path.dirname(to_string(:code.priv_dir(:lyn)))] |> Enum.find(&(is_binary(&1) and &1 != ""))
-    own = %{"HOME" => dir, "TMPDIR" => dir, "PATH" => "/usr/bin:/bin", "ERL_CRASH_DUMP_BYTES" => "0", "LYN_PACKAGE_ROOT" => root}
+    own = %{"HOME" => dir, "TMPDIR" => dir, "PATH" => "/usr/bin:/bin", "ERL_CRASH_DUMP_BYTES" => "0", "LYN_PACKAGE_ROOT" => package_root()}
     # (Erlang gives a program all its own variables, except those that are said to be unset)
     unset = for {name, _} <- System.get_env(), String.upcase(name) not in @environment, not is_map_key(own, name), do: {to_charlist(name), false}
     unset ++ for({name, value} <- own, do: {to_charlist(name), to_charlist(value)})
@@ -286,13 +328,13 @@ defmodule Lyn.Ui.RemoteDemo do
   @modules [Access, Atom, Base, Bitwise, Calendar, Calendar.ISO, Date, Date.Range, DateTime, Enum, Enumerable, Float, Inspect, Integer] ++
              [JSON, Keyword, List, List.Chars, Map, MapSet, NaiveDateTime, Range, Regex, Stream, String, String.Chars, Time, Tuple, URI, Version] ++
              [Lyn.Context, Lyn.Runtime.ComponentContext, Lyn.Runtime.Html, Lyn.Runtime.RawHtml, Lyn.Runtime.RpcError, Lyn.Ui.ZIndex] ++
-             [:base64, :binary, :calendar, :io_lib, :lists, :maps, :math, :ordsets, :queue, :rand, :re, :sets, :string, :unicode]
+             [:base64, :binary, :calendar, :lists, :maps, :math, :ordsets, :queue, :rand, :re, :sets, :string, :unicode]
 
   # The functions of other modules
   @functions %{
     Kernel => ~w(inspect get_in put_in update_in pop_in get_and_update_in struct struct! to_timeout)a,
     Kernel.Utils => ~w(raise destructure)a,
-    Exception => ~w(message)a,
+    Exception => ~w(message normalize)a,
     System => ~w(unique_integer monotonic_time system_time os_time)a,
     Lyn.Runtime.Helpers =>
       ~w(escape_html humanize is_allowed isAllowed json_decode json_encode number_format raw_html slugify sprintf validate validate!
@@ -304,6 +346,7 @@ defmodule Lyn.Ui.RemoteDemo do
     # `x.name` when x isn't a map: a function without arguments
     :elixir_erl_pass => ~w(no_parens_remote parens_map_field)a,
     :crypto => ~w(hash strong_rand_bytes)a,
+    :io_lib => ~w(format fwrite print write)a,
     :timer => ~w(hms hours minutes seconds sleep)a
   }
 
@@ -312,6 +355,10 @@ defmodule Lyn.Ui.RemoteDemo do
            floor get hd insert_element iolist_size length localtime make_ref make_tuple map_get map_size max md5 min monotonic_time now
            phash2 put raise round self setelement size split_binary system_time throw time time_offset tl trunc tuple_size unique_integer
            universaltime + - * / ++ -- == /= < > =< >= =:= =/= and or xor not div rem band bor bxor bnot bsl bsr]a
+
+  # What makes an atom of a text. With the name of any module, a map can pass for a struct of it, and then what is allowed
+  # calls that module: `Enum.to_list(%File.Stream{})` reads a file
+  @atoms ~w(to_atom to_existing_atom binary_to_atom binary_to_existing_atom list_to_atom list_to_existing_atom)a
 
   @doc false
   # Fails when a module would call something else while the page is made. Server functions that no component calls are
@@ -347,9 +394,22 @@ defmodule Lyn.Ui.RemoteDemo do
   # (a message to one of Erlang's own processes can have it start a program)
   defp calls({:op, _, :!, _, _}, _, functions, acc), do: outside({:atom, 0, :erlang}, {:atom, 0, :!}, 2, functions, acc)
   defp calls({:remote, _, m, f}, _, functions, acc), do: outside(m, f, 0, functions, acc)
+  defp calls({:atom, _, name}, _, functions, acc), do: named(name, functions, acc)
   defp calls(code, own, functions, acc) when is_tuple(code), do: calls(Tuple.to_list(code), own, functions, acc)
   defp calls([code | rest], own, functions, acc), do: calls(rest, own, functions, calls(code, own, functions, acc))
   defp calls(_, _, _, acc), do: acc
+
+  # A module's name as a value, or in a struct
+  defp named(name, functions, acc) do
+    text = Atom.to_string(name)
+
+    if String.starts_with?(text, "Elixir.") and name not in @modules and not is_map_key(@functions, name) and not String.ends_with?(text, "Error") and
+         not Enum.any?(functions, fn {{module, _, _}, _} -> module == name end) do
+      raise ArgumentError, "The demo uses #{inspect(name)}. Studio runs only demos that build a page: no files, programs, connections, processes or database"
+    end
+
+    acc
+  end
 
   defp inside(module, f, a, functions, acc) do
     if is_map_key(functions, {module, f, a}), do: [{module, f, a} | acc], else: outside({:atom, 0, :erlang}, {:atom, 0, f}, a, functions, acc)
@@ -357,6 +417,7 @@ defmodule Lyn.Ui.RemoteDemo do
 
   defp outside({:atom, _, m}, {:atom, _, f}, a, functions, acc) do
     a = with {:integer, _, n} <- a, do: n
+    if f in @atoms, do: raise(ArgumentError, "The demo calls #{Exception.format_mfa(m, f, a)}, which makes a name out of a text. Studio runs only demos whose calls it can check first")
 
     cond do
       is_map_key(functions, {m, f, a}) -> [{m, f, a} | acc]
@@ -372,7 +433,7 @@ defmodule Lyn.Ui.RemoteDemo do
   # `raise ArgumentError, ...`
   defp error?(module, f), do: f in [:exception, :message] and String.starts_with?(to_string(module), "Elixir.") and String.ends_with?(to_string(module), "Error")
 
-  @refused_conversions ~w(binary_to_term list_to_pid list_to_port list_to_ref)a
+  @refused_conversions ~w(binary_to_term list_to_pid list_to_port list_to_ref list_to_fun binary_to_fun fun_to_list)a
   defp harmless?(f) do
     name = to_string(f)
     f in @bifs or String.starts_with?(name, "is_") or (String.contains?(name, "_to_") and f not in @refused_conversions)

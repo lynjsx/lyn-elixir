@@ -54,9 +54,12 @@ defmodule Lyn.Routing.Pages do
     end
   end
 
-  @doc "H-09: Collapses repeated slashes, trims trailing slash, and encodes backslashes."
+  @doc """
+  H-09: Collapses repeated slashes, trims trailing slash, and encodes backslashes, spaces and control characters: a browser
+  leaves tabs and line ends out of an address, so `/<tab>/evil.test` in a redirect would be `//evil.test` to it.
+  """
   def canonical_path(path) when is_binary(path) do
-    escaped = String.replace(path, "\\", "%5C")
+    escaped = Regex.replace(~r/[\x00-\x20\x7f\\]/, path, fn <<byte>> -> "%" <> Base.encode16(<<byte>>) end)
     collapsed = Regex.replace(~r/\/{2,}/, escaped, "/")
     trimmed = String.trim_trailing(collapsed, "/")
     if trimmed == "", do: "/", else: trimmed

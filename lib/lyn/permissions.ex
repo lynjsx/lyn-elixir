@@ -452,7 +452,7 @@ defmodule Lyn.Permissions do
 
   def set_role_permissions(role_id, perms) when is_list(perms) do
     ensure_tables()
-    once(fn -> replace(@table_role_permissions, "role_id", role_id, "permission_key", permission_list(perms)) end)
+    once(fn -> replace(@table_role_permissions, "role_id", existing!(@table_roles, "Role", role_id), "permission_key", permission_list(perms)) end)
     clear_cache()
     :ok
   end
@@ -514,7 +514,7 @@ defmodule Lyn.Permissions do
         now = utc_now()
         row = %{"slug" => slug, "name" => name, "description" => text(opts[:description], ""), "created_at" => now, "updated_at" => now}
         id = Db.table(@table_groups) |> Query.insert_get_id(row) |> String.to_integer()
-        replace(@table_group_roles, "group_id", id, "role_id", Enum.uniq(opts[:role_ids] || []))
+        replace(@table_group_roles, "group_id", id, "role_id", role_list!(opts[:role_ids] || []))
         replace(@table_group_members, "group_id", id, "user_id", member_list(opts[:member_ids] || []))
         id
       end)
@@ -529,7 +529,7 @@ defmodule Lyn.Permissions do
 
     once(fn ->
       update_named!(@table_groups, "User group", id, opts)
-      if Keyword.has_key?(opts, :role_ids), do: replace(@table_group_roles, "group_id", id, "role_id", Enum.uniq(opts[:role_ids]))
+      if Keyword.has_key?(opts, :role_ids), do: replace(@table_group_roles, "group_id", id, "role_id", role_list!(opts[:role_ids]))
       if Keyword.has_key?(opts, :member_ids), do: replace(@table_group_members, "group_id", id, "user_id", member_list(opts[:member_ids]))
     end)
 
@@ -543,7 +543,7 @@ defmodule Lyn.Permissions do
 
   def set_group_roles(group_id, role_ids) when is_list(role_ids) do
     ensure_tables()
-    once(fn -> replace(@table_group_roles, "group_id", group_id, "role_id", Enum.uniq(role_ids)) end)
+    once(fn -> replace(@table_group_roles, "group_id", existing!(@table_groups, "User group", group_id), "role_id", role_list!(role_ids)) end)
     clear_cache()
     :ok
   end
@@ -554,7 +554,7 @@ defmodule Lyn.Permissions do
 
   def set_group_members(group_id, member_ids) when is_list(member_ids) do
     ensure_tables()
-    once(fn -> replace(@table_group_members, "group_id", group_id, "user_id", member_list(member_ids)) end)
+    once(fn -> replace(@table_group_members, "group_id", existing!(@table_groups, "User group", group_id), "user_id", member_list(member_ids)) end)
     clear_cache()
     :ok
   end
@@ -660,6 +660,14 @@ defmodule Lyn.Permissions do
     ensure_tables()
 
     once(fn ->
+      # (one that isn't there would be given to whatever gets its number later)
+      pair =
+        Map.new(pair, fn
+          {"role_id", id} -> {"role_id", existing!(@table_roles, "Role", id)}
+          {"group_id", id} -> {"group_id", existing!(@table_groups, "User group", id)}
+          other -> other
+        end)
+
       query = Enum.reduce(pair, Db.table(table), fn {column, value}, query -> Query.where(query, column, value) end)
       if not Query.exists?(query), do: Db.table(table) |> Query.insert(pair)
     end)
@@ -676,13 +684,23 @@ defmodule Lyn.Permissions do
   defp pairs(table, key, value), do: Db.table(table) |> Query.order_by("id", "ASC") |> Query.get() |> Enum.group_by(& &1[key], & &1[value])
 
   defp update_named!(table, what, id, opts) do
-    if is_nil(Db.table(table) |> Query.find(id)), do: raise(ArgumentError, "#{what} ##{id} not found.")
+    existing!(table, what, id)
     changes = %{"updated_at" => utc_now()}
     changes = if Keyword.has_key?(opts, :name), do: Map.put(changes, "name", required_name(opts[:name], what)), else: changes
     changes = if text(opts[:slug], "") != "", do: Map.put(changes, "slug", free_slug!(table, what, opts[:slug], id)), else: changes
     changes = if Keyword.has_key?(opts, :description), do: Map.put(changes, "description", text(opts[:description], "")), else: changes
     Db.table(table) |> Query.where("id", id) |> Query.update(changes)
   end
+
+  # The id as the database has it
+  defp existing!(table, what, id) do
+    case Db.table(table) |> Query.find(id) do
+      nil -> raise ArgumentError, "#{what} ##{id} not found."
+      row -> row["id"]
+    end
+  end
+
+  defp role_list!(ids), do: ids |> Enum.map(&existing!(@table_roles, "Role", &1)) |> Enum.uniq()
 
   defp required_name(name, what) do
     case text(name, "") do
