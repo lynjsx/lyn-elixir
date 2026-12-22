@@ -6,86 +6,49 @@ defmodule Lyn.DocsTest do
   """
   use ExUnit.Case, async: false
 
-  alias Lyn.Compiler.{FileCompiler, JsxParser}
+  alias Lyn.Test.LynxCode
 
   @root Path.expand("..", __DIR__)
   @guides Path.wildcard(Path.join(@root, "docs/*.md")) ++ [Path.join(@root, "README.md")]
-
-  # The names a .lynx file can use without an alias, and those the guides alias in plain Elixir files
-  @aliases %{
-    "App" => Lyn.Http.App,
-    "Admin" => Lyn.Admin,
-    "AppTester" => Lyn.Testing.AppTester,
-    "Auth" => Lyn.Auth,
-    "Cache" => Lyn.Cache,
-    "Config" => Lyn.Config.Config,
-    "Context" => Lyn.Context,
-    "Cors" => Lyn.Http.Cors,
-    "Db" => Lyn.Db,
-    "Env" => Lyn.Config.Env,
-    "Html" => Lyn.Runtime.Html,
-    "Islands" => Lyn.Integration.Islands,
-    "Job" => Lyn.Queue.Job,
-    "Live" => Lyn.Live,
-    "LocalDisk" => Lyn.Storage.LocalDisk,
-    "Mailer" => Lyn.Mail.Mailer,
-    "Mesh" => Lyn.Service.Mesh,
-    "Message" => Lyn.Mail.Message,
-    "Migrator" => Lyn.Db.Migrator,
-    "Model" => Lyn.Db.Model,
-    "ModelQuery" => Lyn.Db.ModelQuery,
-    "OAuth" => Lyn.Auth.OAuth,
-    "Outbound" => Lyn.Http.Outbound,
-    "Page" => Lyn.Page,
-    "Permissions" => Lyn.Permissions,
-    "Query" => Lyn.Db.Query,
-    "Queue" => Lyn.Queue,
-    "RateLimiter" => Lyn.Auth.RateLimiter,
-    "Relation" => Lyn.Db.Relation,
-    "Request" => Lyn.Http.Request,
-    "Response" => Lyn.Http.Response,
-    "RpcError" => Lyn.Runtime.RpcError,
-    "S3Disk" => Lyn.Storage.S3Disk,
-    "Schedule" => Lyn.Schedule,
-    "Schema" => Lyn.Db.Schema,
-    "SecurityHeaders" => Lyn.Http.SecurityHeaders,
-    "Server" => Lyn.Http.Server,
-    "ServiceAuth" => Lyn.Service.ServiceAuth,
-    "Session" => Lyn.Auth.Session,
-    "Storage" => Lyn.Storage,
-    "Table" => Lyn.Db.Table,
-    "Task" => Lyn.Schedule.Task,
-    "TestResponse" => Lyn.Testing.TestResponse,
-    "UploadedFile" => Lyn.Http.UploadedFile,
-    "Validator" => Lyn.Validation.Validator,
-    "ZIndex" => Lyn.Ui.ZIndex
-  }
 
   for path <- @guides do
     @path path
     test "the Elixir code in #{Path.relative_to(path, @root)} works" do
       for {code, line} <- blocks(@path, "elixir") do
         where = "#{Path.relative_to(@path, @root)}:#{line}"
-        quoted = if lynx_file?(code), do: compile_lynx!(code, where), else: parse_snippet!(code, where)
-        assert unknown_calls(quoted) == [], "#{where} calls functions that don't exist: #{inspect(unknown_calls(quoted))}"
+        LynxCode.check!(code, where)
       end
     end
   end
 
-  test "the Elixir examples on the admin console's own Docs tab work" do
-    page = File.read!(Path.join(@root, "priv/admin_main.html"))
-    blocks = Regex.scan(~r/docCodeBlock\(`(.*?)`\)/s, page, capture: :all_but_first) |> List.flatten()
-    assert length(blocks) > 12
+  test "the examples on the Admin Console's Docs tab and in the Studio's texts work" do
+    sections = Lyn.Dev.PortInfo.admin_docs()["sections"]
+    examples = for %{"id" => id, "html" => html} <- sections, [code] <- Regex.scan(~r/<pre>(.*?)<\/pre>/s, html, capture: :all_but_first), do: {"admin docs, #{id}", LynxCode.unescape(code)}
+    assert length(examples) > 12
+    for {{where, code}, i} <- Enum.with_index(examples, 1), do: LynxCode.check!(code, "#{where}, example #{i}")
 
-    for {block, i} <- Enum.with_index(blocks, 1) do
-      # As JavaScript reads the template: a backslash is written twice
-      code = String.replace(block, "\\\\", "\\")
-      where = "priv/admin_main.html, example #{i}"
-      quoted = if lynx_file?(code), do: compile_lynx!(code, where), else: parse_snippet!(code, where)
-      assert unknown_calls(quoted) == [], "#{where} calls functions that don't exist: #{inspect(unknown_calls(quoted))}"
+    for section <- sections, word <- ["Admin::", "Auth::", "$app", "#[", "PHP ", "@admin(", "-&gt; {"] do
+      refute section["html"] =~ word, "PHP in the admin docs, #{section["id"]}: #{word}"
     end
 
-    for word <- ["Admin::", "Auth::", "$app", "#[", "PHP ", "@admin("], do: refute(page =~ word, "PHP on the console's page: #{word}")
+    text = Lyn.Dev.PortInfo.admin_text()
+    LynxCode.check!(text["emptyCode"], "the empty console's example")
+    tab = %{"{nameJson}" => ~s("My \\"Tab\\""), "{name}" => "My Tab", "{iconJson}" => ~s("users"), "{descriptionJson}" => ~s(""), "{order}" => "1", "{nextOrder}" => "2", "{slug}" => "my-tab", "{slugIdent}" => "my_tab"}
+    [boot, lynx] = String.split(Enum.reduce(tab, text["groupSnippet"], fn {name, value}, code -> String.replace(code, name, value) end), "\n\n", parts: 2)
+    LynxCode.check!(boot, "a tab's example for the boot file")
+    LynxCode.check!(lynx, "a tab's example for a .lynx file")
+
+    # The code in the texts: a call, or the beginning of a declaration
+    for {key, html} <- Map.merge(Lyn.Dev.PortInfo.studio_text(), text), key not in ["emptyCode", "groupSnippet", "bundlePlaceholder"],
+        [code] <- Regex.scan(~r/<code>([^<]+)<\/code>/, html, capture: :all_but_first),
+        code = LynxCode.unescape(code),
+        String.contains?(code, "(") do
+      LynxCode.check!(String.replace(code, "...", "[]"), "text #{key}")
+    end
+  end
+
+  test "the middlewares that the Studio offers can be added as it shows them" do
+    for %{"name" => name, "usage" => code} <- Lyn.Dev.Studio.middleware_samples(), do: LynxCode.check!(code, "middleware #{name}")
   end
 
   test "the JSON in the guides parses" do
@@ -108,109 +71,6 @@ defmodule Lyn.DocsTest do
       end
     end
   end
-
-  # A block that declares functions at the left margin is a whole .lynx file, unless they belong in a Plug or an OTP
-  # application
-  defp lynx_file?(code) do
-    Regex.match?(~r/^(def|defp|defcomponent) /m, code) and not Regex.match?(~r/\b(conn|Supervisor|deps)\b/, code)
-  end
-
-  defp compile_lynx!(code, where) do
-    name = "DocsBlock" <> Integer.to_string(:erlang.phash2({where, code}))
-    unit = FileCompiler.compile_source(code, file: "#{where}.lynx", namespace: "Lyn.DocsTest.#{name}")
-
-    {result, diagnostics} =
-      Code.with_diagnostics(fn ->
-        try do
-          {:ok, Code.compile_string(unit.elixir_code, where)}
-        rescue
-          e -> {:error, Exception.message(e)}
-        end
-      end)
-
-    errors = for %{severity: :error, message: m} <- diagnostics, do: m
-    assert match?({:ok, _}, result), "#{where} doesn't compile: #{inspect(errors)}"
-    {:ok, modules} = result
-
-    for {mod, _} <- modules do
-      :code.purge(mod)
-      :code.delete(mod)
-    end
-
-    assert_js!(unit.js_code, where)
-    Code.string_to_quoted!(unit.elixir_code)
-  end
-
-  defp assert_js!("", _where), do: :ok
-
-  defp assert_js!(js, where) do
-    if node = System.find_executable("node") do
-      tmp = Path.join(System.tmp_dir!(), "lyn-docs-#{System.unique_integer([:positive])}.js")
-      File.write!(tmp, js)
-      script = "try { new Function(require('fs').readFileSync(process.argv[1], 'utf8')) } catch (e) { console.log(e.message) }"
-      {out, _} = System.cmd(node, ["-e", script, tmp])
-      File.rm!(tmp)
-      assert out == "", "#{where} makes JavaScript that doesn't parse: #{out}"
-    end
-
-    # What the browser has no version of compiles to a lookup that fails when it runs
-    assert Regex.scan(~r/__pe\.fn\["[^"]+"\]\(/, js) == [], "#{where} uses something the browser doesn't have"
-  end
-
-  defp parse_snippet!(code, where) do
-    {template, nodes} = JsxParser.extract(code, where)
-    quoted = Code.string_to_quoted!(template, file: where)
-    [quoted | for({_, node} <- nodes, expr <- expressions(node), do: Code.string_to_quoted!(expr, file: where))]
-  end
-
-  defp expressions(%{attributes: attrs, children: children}) do
-    for(%{value: %{code: code}} <- attrs, do: Lyn.Compiler.ClientEmitter.preprocess_js_arrows(code)) ++
-      Enum.flat_map(children, fn
-        %{attributes: _} = element -> expressions(element)
-        %{code: code} -> [code]
-        _text -> []
-      end)
-  end
-
-  defp unknown_calls(quoted) do
-    quoted = Macro.prewalk(quoted, &unpipe/1)
-
-    {_, found} =
-      Macro.prewalk(quoted, [], fn
-        {{:., _, [{:__aliases__, _, parts}, fun]}, _, args} = node, acc when is_atom(fun) and is_list(args) ->
-          {node, if(exists?(parts, fun, length(args)), do: acc, else: ["#{Enum.join(parts, ".")}.#{fun}/#{length(args)}" | acc])}
-
-        node, acc ->
-          {node, acc}
-      end)
-
-    Enum.uniq(found)
-  end
-
-  defp unpipe({:|>, _, [left, {fun, meta, args}]}) when is_list(args), do: {fun, meta, [unpipe(left) | args]}
-  # `&Mod.fun/2` is a call with two arguments
-  defp unpipe({:&, _, [{:/, _, [{{:., _, _} = dot, meta, []}, arity]}]}) when is_integer(arity) do
-    {dot, meta, List.duplicate(nil, arity)}
-  end
-
-  defp unpipe(node), do: node
-
-  # Only Lyn's own modules are checked: a guide may call its example's modules, Plug or Elixir's library
-  defp exists?([first | _] = parts, fun, arity) when is_atom(first) do
-    name = Enum.map_join(parts, ".", &Atom.to_string/1)
-
-    mod =
-      cond do
-        Map.has_key?(@aliases, name) -> @aliases[name]
-        first == :Lyn -> Module.concat(parts)
-        true -> nil
-      end
-
-    is_nil(mod) or fun in [:{}, :__struct__] or (Code.ensure_loaded?(mod) and function_exported?(mod, fun, arity)) or
-      (mod == Lyn.Schedule.Task and function_exported?(Task, fun, arity))
-  end
-
-  defp exists?(_, _, _), do: true
 
   defp blocks(path, lang) do
     path

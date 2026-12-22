@@ -35,10 +35,11 @@ defmodule Lyn.Admin.Discovery do
     end
   end
 
-  # A function that no page calls isn't open to RPC: the console runs it itself, as it does what is marked @admin
+  # What is marked @admin is run by the console itself. Any other function only counts when it is open to RPC, so when a
+  # page calls it: a helper that happens to be named `admin_something` never becomes a button
   defp functions(project, opts) do
-    for meta <- ServerRegistry.all(), meta.route == nil, {options, discovery} <- [chosen(meta, nil, "POST", opts)] do
-      kind = if is_map(meta.admin) or not ServerRegistry.callable?(meta), do: "admin_rpc", else: "rpc"
+    for meta <- ServerRegistry.all(), meta.route == nil, is_map(meta.admin) or ServerRegistry.callable?(meta), {options, discovery} <- [chosen(meta, nil, "POST", opts)] do
+      kind = if is_map(meta.admin), do: "admin_rpc", else: "rpc"
       {item(project, "#{kind}:#{meta.fqn}", kind, meta, options, discovery, "POST", nil), {:function, meta}}
     end
   end
@@ -120,6 +121,7 @@ defmodule Lyn.Admin.Discovery do
   defp item(project, id, kind, meta, options, discovery, method, path) do
     type = options[:type] || type_of(meta, path, method)
     params = params(meta, options[:fields], path, method)
+    options = if blank?(options[:group]), do: Map.put(options, :group, group_of(meta, path)), else: options
     options = options |> Map.put_new(:danger, meta.name =~ ~r/delete|purge|reset|drop/i) |> Map.put_new(:ability, meta.auth && meta.auth.ability)
     options = if blank?(options[:description]), do: Map.put(options, :description, comment_above(meta)), else: options
     source = "#{Project.display(project, to_string(meta.file))}:#{meta.line}"

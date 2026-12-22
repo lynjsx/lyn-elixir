@@ -55,8 +55,9 @@ defmodule Lyn.DevServerTest do
       assert app |> AppTester.new() |> AppTester.post_multipart("/api/files", %{}, %{"file" => file}) |> TestResponse.status() == 400
 
       [second, first] = Profiler.entries(app.profiler)
-      assert first["params"]["files"] == [%{"field" => "file", "name" => "cat.png", "size" => byte_size(@png), "type" => "image/png"}]
-      assert second["params"]["files"] == first["params"]["files"]
+      # (the page of the Studio shows what is in "body")
+      assert first["params"]["body"]["file"] == ["cat.png (image/png, #{byte_size(@png)} bytes)"]
+      assert second["params"]["body"] == %{"file" => first["params"]["body"]["file"]}
       assert first["params"]["body"]["title"] == "Cat"
       refute inspect(first) =~ "hunter2"
       assert Enum.any?(first["queries"], &(&1["bindings"] == ["(#{byte_size(@png)} bytes)"]))

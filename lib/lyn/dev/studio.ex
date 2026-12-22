@@ -321,7 +321,7 @@ defmodule Lyn.Dev.Studio do
 
     %{
       "global" => if(studio.middlewares, do: studio.middlewares.(), else: []),
-      "builtin" => builtin(),
+      "builtin" => middleware_samples(),
       "routes" =>
         Enum.map(routes.pages, &row.("page", "GET", &1.path, &1.component)) ++
           Enum.map(routes.endpoints, &row.("endpoint", &1.method, &1.path, &1.function)) ++
@@ -711,7 +711,8 @@ defmodule Lyn.Dev.Studio do
     }
   end
 
-  defp builtin do
+  @doc "The framework's own middlewares and attributes, with the code that adds each."
+  def middleware_samples do
     for {name, usage, description} <- [
           {"Lyn.Http.SecurityHeaders", ~s|App.use_middleware(app, Lyn.Http.SecurityHeaders.new(%{"Content-Security-Policy" => "default-src 'self'"}))|,
            "Adds X-Content-Type-Options, X-Frame-Options, Referrer-Policy, Permissions-Policy, a baseline CSP, and HSTS over HTTPS. On by default; add it yourself to change what it sends"},
