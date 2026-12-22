@@ -197,10 +197,11 @@ defmodule Lyn.Ui.UiKit do
   def write_new(path, contents, overwrite) do
     if match?({:ok, _}, File.read_link(path)), do: raise(ArgumentError, "#{path} is a symbolic link; not writing through it")
 
-    with :ok <- File.mkdir_p(Path.dirname(path)),
+    with {:folder, :ok} <- {:folder, File.mkdir_p(Path.dirname(path))},
          :ok <- File.write(path, contents, if(overwrite, do: [], else: [:exclusive])) do
       :ok
     else
+      {:folder, {:error, reason}} -> raise ArgumentError, "Cannot write #{path}: its folder can't be made (#{:file.format_error(reason)})"
       {:error, :eexist} -> raise ArgumentError, "#{path} already exists (pass force to overwrite)"
       {:error, reason} -> raise ArgumentError, "Cannot write #{path}: #{:file.format_error(reason)}"
     end

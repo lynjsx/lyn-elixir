@@ -5,7 +5,6 @@ defmodule Lyn.RemoteDemoTest do
   """
   use ExUnit.Case, async: false
 
-  alias Lyn.Project.RealPath
   alias Lyn.Ui.RemoteDemo
 
   @badge """
@@ -127,7 +126,7 @@ defmodule Lyn.RemoteDemoTest do
         {:ok, port} = :inet.port(listener)
 
         [program | start] = RemoteDemo.sandbox(dir)
-        run = fn script -> System.cmd(program, start ++ ["/bin/sh", "-c", script], stderr_to_stdout: true, env: [{"OUT", outside}, {"DIR", RealPath.of(dir)}]) end
+        run = fn script -> System.cmd(program, start ++ ["/bin/sh", "-c", script], stderr_to_stdout: true, env: [{"OUT", outside}, {"DIR", Lyn.Project.RealPath.of(dir)}]) end
 
         assert {"hello\n", 0} = run.(~S(echo hello > "$DIR/a"; while read l; do echo "$l"; done < "$DIR/a"))
         assert {text, status} = run.(~S(while read l || [ -n "$l" ]; do echo "$l"; done < "$OUT"))

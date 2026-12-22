@@ -132,16 +132,19 @@ defmodule Lyn.Http.Outbound do
 
   defp header_map(headers), do: Map.new(headers, fn {k, v} -> {String.downcase(to_string(k)), to_string(v)} end)
 
-  # The answer comes in parts, so that a large or slow one can be given up
+  # The answer comes in parts, so that a large or slow one can be given up. In a process of its own: a part may still come
+  # after that, and would be taken for something else by whoever asked
   defp request_limited(method, req, http_opts, max, timeout_ms) do
     until = System.monotonic_time(:millisecond) + timeout_ms
 
-    with {:ok, ref} <- :httpc.request(method, req, http_opts, sync: false, stream: :self, body_format: :binary) do
-      result = receive_parts(ref, max, until, [], 0)
-      if match?({:error, _}, result), do: :httpc.cancel_request(ref)
-      drop_parts(ref)
-      result
-    end
+    Task.async(fn ->
+      with {:ok, ref} <- :httpc.request(method, req, http_opts, sync: false, stream: :self, body_format: :binary) do
+        result = receive_parts(ref, max, until, [], 0)
+        if match?({:error, _}, result), do: :httpc.cancel_request(ref)
+        result
+      end
+    end)
+    |> Task.await(:infinity)
   end
 
   defp receive_parts(ref, max, until, parts, size) do
@@ -155,14 +158,6 @@ defmodule Lyn.Http.Outbound do
       {:http, {^ref, {{_, _, _}, _, body} = answer}} -> if byte_size(body) > max, do: {:error, :too_large}, else: {:ok, answer}
     after
       max(0, until - System.monotonic_time(:millisecond)) -> {:error, :timeout}
-    end
-  end
-
-  defp drop_parts(ref) do
-    receive do
-      {:http, reply} when elem(reply, 0) == ref -> drop_parts(ref)
-    after
-      0 -> :ok
     end
   end
 
