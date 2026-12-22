@@ -835,7 +835,7 @@ defmodule Lyn.Compiler.ClientEmitter do
     case target do
       {:__aliases__, _, mod_parts} ->
         mod_name = Enum.map_join(mod_parts, ".", &Atom.to_string/1)
-        emit_module_call(mod_name, attr_s, args || [], env)
+        emit_module_call(mod_name, attr_s, args || [], Map.put(env, :line, meta[:line]))
 
       _ ->
         # Property access vs method call on JS object or map
@@ -869,7 +869,7 @@ defmodule Lyn.Compiler.ClientEmitter do
   end
 
   # Local / Special / Server Function calls
-  def emit_ast({fn_atom, _, args}, env) when is_atom(fn_atom) and is_list(args) do
+  def emit_ast({fn_atom, meta, args}, env) when is_atom(fn_atom) and is_list(args) do
     fname = Atom.to_string(fn_atom)
 
     cond do
@@ -904,12 +904,13 @@ defmodule Lyn.Compiler.ClientEmitter do
       Map.has_key?(env.server_fns, fname) ->
         fqn = Map.fetch!(env.server_fns, fname)
         a_js = Enum.map_join(args, ", ", &emit_ast(&1, env))
+        env = Map.put(env, :line, meta[:line])
 
         if env.mode == :handler do
           Process.put(:lyn_ce_async, true)
-          "(await window.__lyn.callServer(#{server_call(fqn, args)}, [#{a_js}]))"
+          "(await window.__lyn.callServer(#{server_call(fqn, args, env)}, [#{a_js}]))"
         else
-          "window.__lyn.serverValue(#{server_call(fqn, args)}, [#{a_js}], #{JSON.encode!(fqn)})"
+          "window.__lyn.serverValue(#{server_call(fqn, args, env)}, [#{a_js}], #{JSON.encode!(fqn)})"
         end
 
       MapSet.member?(@js_globals, fname) ->
@@ -1089,9 +1090,9 @@ defmodule Lyn.Compiler.ClientEmitter do
 
       if env.mode == :handler do
         Process.put(:lyn_ce_async, true)
-        "(await window.__lyn.callServer(#{server_call(fqn, args)}, [#{a_js}]))"
+        "(await window.__lyn.callServer(#{server_call(fqn, args, env)}, [#{a_js}]))"
       else
-        "window.__lyn.serverValue(#{server_call(fqn, args)}, [#{a_js}], #{JSON.encode!(fqn)})"
+        "window.__lyn.serverValue(#{server_call(fqn, args, env)}, [#{a_js}], #{JSON.encode!(fqn)})"
       end
     end
   end
@@ -1118,9 +1119,10 @@ defmodule Lyn.Compiler.ClientEmitter do
 
   defp async_fn?(js), do: String.starts_with?(js, "(async (")
 
-  # Which server functions the code calls, and with how many arguments: those are open to RPC (see ServerRegistry)
-  defp server_call(fqn, args) do
-    Process.put(:lyn_ce_calls, [{fqn, length(args)} | Process.get(:lyn_ce_calls, [])])
+  # Which server functions the code calls, with how many arguments and on which line: those are open to RPC (see
+  # ServerRegistry)
+  defp server_call(fqn, args, env) do
+    Process.put(:lyn_ce_calls, [{fqn, length(args), env[:line]} | Process.get(:lyn_ce_calls, [])])
     JSON.encode!(fqn)
   end
 

@@ -279,7 +279,7 @@ defmodule Lyn.Dev.Studio do
             "function" => function.fqn,
             "path" => Project.display(studio.project, function.file),
             "line" => function.line,
-            "callers" => ServerRegistry.callers(function),
+            "callers" => callers(function, studio.project),
             "signature" => signature(function),
             "params" => function |> params() |> Enum.map(&Map.delete(&1, "nullable")),
             "attributes" => Attributes.describe(function)
@@ -693,6 +693,13 @@ defmodule Lyn.Dev.Studio do
   end
 
   defp type(param), do: to_string(param.type || "any")
+
+  # As "ui/pages/index.lynx:12"
+  defp callers(function, project) do
+    for {file, line} <- ServerRegistry.callers(function) |> Enum.sort() do
+      if line, do: "#{Project.display(project, file)}:#{line}", else: Project.display(project, file)
+    end
+  end
 
   defp signature(function) do
     params = for param <- function.params || [], do: param.name <> if(param.type, do: " :: #{param.type}", else: "") <> if(param.optional, do: " \\\\ #{inspect(param.default)}", else: "")

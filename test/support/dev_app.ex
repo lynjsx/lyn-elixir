@@ -50,7 +50,7 @@ defmodule Lyn.Test.DevApp do
   end
 
   @doc "An app with hot reloading, as `lynx serve` makes it."
-  def hot(dir, opts \\ []), do: dir |> Project.from_dir() |> App.new(opts) |> App.hot()
+  def hot(dir, opts \\ []), do: dir |> Project.from_dir() |> App.new(opts) |> Lyn.Production.middleware() |> App.hot()
 
   @doc "Serves the app at a free port, and gives its address."
   def serve(app) do

@@ -655,7 +655,8 @@ defmodule Lyn.Compiler.FileCompiler do
       Enum.map(body.lives, fn %{var: var, args: args} ->
         init_ast = List.last(args)
         {rpc_fqn, rpc_args} = detect_live_rpc(init_ast, server_fn_map, module_aliases)
-        %{var: var, channel_ast: if(length(args) == 2, do: hd(args)), init_ast: init_ast, rpc_fqn: rpc_fqn, rpc_args: rpc_args}
+        channel = if length(args) == 2, do: hd(args)
+        %{var: var, channel_ast: channel, init_ast: init_ast, rpc_fqn: rpc_fqn, rpc_args: rpc_args, line: line_of(init_ast)}
       end)
 
     analysis = %{lives: lives, calls: body.calls, scope: scope}
@@ -832,7 +833,7 @@ defmodule Lyn.Compiler.FileCompiler do
       line: decl.line
     }
 
-    live_calls = for %{rpc_fqn: fqn, rpc_args: args} when is_binary(fqn) <- lives, do: {fqn, length(args)}
+    live_calls = for %{rpc_fqn: fqn, rpc_args: args} = live when is_binary(fqn) <- lives, do: {fqn, length(args), live.line}
     %{kind: :component, elixir_fn: elixir_fn, js: js_code, debug_js: debug_js, live_calls: live_calls, meta: meta}
   end
 
@@ -1349,6 +1350,9 @@ defmodule Lyn.Compiler.FileCompiler do
     "(if Lyn.Permissions.allowed?(#{pcode}), do: #{code}, else: Lyn.Runtime.RawHtml.new(\"\"))"
   end
 
+  defp line_of({_, meta, _}) when is_list(meta), do: meta[:line]
+  defp line_of(_), do: nil
+
   # The server functions the emitted JavaScript calls, and those live() reads again. Only these are open to RPC, so they
   # are read from the code itself. (In a string of the code, the quote after the parenthesis is escaped.)
   defp browser_calls(js_code, components) do
@@ -1357,7 +1361,7 @@ defmodule Lyn.Compiler.FileCompiler do
       |> Regex.scan(js_code)
       |> MapSet.new(fn [_, name] -> JSON.decode!(name) end)
 
-    called = Enum.filter(ClientEmitter.server_calls(), fn {name, _} -> name in in_code end)
+    called = Enum.filter(ClientEmitter.server_calls(), fn {name, _, _} -> name in in_code end)
     (called ++ Enum.flat_map(components, & &1.live_calls)) |> Enum.uniq() |> Enum.sort()
   end
 

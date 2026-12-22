@@ -97,26 +97,32 @@ defmodule Lyn.Runtime.ServerRegistry do
   end
 
   @doc """
-  Says which server functions the browser code of a compiled file calls: `[{name, number of arguments}]`. It replaces
-  what the same file said before, so a function that lost its last caller is closed again.
+  Says which server functions the browser code of a compiled file calls: `[{name, number of arguments, line}]` (the line
+  may be left out). It replaces what the same file said before, so a function that lost its last caller is closed again.
   """
   def register_calls(module, file, calls) when is_atom(module) and is_list(calls) do
     State.put_global(@calls, module, %{file: file, on_disk: File.regular?(file), calls: calls})
     :ok
   end
 
-  @doc "The files whose browser code calls a function."
+  @doc "Where browser code calls a function: `[{file, line or nil}]`, in order."
   def callers(entry) do
     names = names_of(entry)
     params = Map.get(entry, :params) || []
     given = Enum.count(params, &(not Map.get(&1, :optional, false)))..length(params)
 
     for {_, %{calls: calls} = from} <- State.list_global(@calls),
-        Enum.any?(calls, fn {name, n} -> name in names and n in given end),
+        lines = for(call <- calls, elem(call, 0) in names, elem(call, 1) in given, do: line_of(call)),
+        lines != [],
         # (a file that is gone calls nothing)
         not from.on_disk or File.regular?(from.file),
-        do: from.file
+        line <- lines,
+        uniq: true,
+        do: {from.file, line}
   end
+
+  defp line_of({_, _, line}), do: line
+  defp line_of({_, _}), do: nil
 
   # The names browser code has for a function: by its folder, and by its module where that is aliased
   defp names_of(entry) do
