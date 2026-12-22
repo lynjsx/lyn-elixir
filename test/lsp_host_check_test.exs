@@ -184,8 +184,10 @@ defmodule Lyn.LspHostCheckTest do
     uri = "file://" <> page
     undefined = String.replace(@page, "greet(name)", "greet(nosuchvar)")
 
-    # a newer text comes while the first one is checked: only the newer one's findings come
-    HostCheck.changed(checker, uri, undefined, [])
+    # a newer text comes while the first one is checked: only the newer one's findings come. (A long text, so that its
+    # check is still running when the next one comes)
+    long = String.replace(undefined, "    text =", String.duplicate("    _ = 1\n", 20_000) <> "    text =")
+    HostCheck.changed(checker, uri, long, [])
     wait_until(fn -> :sys.get_state(checker).running != nil end)
     HostCheck.changed(checker, uri, String.replace(@page, "greet(name)", "greet(other)"), [])
     HostCheck.flush(checker)
@@ -205,7 +207,7 @@ defmodule Lyn.LspHostCheckTest do
     refute_received {:out, _}
 
     # closed while it is checked, and while it waits for its check: cleared, and nothing after
-    HostCheck.changed(checker, uri, @page, [])
+    HostCheck.changed(checker, uri, String.replace(long, "nosuchvar", "name"), [])
     wait_until(fn -> :sys.get_state(checker).running != nil end)
     HostCheck.closed(checker, uri)
     HostCheck.changed(checker, "file:///nowhere/other.lynx", "def X() do\n  <p>x</p>\nend\n", [], 10_000)
@@ -239,6 +241,26 @@ defmodule Lyn.LspHostCheckTest do
     close = %{"method" => "textDocument/didClose", "params" => %{"textDocument" => %{"uri" => uri}}}
     assert {[%{"params" => %{"uri" => ^uri, "diagnostics" => []}}], state} = Server.handle_message(close, state)
     assert state.docs == %{}
+  end
+
+  test "hover, definitions, methods it doesn't know, and frames it can't read" do
+    state = %{docs: %{}, shutdown: false, exit: false}
+    uri = "untitled:Untitled-1"
+    text = "def shout(s) do\n  s\nend\n\ndef Card() do\n  t = shout(\"x\")\n  <p>{t}</p>\nend\n"
+    assert {[], state} = Server.handle_message(%{"method" => "initialized"}, state)
+    assert {[_], state} = Server.handle_message(%{"method" => "textDocument/didOpen", "params" => %{"textDocument" => %{"uri" => uri, "text" => text}}}, state)
+    ask = fn method, params -> Server.handle_message(%{"id" => 7, "method" => method, "params" => Map.put(params, "textDocument", %{"uri" => uri})}, state) end
+    assert {[%{"result" => nil}], _} = ask.("textDocument/hover", %{})
+    assert {[%{"result" => %{"range" => %{"start" => %{"line" => 0}}}}], _} = ask.("textDocument/definition", %{"position" => %{"line" => 5, "character" => 7}})
+    assert {[%{"result" => nil}], _} = ask.("textDocument/definition", %{"position" => %{"line" => 3, "character" => 0}})
+    assert {[%{"error" => %{"code" => -32601}}], _} = ask.("textDocument/rename", %{})
+    assert {[], _} = Server.handle_message(%{"method" => "$/cancelRequest"}, state)
+    assert Lyn.Lsp.Analyzer.uri_to_path(uri) == uri
+
+    # (a header it doesn't need; a body shorter than it says)
+    {0, out} = stdio("Content-Type: x\r\n" <> Server.frame(%{"jsonrpc" => "2.0", "id" => 1, "method" => "shutdown"}) <> "Content-Length: 50\r\n\r\n{}")
+    assert [%{"id" => 1}] = frames(out)
+    assert {0, ""} = stdio("Content-Length: 0\r\n\r\n")
   end
 
   test "over standard input and output: the compiler's findings come after Lyn's, and the end of input ends it", %{page: page} do
