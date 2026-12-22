@@ -5,7 +5,8 @@ defmodule Lyn.Production do
       {
         "sources": { "ui": "App.Ui" },
         "bootstrap": "app/boot.exs",
-        "server": { "host": "127.0.0.1", "port": 8080 },
+        "port": 8080,
+        "server": { "host": "127.0.0.1" },
         "middleware": [
           { "use": "cors", "allowed_origins": ["https://app.example.com"] },
           "App.RequestId"
@@ -23,7 +24,7 @@ defmodule Lyn.Production do
   alias Lyn.Runtime.ServerRegistry
 
   @cors ~w(allowed_origins allowed_methods allowed_headers allow_credentials max_age)a
-  @admin ~w(ability title allowed_hosts require_login auto_discover)a
+  @admin ~w(ability title allowed_hosts require_login built_in_login auto_discover include_all prefix)a
   # Their messages hold the value itself, which may be a user's
   @tells_values [MatchError, CaseClauseError, WithClauseError, TryClauseError, BadMapError, BadBooleanError, BadFunctionError, BadArityError, FunctionClauseError, ArithmeticError, Protocol.UndefinedError, Enum.OutOfBoundsError]
 
@@ -41,8 +42,8 @@ defmodule Lyn.Production do
 
     log_errors()
     app = app(proj)
-    host = Keyword.get(opts, :host) || setting(proj, "host", "127.0.0.1")
-    port = Keyword.get(opts, :port) || port!(Env.raw("PORT") || setting(proj, "port", 8080))
+    host = Keyword.get(opts, :host) || proj.server["host"] || "127.0.0.1"
+    port = Keyword.get(opts, :port) || port!(Env.raw("PORT") || proj.port || 8080)
 
     with {:ok, server} <- Server.start(app, host: host, port: port), do: {:ok, server, notes(proj)}
   end
@@ -105,8 +106,6 @@ defmodule Lyn.Production do
       {key, value}
     end
   end
-
-  defp setting(proj, name, default), do: Map.get(proj.server, name) || default
 
   defp port!(port) when port in 0..65_535, do: port
 

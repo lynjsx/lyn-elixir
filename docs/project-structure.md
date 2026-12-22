@@ -1,0 +1,143 @@
+# Project Structure and lyn.json
+
+Every Lyn port (PHP, Go, Python, Ruby, and the rest) uses the same project layout and the same `lyn.json`
+keys, so a Lyn app looks the same whatever language runs it. This page is the same in every port; only the
+code-entry file and the namespace syntax change. In Lyn Elixir the code entry is `app/boot.exs`, and the
+source folder has an Elixir module prefix (`App.Ui`).
+
+## The layout
+
+`lynx new my-app` creates:
+
+```text
+my-app/
+├── lyn.json              the project's settings (below)
+├── .env                  APP_ENV, APP_KEY (random), APP_NAME, DB settings; never committed
+├── .gitignore            .env, the cache, database/*.sqlite
+├── ui/
+│   ├── pages/            pages: ui/pages/index.lynx is /, ui/pages/layout.lynx wraps them
+│   └── components/       components the pages use
+├── public/               static files (images, CSS, favicon), served as they are
+├── database/
+│   ├── app.sqlite        the default SQLite database (created on first use, gitignored)
+│   └── migrations/       migrations, run in file-name order
+├── app/                  server code in Elixir, with the bootstrap file: app/boot.exs
+└── tests/                optional
+```
+
+The app has no `mix.exs`: `lynx` runs it. To use Lyn from a Mix project, see
+[Getting Started](getting-started.md#install).
+
+Other folders under `ui/` are yours: `ui/api/` for JSON endpoints, `ui/billing/` for a team's feature. Every
+`.lynx` file under a source folder belongs to the project.
+
+## lyn.json
+
+```json
+{
+    "name": "My app",
+    "sources": { "ui": "App.Ui" },
+    "pages": "ui/pages",
+    "components": "ui/components",
+    "public": "public",
+    "cache": ".lyn-cache",
+    "navigation": "spa",
+    "bootstrap": "app/boot.exs",
+    "database": "database/app.sqlite",
+    "migrations": "database/migrations",
+    "port": 8080
+}
+```
+
+Every key may be left out; the default is used then. `lynx new` writes them all so they are easy to find and
+change. Paths are relative to the folder lyn.json is in (absolute paths work too).
+
+A key with a wrong value is named once on the command line (or in the server's log) and its default is used:
+the other keys still count. `lynx check` and `lynx cache` fail until it is right. Only a wrong `sources` or
+`bootstrap` stops the app: without its bootstrap it would run without its sign-in and access rules. Keys Lyn
+doesn't know are ignored.
+
+| Key | Meaning | Default |
+| --- | --- | --- |
+| `name` | The app's name: the Admin Console's title (`<name> Admin`) | none (`Lyn Admin`) |
+| `sources` | The source folders and the module prefix each one maps to. A list (`["src"]`) names each prefix after its folder (`App.Src`) | `{"ui": "App.Ui"}` when a `ui/` folder exists |
+| `pages` | The pages folder; `false` for none (`@route` endpoints still work) | `pages` (or `Pages`) in the first source folder |
+| `components` | The components folder: where `lynx ui:add`, Studio's UI kit and the generators put components | `components` (or `Components`) in the first source folder |
+| `public` | Static files, served as they are (never dotfiles) | `public/` if it exists |
+| `cache` | Compiled files and the cache's data | `.lyn-cache` |
+| `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page | `"spa"` |
+| `bootstrap` | The code every entry point runs first: `.env`, the database, auth, context | none |
+| `database` | The default SQLite database: used when the bootstrap connects no database. Opened on the first query | none |
+| `migrations` | The migrations folder: `lynx migrate`, `lynx make:migration`, Studio's Migrations tab | `database/migrations` |
+| `port` | The port `lynx serve` listens on unless `--port` is given | `8080` |
+
+`"ssr"` is accepted as another name for `"mpa"`. `.env`'s `DB_DSN` (read by the bootstrap `lynx new` writes)
+can name another SQLite file, such as one outside of the app's folder; `database` is the fallback.
+
+Lyn Elixir has three keys more, for [`lynx start`](getting-started.md#production): `server` (with the `host` it
+listens on), `middleware` and `admin`. `lynx start` listens on `--port`, or the variable `PORT`, or `port`.
+
+## Folder names and case
+
+The standard folders are lowercase: `ui/pages`, `ui/components`. A port may keep another case only where its
+language has a hard rule that requires it.
+
+**Lyn Elixir has no such rule.** Files have lowercase names with underscores as everywhere in Elixir, and the
+component in them has the name in CamelCase: `ui/pages/index.lynx` has `def Index()`, and
+`ui/components/price_tag.lynx` has `def PriceTag()`. A file needs no module of its own: Lyn makes the
+name of its folder, so these are `App.Ui.Pages.Index` and `App.Ui.Components.PriceTag`.
+
+Elixir modules in `app/` are ordinary `.ex` files (`app/models/post.ex` is `App.Models.Post`). `lynx` doesn't
+compile them by itself: the bootstrap file loads them. The one `lynx new` writes loads all of `app/models/`.
+
+## Compatibility
+
+Projects made before this layout keep working unchanged:
+
+- `ui/Pages` and `ui/Components` are still found when `pages` and `components` aren't set, and every key Lyn
+  read before (`sources`, `cache`, `pages`, `public`, `navigation`, `bootstrap`, `middleware`, `admin`) means
+  what it meant.
+- `"server": { "port": 8080 }` still works, and prints one line: `"server.port" is now "port"`.
+- Other ports read their old keys and folders too (for example COBOL's `src/`, Lua's `sourceDir`, Java's and
+  OCaml's `title`, `data/`, `storage/`) and print one line naming the new key or folder.
+
+`lynx new` only writes the standard layout.
+
+## What `lynx new` writes
+
+Every preset (`--minimal`, `--api`, `--saas`, and the default) writes the same base: `lyn.json` with every key
+above, `.env` with a random `APP_KEY`, `.gitignore`, `app/boot.exs`, `ui/pages/`, `ui/components/`, `public/`,
+`database/migrations/` (empty folders get a `.gitkeep`). The presets differ in what is in them:
+
+| Preset | ui/pages | ui/components | Other |
+| --- | --- | --- | --- |
+| default | layout, index, login, dashboard | counter | users migration, auth in the bootstrap |
+| `--minimal` | layout, index | counter | no database code (`database` still works) |
+| `--api` | (empty) | (empty) | `ui/api/` endpoints, items migration |
+| `--saas` | default + projects, settings | counter | projects migration, `app/models/project_record.ex` |
+
+The app's name comes from its folder: `lynx new my-shop` names it "My Shop" in `lyn.json` and `.env`.
+
+`lynx new` writes into a new or empty folder, or one where `git init` or `mix new`'s files are all there is. Those
+stay as they are; `.gitignore` gets the lines it lacks.
+
+## Upgrading an existing project
+
+Nothing has to change. To use the standard layout:
+
+1. Move the bootstrap file to `app/boot.exs`, and set `"bootstrap": "app/boot.exs"`. In it, the app's folder is
+   `Path.expand("..", __DIR__)` now.
+2. Rename `ui/Pages` to `ui/pages` and `ui/Components` to `ui/components`, if yours have capitals (the names of the
+   components stay as they are). On a case-insensitive disk (macOS, Windows), rename in two steps with git:
+   `git mv ui/Pages ui/pages-tmp && git mv ui/pages-tmp ui/pages`.
+3. Add the keys you want: `name`, `components`, `database`, `migrations`, `port`. Move `"port"` out of `"server"`.
+4. `"navigation": "ssr"` may become `"mpa"`; both work.
+
+These commands and pages changed with the layout:
+
+- `lynx make Shop/PriceTag` writes to the components folder: `ui/components/shop/price_tag.lynx`, and no longer
+  `ui/shop/price_tag.lynx`.
+- `lynx make:crud` and Studio's CRUD tab use the pages and migrations folders of `lyn.json`.
+- The Admin Console is named `<name> Admin`, unless `title` says otherwise.
+- The Admin Console no longer shows a function without an address that no page calls just because it is named
+  `admin_something`. Put `@admin` above it.

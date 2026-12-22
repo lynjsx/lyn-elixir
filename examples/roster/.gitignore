@@ -1,2 +1,5 @@
 .lyn-cache/
-data/
+.env
+database/*.sqlite
+database/*.sqlite-*
+/storage/

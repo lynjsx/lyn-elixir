@@ -55,6 +55,16 @@ defmodule Lyn.Db do
     :ok
   end
 
+  @doc "Whether the database is a SQLite file that nothing has made yet: asking it for tables would make it."
+  def not_made_yet?(name \\ "default") do
+    with nil <- State.get_global(@ns, {:conn, name}), %{driver: "sqlite", dsn: dsn} <- State.get_global(@ns, {:config, name}) do
+      path = sqlite_path(dsn)
+      path not in ["", ":memory:"] and not String.starts_with?(path, "file:") and not File.exists?(path)
+    else
+      _ -> false
+    end
+  end
+
   def has_connection?(name \\ "default") do
     name = to_string(name)
     State.get_global(@ns, {:config, name}) != nil or State.get_global(@ns, {:conn, name}) != nil

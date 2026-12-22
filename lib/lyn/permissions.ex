@@ -143,7 +143,7 @@ defmodule Lyn.Permissions do
   end
 
   def has_tables?(connection \\ "default") do
-    Db.has_connection?(connection) and
+    Db.has_connection?(connection) and not Db.not_made_yet?(connection) and
       try do
         tbls = Schema.tables(connection)
         @table_roles in tbls and @table_role_permissions in tbls

@@ -3,22 +3,24 @@ alias Lyn.Auth.Session
 alias Lyn.Db.{Migrator, Query}
 
 Code.compiler_options(ignore_module_conflict: true)
-Code.compile_file(Path.join(__DIR__, "app/models.ex"))
-Code.compile_file(Path.join(__DIR__, "app/scheduler.ex"))
+Code.compile_file(Path.join(__DIR__, "models.ex"))
+Code.compile_file(Path.join(__DIR__, "scheduler.ex"))
 
 alias Roster.App.Scheduler
+
+root = Path.expand("..", __DIR__)
 
 data_dir =
   case System.get_env("ROSTER_DATA_DIR") do
     d when is_binary(d) and d != "" -> d
-    _ -> Path.join(__DIR__, "data")
+    _ -> Path.join(root, "database")
   end
 
 File.mkdir_p!(data_dir)
 
 if not Db.has_connection?() do
   Db.connect("sqlite:" <> Path.join(String.trim_trailing(data_dir, "/"), "roster.sqlite"))
-  Migrator.new(Path.join(__DIR__, "database/migrations")) |> Migrator.migrate()
+  Migrator.new(Path.join(root, "database/migrations")) |> Migrator.migrate()
   Scheduler.seed_if_empty()
 end
 

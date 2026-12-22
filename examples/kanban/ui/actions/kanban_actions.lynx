@@ -757,13 +757,7 @@ defmodule Kanban.Ui.Actions.KanbanActions do
         |> Map.put("status", status)
       end)
 
-    data_dir =
-      case System.get_env("KANBAN_DATA_DIR") do
-        d when is_binary(d) and d != "" -> d
-        _ -> Path.expand("../../data", __DIR__)
-      end
-
-    mail_log_path = Path.join(String.trim_trailing(data_dir, "/"), "mail.log")
+    mail_log_path = BoardEngine.mail_log()
     mail_preview = if File.regular?(mail_log_path), do: File.read!(mail_log_path), else: ""
 
     recent_mails =

@@ -118,8 +118,7 @@ def import_orders(file :: UploadedFile, dry_run :: boolean \\ false) do
 end
 ```
 
-The console offers a template with the `columns`, shows the first rows before anything is sent, and puts an **Import CSV** button on the tables of the same tab. This example splits at commas, and so can't read quoted values. Use a CSV library for files that
-have them.
+The console offers a template with the `columns`, shows the first five rows before anything is sent, and puts an **Import CSV** button on the tables of the same tab. This example splits at commas, and so can't read quoted values. The console's **Docs** tab has one that does.
 
 ### Endpoints
 
@@ -130,7 +129,7 @@ have them.
 Endpoints whose address contains `/admin`, and those whose guard is an ability with `admin` in its name, show up by themselves, with a type and a tab guessed from their names. `@admin hidden: true` keeps one out, and `auto_discover: false` turns it off for
 all.
 
-Functions without an address are found in the same way, for example one named `admin_ping`.
+A server function that one of your pages calls is found in the same way, for example one named `admin_ping`. A function with neither an address nor a page that calls it is a helper, and never shows without `@admin`, whatever its name.
 
 Being found this way doesn't close a function: only `@admin` or a guard does. Look through the tabs for functions that show no ability.
 
@@ -165,13 +164,15 @@ Lyn.Admin.group("Maintenance", icon: "settings", order: 9)
 
 Icons: `dashboard`, `users`, `tasks`, `settings`, `table`, `stats`, `chart`, `form`, `action`, `log`, `detail`, `import`, `upload`, `download`, `shield`, `database`, `mail`, `key`, `layers`, `folder`, `terminal`, `spreadsheet`, `book`.
 
-Without an icon, a tab gets one that fits its name.
+Without an icon, a tab gets one that fits its name. Names that differ only in capitals are one tab.
 
 ## Who gets in
 
 ### In development
 
-Under `lynx serve` the console only answers your own machine. Without a `users` table it is open to you. With one, you sign in with an account, or pick one whose `role` is `admin`, `super`, `superadmin`, `super_admin` or `owner` from a list, without a password.
+Under `lynx serve` the console only answers your own machine, by [the rules of Studio](studio.md#who-can-open-it). Without a users table it is open to you. With one, you sign in with an account, or pick one from a list without a password: **Quick sign-in**. The list has the accounts whose `role` is `admin`, `super`, `superadmin`, `super_admin` or `owner`.
+
+Quick sign-in is there only while nothing else decides who gets in: not with a password in the environment, a `guard`, an `ability` or `authenticate`. It also needs an address that no other website can have: `localhost`, a name ending in `.localhost`, `127.0.0.1` or `[::1]`. A name in `LYN_STUDIO_HOSTS` or `allowed_hosts` isn't enough for it. Such a session ends as soon as one of these no longer holds.
 
 ### In production
 
@@ -181,7 +182,7 @@ Say in `lyn.json` who may enter, and [`lynx start`](getting-started.md#productio
 { "sources": { "ui": "App.Ui" }, "bootstrap": "app/boot.exs", "admin": { "ability": "admin", "title": "Tea House" } }
 ```
 
-It takes `ability`, `title`, `allowed_hosts`, `require_login` and `auto_discover` of the table below. `"admin": true` is for a password in the environment. Without `admin` there is no console.
+It takes `ability`, `title`, `allowed_hosts`, `require_login`, `built_in_login`, `auto_discover`, `include_all` and `prefix` of the table below. `"admin": true` is for a password in the environment. Without `admin` there is no console.
 
 In a [script of your own](getting-started.md#a-script-of-your-own):
 
@@ -205,7 +206,8 @@ Being signed in to your app is not enough to get in. Who is, depends on what you
 | `ability: "admin"` | Who may enter, see above. Those who are signed in to the app already don't sign in again |
 | `guard: fn request -> ... end` | Must return `true`. It replaces the login |
 | `authenticate: fn email, password -> ... end` | Checks the login yourself. Return the user as a map, `true`, or `false`. With `ability`, the user has to have that too |
-| `title` | The name at the top |
+| `title` | The name at the top. Without it, the `name` of `lyn.json` and "Admin" |
+| `built_in_login` | `false`: people without a session go to your own sign-in page (`login_redirect` of `Lyn.Auth.configure`) instead of the console's |
 | `prefix` | Another address than `/_lyn/admin` |
 | `allowed_hosts` | The host names it answers on. `LYN_ADMIN_HOSTS` does the same |
 | `auto_discover`, `include_all` | Find functions by their names (`true`); show every endpoint and function (`false`) |
@@ -217,9 +219,9 @@ Without any gate, the app refuses to start in production:
 App.admin/2 without guard, ability, authenticate, or LYN_ADMIN_PASSWORD* is refused in production (LYN_ENV/APP_ENV=production)
 ```
 
-People sign in at `/_lyn/admin/login`, with their email and password from the [users table](auth-and-middleware.md#sign-in). After ten attempts in a minute from one address, it makes them wait.
+People sign in at `/_lyn/admin/login`, with their email and password from the [users table](auth-and-middleware.md#sign-in). After ten attempts in a minute from one address, or twenty in five minutes for one account, it makes them wait. An address that has signed in to an account before isn't held up by what others try with it.
 
-A login is checked again at every request. When an account loses its role, is deleted or gets another password, it is out at once, and so is everyone who used `LYN_ADMIN_PASSWORD*` when that changes.
+A login is checked again at every request. When an account loses its role, is deleted or gets another password, it is out at once, and so is everyone who used `LYN_ADMIN_PASSWORD*` when that changes. A session that was ended stays ended: when the account gets its role back, it has to sign in again.
 
 `LYN_ADMIN_PASSWORD_HASH` holds what `Lyn.Auth.hash("...")` gives, and `LYN_ADMIN_EMAIL` the name to sign in with, `admin` otherwise. With these set, the users table isn't asked. In your functions, `Auth.user()` is then
 `%{"email" => "admin", "name" => "Admin", "role" => "admin"}`, without an id.
@@ -272,7 +274,7 @@ Guests have no permissions. The names a visitor has are also in the page, so tha
 
 ### Give them
 
-In the console, **Access Control** lists all permissions that it finds in your `.lynx` files. Make roles there, tick their permissions, and give roles to groups of people. Choose a person to see what they may do, and through which role.
+In the console, **Access Control** lists all permissions that it finds in your `.lynx` files, with the files that use them. Make roles there, tick their permissions, and give roles to groups of people. Choose a person to see what they may do, and through which role.
 
 Or do it in code, for example once when the app is set up:
 
@@ -315,4 +317,5 @@ Lyn.Permissions.resolve_using(fn user -> if user, do: MyApp.Directory.permission
 | --- | --- |
 | `Forbidden` in a panel, though you are in | The function has `@auth "admin"`, and no gate or permission named `admin` says yes. A `role` column alone isn't enough |
 | `Forbidden: only for the admin console` | A page of your app calls a function marked `@admin`. Give it a guard of its own, or `public: true` |
-| `Admin Console is fail-closed in production without configured authentication` | Pass `ability`, `guard` or `authenticate` |
+| The console says that it needs a guard, an ability, an authenticator or `LYN_ADMIN_PASSWORD_HASH` | It runs in production, and nothing says who may enter: see [In production](#in-production) |
+| `Signed-in account lacks the required 'admin' permission.` | Neither a gate nor a permission named like the `ability` says yes to this account |

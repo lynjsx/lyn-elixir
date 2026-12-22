@@ -1,10 +1,13 @@
 {
-  "sources": {
-    "ui": "Roster.Ui"
-  },
+  "name": "ShiftGrid",
+  "sources": { "ui": "Roster.Ui" },
   "pages": "ui/pages",
+  "components": "ui/components",
   "public": "public",
   "cache": ".lyn-cache",
-  "bootstrap": "bootstrap.exs",
-  "navigation": "spa"
+  "navigation": "spa",
+  "bootstrap": "app/boot.exs",
+  "database": "database/roster.sqlite",
+  "migrations": "database/migrations",
+  "port": 8080
 }

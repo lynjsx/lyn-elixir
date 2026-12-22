@@ -81,7 +81,7 @@ defmodule Lyn.Cli.Application do
         true -> Map.get(flags, "preset", "default")
       end
 
-    files = AppScaffold.create_app(resolve_cwd_path(dir), preset)
+    files = rescue_message(fn -> AppScaffold.create_app(resolve_cwd_path(dir), preset) end)
     IO.puts("Created Lyn Elixir (#{preset}) app in #{dir} (#{length(files)} files).")
     0
   end
@@ -125,10 +125,10 @@ defmodule Lyn.Cli.Application do
   defp dispatch("serve", pos, flags) do
     target = resolve_target(List.first(pos))
     host = Map.get(flags, "host", "127.0.0.1")
-    port = String.to_integer(Map.get(flags, "port", "8080"))
     hot? = not Map.has_key?(flags, "no-hot")
     split? = Map.has_key?(flags, "split")
-    replicas = min(8, max(1, String.to_integer(Map.get(flags, "replicas", "1"))))
+    replicas = min(8, max(1, whole!(flags, "replicas", 1)))
+    given = if flags["port"], do: port!(flags["port"])
 
     if not Lyn.Http.Request.valid_ip?(host) and host != "localhost" do
       existing = Env.raw("LYN_STUDIO_HOSTS") || ""
@@ -144,20 +144,22 @@ defmodule Lyn.Cli.Application do
     ComponentRegistry.set_debug(true)
     ServerRegistry.configure(debug: true)
 
-    app =
+    {app, port} =
       if File.regular?(target) and String.ends_with?(target, ".lynx") do
         proj = Project.from_file(target, root: flags["root"])
+        port = given || 8080
         Project.boot(proj)
         IO.puts("Serving single file #{target} at http://#{host}:#{port}")
-        App.new(proj) |> then(&if(hot?, do: App.hot(&1), else: &1))
+        {App.new(proj) |> then(&if(hot?, do: App.hot(&1), else: &1)), port}
       else
         proj = load_project(target)
+        port = given || proj.port || 8080
         Project.boot(proj)
 
         if split?, do: start_services(proj, target, port, replicas)
 
         app = rescue_message(fn -> App.new(proj) |> Lyn.Production.middleware() end)
-        if hot?, do: App.hot(app), else: app
+        {if(hot?, do: App.hot(app), else: app), port}
       end
 
     case Server.start(app, host: host, port: port) do
@@ -220,9 +222,11 @@ defmodule Lyn.Cli.Application do
 
   defp dispatch("cache", pos, _flags) do
     proj = load_project(resolve_target(List.first(pos)))
-    res = Project.freeze(proj)
+    res = rescue_message(fn -> Project.freeze(proj) end)
     IO.puts("Cached #{res.compiled}/#{res.total} file(s) in #{proj.cache_dir}")
-    if res.errors == [], do: 0, else: 1
+    for e <- res.errors, do: IO.puts(:stderr, "#{e.file}:#{e.line}: #{e.message}")
+    # (what is wrong in lyn.json was said when it was read)
+    if res.errors == [] and proj.problems == [], do: 0, else: 1
   end
 
   defp dispatch("clear", pos, _flags) do
@@ -234,21 +238,21 @@ defmodule Lyn.Cli.Application do
 
   defp dispatch("make", [name | rest], flags) do
     proj = load_project(resolve_target(List.first(rest)))
-    {src_rel, _} = proj.sources |> Enum.at(0) || {"ui", "App.Ui"}
-    file = Scaffold.component(name, Path.join(proj.root, src_rel), island: Map.has_key?(flags, "island"))
-    IO.puts("Created #{file}")
+    {folder, _namespace} = Project.components_target(proj)
+    file = rescue_message(fn -> Scaffold.component(name, folder, island: Map.has_key?(flags, "island")) end)
+    IO.puts("Created #{Project.display(proj, file)}")
     0
   end
 
   defp dispatch("make:model", [name | rest], flags) do
     proj = load_project(resolve_target(List.first(rest)))
     dir = Path.expand(Map.get(flags, "dir", "app/models"), proj.root)
-    file = AppScaffold.create_model(name, dir)
-    IO.puts("Created model #{file}")
+    file = rescue_message(fn -> AppScaffold.create_model(name, dir) end)
+    IO.puts("Created model #{Project.display(proj, file)}")
 
     if flags["migration"] || flags["m"] do
-      mig = AppScaffold.create_migration("create_#{Lyn.Db.Model.pluralize_snake(name)}_table", Path.join(proj.root, "database/migrations"))
-      IO.puts("Created migration #{mig}")
+      mig = rescue_message(fn -> AppScaffold.create_migration("create_#{Lyn.Db.Model.pluralize_snake(name)}_table", proj.migrations_dir) end)
+      IO.puts("Created migration #{Project.display(proj, mig)}")
     end
 
     0
@@ -256,9 +260,8 @@ defmodule Lyn.Cli.Application do
 
   defp dispatch("make:migration", [name | rest], flags) do
     proj = load_project(resolve_target(List.first(rest)))
-    dir = Path.expand(Map.get(flags, "dir", "database/migrations"), proj.root)
-    file = AppScaffold.create_migration(name, dir)
-    IO.puts("Created migration #{file}")
+    file = rescue_message(fn -> AppScaffold.create_migration(name, migrations_dir(proj, flags)) end)
+    IO.puts("Created migration #{Project.display(proj, file)}")
     0
   end
 
@@ -266,15 +269,10 @@ defmodule Lyn.Cli.Application do
     proj = load_project(resolve_target(List.first(rest)))
     Project.run_bootstrap(proj)
 
-    res =
-      UiScaffold.generate_crud(model, proj,
-        fields: flags["fields"],
-        virtual: Map.has_key?(flags, "virtual"),
-        auth: Map.has_key?(flags, "auth"),
-        force: Map.has_key?(flags, "force")
-      )
+    options = [fields: flags["fields"], virtual: Map.has_key?(flags, "virtual"), auth: Map.has_key?(flags, "auth"), force: Map.has_key?(flags, "force")]
+    res = rescue_message(fn -> UiScaffold.generate_crud(model, proj, options) end)
 
-    IO.puts("Generated CRUD page #{res["path"]} -> #{res["route"]} (#{res["mode"]})")
+    IO.puts("Generated CRUD page #{Project.display(proj, res["path"])} -> #{res["route"]} (#{res["mode"]})")
     0
   end
 
@@ -288,9 +286,9 @@ defmodule Lyn.Cli.Application do
 
   defp dispatch("ui:add", [name | rest], flags) do
     proj = load_project(resolve_target(List.first(rest)))
-    {src_rel, _} = proj.sources |> Enum.at(0) || {"ui", "App.Ui"}
-    path = UiKit.add(name, Path.join([proj.root, src_rel, "components"]), overwrite: Map.has_key?(flags, "force"))
-    IO.puts("Installed #{name} -> #{path}")
+    {folder, _namespace} = Project.components_target(proj)
+    path = rescue_message(fn -> UiKit.add(name, folder, overwrite: Map.has_key?(flags, "force"), project: proj) end)
+    IO.puts("Installed #{name} -> #{Project.display(proj, path)}")
     0
   end
 
@@ -304,17 +302,16 @@ defmodule Lyn.Cli.Application do
 
   defp dispatch("ui:install", [bundle | rest], flags) do
     proj = load_project(resolve_target(List.first(rest)))
-    {src_rel, _} = proj.sources |> Enum.at(0) || {"ui", "App.Ui"}
-    dest = UiKit.install(resolve_cwd_path(bundle), Path.join([proj.root, src_rel, "components"]), overwrite: Map.has_key?(flags, "force"))
-    IO.puts("Installed UI bundle -> #{dest}")
+    {folder, _namespace} = Project.components_target(proj)
+    dest = rescue_message(fn -> UiKit.install(resolve_cwd_path(bundle), folder, overwrite: Map.has_key?(flags, "force"), project: proj) end)
+    IO.puts("Installed UI bundle -> #{Project.display(proj, dest)}")
     0
   end
 
   defp dispatch("migrate", pos, flags) do
     proj = load_project(resolve_target(List.first(pos)))
     Project.run_bootstrap(proj)
-    dir = Path.expand(Map.get(flags, "dir", "database/migrations"), proj.root)
-    ran = Migrator.new(dir) |> Migrator.migrate()
+    ran = rescue_message(fn -> proj |> migrations_dir(flags) |> Migrator.new() |> Migrator.migrate() end)
     IO.puts("Ran #{length(ran)} migration(s): #{Enum.join(ran, ", ")}")
     0
   end
@@ -322,9 +319,8 @@ defmodule Lyn.Cli.Application do
   defp dispatch("migrate:rollback", pos, flags) do
     proj = load_project(resolve_target(List.first(pos)))
     Project.run_bootstrap(proj)
-    dir = Path.expand(Map.get(flags, "dir", "database/migrations"), proj.root)
-    steps = String.to_integer(Map.get(flags, "steps", "1"))
-    rolled = Migrator.new(dir) |> Migrator.rollback(steps)
+    steps = whole!(flags, "steps", 1)
+    rolled = rescue_message(fn -> proj |> migrations_dir(flags) |> Migrator.new() |> Migrator.rollback(steps) end)
     IO.puts("Rolled back #{length(rolled)} migration(s): #{Enum.join(rolled, ", ")}")
     0
   end
@@ -332,11 +328,9 @@ defmodule Lyn.Cli.Application do
   defp dispatch("migrate:status", pos, flags) do
     proj = load_project(resolve_target(List.first(pos)))
     Project.run_bootstrap(proj)
-    dir = Path.expand(Map.get(flags, "dir", "database/migrations"), proj.root)
+    rows = rescue_message(fn -> proj |> migrations_dir(flags) |> Migrator.new() |> Migrator.status() end)
 
-    Migrator.new(dir)
-    |> Migrator.status()
-    |> Enum.each(fn row ->
+    Enum.each(rows, fn row ->
       IO.puts("  #{String.pad_trailing(row["status"], 10)} batch=#{inspect(row["batch"])}  #{row["migration"]}")
     end)
 
@@ -347,9 +341,9 @@ defmodule Lyn.Cli.Application do
     proj = load_project(resolve_target(List.first(pos)))
     Project.boot(proj)
     q = Map.get(flags, "queue", "default")
-    sleep = String.to_integer(Map.get(flags, "sleep", "250"))
-    lease = String.to_integer(Map.get(flags, "lease", "60"))
-    max_jobs = if Map.has_key?(flags, "once"), do: 1, else: String.to_integer(Map.get(flags, "max-jobs", "0"))
+    sleep = whole!(flags, "sleep", 250)
+    lease = whole!(flags, "lease", 60)
+    max_jobs = if Map.has_key?(flags, "once"), do: 1, else: whole!(flags, "max-jobs", 0)
     stop_empty = Map.has_key?(flags, "stop-when-empty") or Map.has_key?(flags, "once")
     processed = Queue.work(q, sleep_ms: sleep, lease_seconds: lease, max_jobs: max_jobs, stop_when_empty: stop_empty)
     IO.puts("Processed #{processed} job(s).")
@@ -383,8 +377,10 @@ defmodule Lyn.Cli.Application do
       ids = Queue.retry_all()
       IO.puts("Retried #{length(ids)} failed job(s).")
     else
-      new_id = Queue.retry(String.to_integer(id_or_all))
-      IO.puts("Retried failed job ##{id_or_all} -> new job ##{new_id}")
+      case Queue.retry_failed(id_or_all) do
+        nil -> throw({:cli_error, "There is no failed job #{id_or_all}"})
+        new_id -> IO.puts("Retried failed job ##{id_or_all} -> new job ##{new_id}")
+      end
     end
 
     0
@@ -432,8 +428,8 @@ defmodule Lyn.Cli.Application do
     proj = load_project(resolve_target(List.first(pos)))
     Project.boot(proj)
     host = Map.get(flags, "host", "127.0.0.1")
-    base_port = String.to_integer(Map.get(flags, "port", "8080"))
-    replicas = min(16, max(1, String.to_integer(Map.get(flags, "replicas", "1"))))
+    base_port = if flags["port"], do: port!(flags["port"]), else: proj.port || 8080
+    replicas = min(16, max(1, whole!(flags, "replicas", 1)))
     svcs = Mesh.discover_services(proj)
 
     plan_map =
@@ -459,6 +455,22 @@ defmodule Lyn.Cli.Application do
     IO.puts("Lyn Elixir uses native BEAM SSE HMR push (no external lyn-hmr binary required).")
     0
   end
+
+  @needs %{
+    "new" => "<folder>",
+    "compile" => "<file.lynx>",
+    "make" => "<Folder/Component>",
+    "make:model" => "<Name>",
+    "make:migration" => "<name>",
+    "make:crud" => "<Model>",
+    "ui:add" => "<Component>",
+    "ui:export" => "<file.lynx>",
+    "ui:install" => "<bundle.lyn-ui.json>",
+    "queue:retry" => "<id|all>"
+  }
+
+  # (their other clauses have a name)
+  defp dispatch(command, [], _flags) when is_map_key(@needs, command), do: throw({:cli_error, "Usage: lynx #{command} #{@needs[command]}"})
 
   defp dispatch(unknown, _pos, _flags) do
     IO.puts(:stderr, "Unknown command: #{unknown}\nRun `lynx help` for usage.")
@@ -491,7 +503,18 @@ defmodule Lyn.Cli.Application do
   defp rescue_message(fun) do
     fun.()
   rescue
-    e in [RuntimeError, ArgumentError] -> throw({:cli_error, Exception.message(e)})
+    e in [RuntimeError, ArgumentError, File.Error, Lyn.Compiler.CompileError] -> throw({:cli_error, Exception.message(e)})
+  end
+
+  # Of the option, or of lyn.json
+  defp migrations_dir(proj, %{"dir" => dir}), do: Path.expand(dir, proj.root)
+  defp migrations_dir(proj, _flags), do: proj.migrations_dir
+
+  defp whole!(flags, name, default) do
+    case Integer.parse(Map.get(flags, name, "#{default}")) do
+      {n, ""} when n >= 0 -> n
+      _ -> throw({:cli_error, "--#{name} is a whole number, not #{inspect(flags[name])}"})
+    end
   end
 
   defp port!(text) do
@@ -509,25 +532,25 @@ defmodule Lyn.Cli.Application do
 
   defp load_project(target) do
     cond do
-      File.regular?(target) and Path.basename(target) == "lyn.json" -> Project.from_config(target)
-      File.dir?(target) -> Project.from_dir(target)
+      File.regular?(target) and Path.basename(target) == "lyn.json" -> rescue_message(fn -> Project.from_config(target) end)
+      File.dir?(target) -> rescue_message(fn -> Project.from_dir(target) end)
       true -> throw({:cli_error, "There is no #{target}"})
     end
   end
 
   defp help_text do
     """
-    Lyn Elixir (lynx v0.3.0) — Full-stack Elixir + JSX (.lynx) framework
+    Lyn Elixir (lynx v#{Lyn.version()}) — Full-stack Elixir + JSX (.lynx) framework
 
     Usage:
       lynx new <dir> [--minimal|--api|--saas]    Scaffold a new Lyn Elixir project
-      lynx serve [target] [--host=127.0.0.1] [--port=8080] [--split] [--replicas=N] [--service=name] [--no-hot]
+      lynx serve [target] [--host=127.0.0.1] [--port=N] [--split] [--replicas=N] [--service=name] [--no-hot]
       lynx check [target] [--format=text|github|json]
       lynx list [target] [--json]
       lynx compile <file.lynx> [--out-ex=...] [--out-js=...]
       lynx build [target] [--out=dist] [--boot]  Make the folder to put on a server, with Erlang and Elixir in it
       lynx build <file.lynx> [--out=dist] [--root=App] [--title="Lyn App"]
-      lynx start [target] [--host=127.0.0.1] [--port=8080]  Run in production, by lyn.json
+      lynx start [target] [--host=127.0.0.1] [--port=N]  Run in production, by lyn.json
       lynx cache [target] / lynx clear [target]
       lynx make <Folder/Component> [--island]
       lynx make:model <Name> [--migration]

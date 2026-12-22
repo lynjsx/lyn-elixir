@@ -13,6 +13,14 @@ defmodule Kanban.App.BoardEngine do
   alias Lyn.Queue.Job
   alias Lyn.Storage
 
+  @doc "The file that the log mailer writes to."
+  def mail_log do
+    case System.get_env("KANBAN_DATA_DIR") do
+      d when is_binary(d) and d != "" -> Path.join(d, "mail.log")
+      _ -> Path.expand("../storage/mail.log", __DIR__)
+    end
+  end
+
   def log_activity(project_id, task_id, actor, action, summary) do
     Db.table("activities")
     |> Query.insert(%{

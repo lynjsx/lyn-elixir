@@ -60,7 +60,7 @@ defmodule Lyn.Project.Config do
       database: values["database"] && Path.expand(values["database"], root),
       migrations: folder(root, values["migrations"]) || Path.join(root, "database/migrations"),
       port: whole_port(values["port"]),
-      server: if(is_map(keys["server"]), do: keys["server"], else: %{}),
+      server: values["server"] || %{},
       middleware: List.wrap(keys["middleware"]),
       admin: keys["admin"],
       problems: Enum.map(problems, &Map.put(&1, :line, line_of(given.text, &1.key))),
@@ -148,7 +148,8 @@ defmodule Lyn.Project.Config do
       {"navigation", "\"spa\" or \"mpa\"", &(&1 in ["spa", "mpa", "ssr"])},
       {"database", "the path of a SQLite file", &path?/1},
       {"migrations", "the path of a folder", &path?/1},
-      {"port", "a port number (1-65535)", &(whole_port(&1) != nil)}
+      {"port", "a port number (1-65535)", &(whole_port(&1) != nil)},
+      {"server", "an object, such as {\"host\": \"127.0.0.1\"}", &(is_map(&1) and (&1["host"] == nil or path?(&1["host"])))}
     ]
   end
 

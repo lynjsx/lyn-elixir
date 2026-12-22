@@ -12,8 +12,8 @@ From the repository root:
 ./bin/lynx serve examples/forum
 ```
 
-The first request creates `examples/forum/data/forum.sqlite` and seeds it with members, categories, threads,
-votes, a poll, flags and two conversations. To start over, delete `examples/forum/data/`.
+The first request creates `examples/forum/database/forum.sqlite` and seeds it with members, categories, threads,
+votes, a poll, flags and two conversations. To start over, delete `examples/forum/database/`.
 `FORUM_DATA_DIR` moves the database somewhere else.
 
 ## Demo accounts

@@ -34,7 +34,7 @@ Options are written `--port=4000` or `--port 4000`. A command that fails exits w
 lynx new my-app            # or --minimal, --api, --saas
 ```
 
-See [Getting Started](getting-started.md#a-new-app) for what each makes.
+See [Project Structure](project-structure.md#what-lynx-new-writes) for what each makes. The folder has to be new or empty; what `git init` and `mix new` put there may stay.
 
 ## serve
 
@@ -45,7 +45,7 @@ lynx serve --host=0.0.0.0 --port=4000
 | Option | Default | |
 | --- | --- | --- |
 | `--host` | `127.0.0.1` | `0.0.0.0` lets other machines in. An IP address, or `localhost` |
-| `--port` | `8080` | |
+| `--port` | `port` of `lyn.json`, or `8080` | |
 | `--no-hot` | | No hot reloading, Studio or admin console |
 | `--root=Name` | `App`, or the last one | With a single file: the component to show |
 | `--service=name` | none | Be this service: see [Microservices](microservices.md) |
@@ -67,7 +67,7 @@ OK: 12 .lynx file(s) checked, 0 problems.
 
 With `--format=github`, GitHub Actions shows each mistake at its line. `--format=json` is for other programs. The exit code is 1 when there is a mistake.
 
-It finds unclosed tags, forbidden attributes, syntax errors, and variables, functions and modules that don't exist:
+Keys of `lyn.json` with a wrong value count as mistakes too. It finds unclosed tags, forbidden attributes, syntax errors, and variables, functions and modules that don't exist:
 
 ```text
 /srv/my-app/ui/pages/index.lynx:4:1: undefined variable "totl"
@@ -94,7 +94,7 @@ lynx cache
 Cached 12/12 file(s) in /srv/my-app/.lyn-cache
 ```
 
-This compiles every file in full and exits with 1 if one fails, and runs nothing of the app. The server compiles files when it starts, whether you ran this or not.
+This compiles every file in full and exits with 1 if one fails or a key of `lyn.json` is wrong, and runs nothing of the app. The server compiles files when it starts, whether you ran this or not.
 
 `lynx clear` removes the folder `.lyn-cache`. It is safe at any time.
 
@@ -104,7 +104,7 @@ This compiles every file in full and exits with 1 if one fails, and runs nothing
 lynx start --port=8080
 ```
 
-Runs the project in production, with the middleware and the admin console of `lyn.json`: see [Production](getting-started.md#production). Options are `--host` and `--port`; without them it uses the variable `PORT`, then `server` in `lyn.json`, then `127.0.0.1:8080`.
+Runs the project in production, with the middleware and the admin console of `lyn.json`: see [Production](getting-started.md#production). Options are `--host` and `--port`; without them it uses the variable `PORT`, then `port` and the `host` of `server` in `lyn.json`, then `127.0.0.1:8080`.
 
 It stops with a message instead of starting when there is no `APP_KEY` of 32 bytes or more, when a file doesn't compile, or when a middleware doesn't exist.
 
@@ -142,20 +142,22 @@ Read the two files to see what the server and the browser get.
 
 | Command | Makes |
 | --- | --- |
-| `lynx make Shop/PriceTag` | `ui/shop/price_tag.lynx`. With `--island`, one with state |
+| `lynx make Shop/PriceTag` | `ui/components/shop/price_tag.lynx`. With `--island`, one with state |
 | `lynx make:model Note --migration` | `app/models/note.ex`, and a migration for its table |
 | `lynx make:migration create_notes_table` | `database/migrations/<time>_create_notes_table.exs` |
-| `lynx make:crud Note` | `ui/pages/notes.lynx`: a page to search, add and delete rows |
+| `lynx make:crud Note` | `ui/pages/notes.lynx`: a page to search, sort, add, edit and delete rows, and a migration when there is no such table yet |
+
+They go to the folders that `lyn.json` names: `components`, `pages` and `migrations`. A file that is there stays.
 
 A folder at the end names another app: `lynx make:model Note ../shop`.
 
-`make:crud` reads the columns of the table, so migrate first. Its page edits the first column only: it is a start, not a finished screen.
+`make:crud` takes a table that is there as it is, with its columns, and the name may be singular or plural (`Person` finds the table `person` or `persons`). For a new one it writes a migration by `--fields`, and you run `lynx migrate`. The table needs a column `id`. The page validates what is typed by the types of the columns; change it as you like, it is your file.
 
 | Option of `make:crud` | |
 | --- | --- |
-| `--fields=title:string,price:float:nullable` | The columns, when there is no table yet |
+| `--fields=title:string,price:float:nullable` | The columns, when there is no table yet: `string`, `text`, `int`, `float`, `bool` or `email`. All are required, except with `:nullable` |
 | `--auth` | Puts `@auth` on the page and its functions. Without it, anyone can add and delete rows |
-| `--virtual` | Loads 500 rows at once instead of 15 |
+| `--virtual` | One long list to scroll, of the first 1000 rows, instead of pages |
 | `--force` | Replaces the file |
 
 ## In CI

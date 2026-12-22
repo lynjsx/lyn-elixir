@@ -22,6 +22,7 @@
 *.sqlite-shm
 *.db
 /storage/
+/examples/*/storage/
 
 # Coverage output
 /cover/

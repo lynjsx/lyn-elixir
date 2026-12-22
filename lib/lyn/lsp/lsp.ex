@@ -173,8 +173,6 @@ defmodule Lyn.Lsp.Server do
 
   alias Lyn.Lsp.{Analyzer, HostCheck}
 
-  @version "0.3.0"
-
   def handle_message(msg, state) when is_map(msg) do
     method = msg["method"]
     id = msg["id"]
@@ -190,7 +188,7 @@ defmodule Lyn.Lsp.Server do
             "definitionProvider" => true,
             "documentSymbolProvider" => true
           },
-          "serverInfo" => %{"name" => "lyn-elixir-lsp", "version" => @version}
+          "serverInfo" => %{"name" => "lyn-elixir-lsp", "version" => Lyn.version()}
         }
 
         {[rpc_result(id, res)], state}
