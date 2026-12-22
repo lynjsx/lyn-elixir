@@ -31,7 +31,7 @@ defmodule Lyn.Admin.Discovery do
     for endpoint <- Project.route_table(project).endpoints,
         meta = endpoint.function,
         {options, discovery} <- [chosen(meta, endpoint.path, endpoint.method, opts)] do
-      {item(project, "endpoint:#{endpoint.method}:#{endpoint.path}", "endpoint", meta, options, discovery, endpoint.method, endpoint.path), {:function, meta}}
+      {item(project, "endpoint:#{endpoint.method}:#{endpoint.path}", "endpoint", meta, options, discovery, endpoint.method, endpoint.path), {:function, ServerRegistry.get(meta.fqn) || meta}}
     end
   end
 

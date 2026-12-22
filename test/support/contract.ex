@@ -7,6 +7,15 @@ defmodule Lyn.Test.Contract do
   @file_ Path.expand("../fixtures/studio-api.shapes", __DIR__)
   @external_resource @file_
 
+  # What the contract says of the console in its text
+  @in_words """
+  login = {ok: true, user: {id: number|string|null, name: string|null, email: string|null, role: string|null}}
+  dev-login = {ok: true, user: {id: number|string|null, name: string|null, email: string|null, role: string|null}}
+  logout = {ok: true}
+  invoke = {ok: true, status: number, result: any, durationMs: number}
+  docs = {ok: true, sections: [{id: string, label: string, icon: string, keywords: string, html: string}]}
+  """
+
   @doc "What is wrong with an answer: `[]` when it is as it should be. `seen` is a process's memory of what was there."
   def check(area, action, json) do
     shape = Map.fetch!(shapes(), {area, action})
@@ -78,7 +87,7 @@ defmodule Lyn.Test.Contract do
     case Process.get({__MODULE__, :shapes}) do
       nil ->
         [_, studio, admin] = @file_ |> File.read!() |> String.split(~r/^## \w+\n/m)
-        shapes = Map.merge(read("studio", studio), read("admin", admin))
+        shapes = Map.merge(read("studio", studio), read("admin", admin <> @in_words))
         Process.put({__MODULE__, :shapes}, shapes)
         shapes
 
@@ -88,7 +97,7 @@ defmodule Lyn.Test.Contract do
   end
 
   defp read(area, text) do
-    ~r/"[^"]*"|<\w+>|[\w\/]+|[{}\[\]:,|?=]/ |> Regex.scan(text) |> List.flatten() |> definitions(area, %{})
+    ~r/"[^"]*"|<\w+>|[\w\/-]+|[{}\[\]:,|?=]/ |> Regex.scan(text) |> List.flatten() |> definitions(area, %{})
   end
 
   defp definitions([], _area, done), do: done

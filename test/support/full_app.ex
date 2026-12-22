@@ -3,6 +3,7 @@ defmodule Lyn.Test.FullApp do
 
   import ExUnit.Assertions
 
+  alias Lyn.Auth
   alias Lyn.Test.{Contract, DevApp}
   alias Lyn.Testing.{AppTester, TestResponse}
   alias Lyn.Ui.RemoteRegistry
@@ -191,6 +192,8 @@ defmodule Lyn.Test.FullApp do
   def make(files \\ files()) do
     DevApp.reset()
     cookies(%{})
+    # (fewer rounds than an app has: these tests make many passwords)
+    Auth.configure(pbkdf2_iterations: 100_000)
     RemoteRegistry.reset()
     RemoteRegistry.set_fetcher(&github/1)
     dir = DevApp.folder(files)
@@ -201,7 +204,7 @@ defmodule Lyn.Test.FullApp do
 
   def fill do
     for {name, role} <- [{"Ada", "admin"}, {"Bob", "staff"}, {"Cy", nil}] do
-      Lyn.Db.statement("INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)", [name, String.downcase(name) <> "@example.com", Lyn.Auth.hash("#{name} knows"), role])
+      Lyn.Db.statement("INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)", [name, String.downcase(name) <> "@example.com", Auth.hash("#{name} knows"), role])
     end
 
     Lyn.Db.statement("INSERT INTO notes (title, big, data) VALUES (?, ?, ?)", ["First", 9_007_199_254_740_993, {:blob, <<0, 255, 254>>}])
