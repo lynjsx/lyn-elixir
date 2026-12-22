@@ -76,7 +76,7 @@ defmodule Lyn.Admin.AdminPanel do
   - Host DNS-rebinding check, `X-Lyn-Admin: 1` + `Sec-Fetch-Site` + `Origin` CSRF checks,
     strict security headers (`X-Frame-Options: DENY`, `CSP: frame-ancestors 'none'`, `no-store`).
   - Built-in rate-limited Login (10/60s per IP, dummy timing hash, session regeneration) +
-    Localhost Quick Admin Sign-In (dev loopback only).
+    Localhost Quick Admin Sign-In (in development, at this computer, while nothing else says who gets in).
   - Auto-discovery of `@admin` endpoints/RPCs, convention `/admin`/`admin_*` routes, and `Lyn.Admin.register/3`.
   - All 9 typed renderers + CSV Import/Export + Tab Docs + 9-guide Documentation dock +
     Full Granular RBAC Console (`#rbac/roles`, `#rbac/groups`, `#rbac/permissions`, `#rbac/inspect`).
@@ -87,7 +87,7 @@ defmodule Lyn.Admin.AdminPanel do
   alias Lyn.Config.Env
   alias Lyn.Db.{Query, Schema}
   alias Lyn.Dev.Studio
-  alias Lyn.Http.{Attributes, Request, Response}
+  alias Lyn.Http.{Attributes, LocalVisitor, Request, Response}
   alias Lyn.Runtime.{Html, RpcError, ServerRegistry}
   alias Lyn.Validation.ValidationError
 
@@ -111,6 +111,7 @@ defmodule Lyn.Admin.AdminPanel do
             include_all: false,
             allowed_hosts: [],
             has_studio: false,
+            development: false,
             rpc_path: "/_lyn/rpc"
 
   def new(%Project{} = project, opts \\ []) do
@@ -190,7 +191,7 @@ defmodule Lyn.Admin.AdminPanel do
   # Who is let in. Being signed in to the app is not enough: without an `ability` only a login made here counts, and
   # with one the ability decides. Returns {:ok, access}, :need_login or {:forbidden, reason}.
   defp authorize_admin(%__MODULE__{} = panel, req) do
-    session = admin_session()
+    session = admin_session(panel, req)
 
     cond do
       is_function(panel.guard, 1) ->
@@ -201,8 +202,8 @@ defmodule Lyn.Admin.AdminPanel do
       ungated?(panel) and Env.is_production?() ->
         {:forbidden, "Admin Console is fail-closed in production without configured authentication"}
 
-      ungated?(panel) and not Studio.loopback_ip?(req.raw_peer) ->
-        {:forbidden, "Unguarded Admin Console is restricted to loopback in development"}
+      open?(panel) and not LocalVisitor.local?(req.raw_peer, req.headers) ->
+        {:forbidden, "Unguarded Admin Console is restricted to loopback in development" <> LocalVisitor.reason(req.headers)}
 
       panel.ability != nil ->
         user = (session && session.user) || Auth.user()
@@ -231,6 +232,11 @@ defmodule Lyn.Admin.AdminPanel do
 
   defp ungated?(%__MODULE__{} = panel) do
     is_nil(panel.guard) and is_nil(panel.ability) and is_nil(panel.authenticate) and not has_env_credentials?()
+  end
+
+  # In development, a console that nothing protects but being at this computer
+  defp open?(%__MODULE__{} = panel) do
+    not Env.is_production?() and (ungated?(panel) or (is_nil(panel.guard) and is_nil(panel.ability) and not should_require_login?(panel)))
   end
 
   defp should_require_login?(%__MODULE__{require_login: flag}) when is_boolean(flag), do: flag
@@ -311,11 +317,27 @@ defmodule Lyn.Admin.AdminPanel do
   end
 
   # The account signed in here, as it is now: a role or a password changed since counts at once
-  defp admin_session do
+  defp admin_session(panel, req) do
     case Session.get(@session_key) do
-      %{"user" => user, "source" => source} -> recheck(user, source)
-      _ -> nil
+      # Made without a password: only for who could make it now. Lyn up to 0.4.0 made "dev" ones, also for visitors of a
+      # tunnel, and none of those counts
+      %{"user" => user, "source" => %{"kind" => kind} = source} when kind in ["quick", "dev"] ->
+        found = if dev_login?(panel, req), do: recheck(user, source)
+        if is_nil(found), do: end_quick_session(source)
+        found
+
+      %{"user" => user, "source" => source} ->
+        recheck(user, source)
+
+      _ ->
+        nil
     end
+  end
+
+  # It signed in to the app as well, which ends with it
+  defp end_quick_session(source) do
+    Session.forget(@session_key)
+    if source["id"] != nil and to_string(Auth.id()) == to_string(source["id"]), do: Auth.logout()
   end
 
   defp recheck(user, %{"kind" => "env", "mark" => mark}) do
@@ -324,9 +346,8 @@ defmodule Lyn.Admin.AdminPanel do
 
   defp recheck(user, %{"kind" => "authenticate"} = source), do: %{user: user, trusted: source["trusted"] === true}
 
-  defp recheck(user, %{"kind" => "dev"} = source) do
+  defp recheck(user, %{"kind" => "quick"} = source) do
     cond do
-      Env.is_production?() -> nil
       is_nil(source["id"]) -> %{user: user, trusted: true}
       row = account_row(source["id"]) -> %{user: Auth.strip_password(row), trusted: true}
       true -> nil
@@ -515,13 +536,13 @@ defmodule Lyn.Admin.AdminPanel do
             account != nil ->
               user = Auth.strip_password(account)
               Auth.login(user)
-              start_session(user, %{"kind" => "dev", "id" => Map.get(user, Auth.id_column())})
+              start_session(user, %{"kind" => "quick", "id" => Map.get(user, Auth.id_column())})
               Response.json(%{"ok" => true, "user" => user})
 
             wanted in [nil, ""] ->
               # No administrator to pick: a login to the console, and to nobody's account in the app
               user = %{"name" => "Local Admin", "email" => "admin@localhost", "role" => "admin"}
-              start_session(user, %{"kind" => "dev"})
+              start_session(user, %{"kind" => "quick"})
               Response.json(%{"ok" => true, "user" => user})
 
             true ->
@@ -531,10 +552,18 @@ defmodule Lyn.Admin.AdminPanel do
     end
   end
 
-  # Without a password, so only for the developer: their machine, and an address that can't be another site's name
-  defp dev_login?(%__MODULE__{} = panel, req) do
-    panel.allow_loopback_dev and not Env.is_production?() and Studio.loopback_ip?(req.raw_peer) and
-      (local_host?(req) or (allowed_hosts(panel) != [] and is_nil(host_error(panel, req))))
+  # Without a password, so only for the developer: in development, while nothing else says who gets in, at this computer,
+  # and at a name of this computer. An allowed host name isn't enough: it may be a tunnel's
+  defp dev_login?(%__MODULE__{} = panel, req), do: developer?(panel, req) and this_computer?(req)
+
+  defp developer?(panel, req) do
+    panel.allow_loopback_dev and ungated?(panel) and not Env.is_production?() and LocalVisitor.local?(req.raw_peer, req.headers)
+  end
+
+  # (every browser and tunnel sends Host)
+  defp this_computer?(req) do
+    host = Request.header(req, "host", "")
+    host == "" or LocalVisitor.local_host?(host)
   end
 
   defp dev_admin_accounts do
@@ -1183,7 +1212,10 @@ defmodule Lyn.Admin.AdminPanel do
 
         "<div class=\"dev-box\"><div class=\"dev-title\">Localhost Quick Admin Sign-In (Dev Only)</div>#{opts}</div>"
       else
-        ""
+        # The developer at another name of this computer, such as myapp.test
+        if developer?(panel, req) and users_table?(),
+          do: "<div class=\"dev-box\"><div class=\"dev-title\">Open this page at localhost to sign in without a password</div></div>",
+          else: ""
       end
 
     studio_link = if panel.has_studio, do: "<a href=\"/_lyn/studio\">Open Studio</a>", else: ""
@@ -1234,22 +1266,26 @@ defmodule Lyn.Admin.AdminPanel do
   defp host_error(%__MODULE__{} = panel, req) do
     host = Request.header(req, "host", "")
     allowed = allowed_hosts(panel)
+    {name, _} = Request.parse_host_port(host, 80)
 
     cond do
-      host == "" ->
-        nil
-
-      allowed != [] ->
-        {h, _} = Request.parse_host_port(host, 80)
-        if String.downcase(h) in allowed, do: nil, else: "Host '#{h}' not allowed for Admin Console"
-
-      ungated?(panel) ->
-        if local_host?(req), do: nil, else: "Host '#{host}' not allowed in unguarded dev mode"
-
-      true ->
-        nil
+      host == "" -> nil
+      String.downcase(name) in allowed -> nil
+      local_names?(panel) -> if local_host?(req), do: nil, else: refused_host(name)
+      allowed != [] -> refused_host(name)
+      true -> nil
     end
   end
+
+  # Whether the console answers at names of this computer only, and at the allowed ones: when nothing protects it, and in
+  # development also with a password from the environment. (An app with a rule of its own is asked at any name.)
+  defp local_names?(panel) do
+    ungated?(panel) or open?(panel) or
+      (is_nil(panel.guard) and is_nil(panel.ability) and is_nil(panel.authenticate) and not Env.is_production?() and
+         (panel.allow_loopback_dev or panel.development))
+  end
+
+  defp refused_host(name), do: "Host '#{String.replace_invalid(name)}' not allowed for Admin Console. Add it to #{@hosts_env} if it is yours"
 
   defp allowed_hosts(panel) do
     env_hosts = (Env.raw(@hosts_env) || "") |> String.split(",", trim: true) |> Enum.map(&String.trim/1)

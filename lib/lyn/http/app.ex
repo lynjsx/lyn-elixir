@@ -1,11 +1,11 @@
 defmodule Lyn.Http.App do
   @moduledoc """
   Standalone HTTP front controller matching `phpeir`'s exact dispatch & security order:
-  1. Studio (`/_lyn/studio*`, raw peer IP, BEFORE middleware/CORS/SecurityHeaders, off in prod — H-01)
-  2. HMR (`/_lyn/hmr`, raw peer IP, `Studio.refuse_request`, BEFORE middleware/CORS, off in prod — H-01)
+  1. Studio (`/_lyn/studio*`, for this computer only, BEFORE middleware/CORS/SecurityHeaders, off in prod — H-01)
+  2. HMR (`/_lyn/hmr`, for this computer only, `Studio.refuse_reload`, BEFORE middleware/CORS, off in prod — H-01)
   3. Session load + Default `SecurityHeaders` (H-05) + Global Middleware Pipeline + Profiler
   4. RPC (`/_lyn/rpc`)
-  5. Admin Console (`/_lyn/admin*`, raw peer IP, fail-closed in prod)
+  5. Admin Console (`/_lyn/admin*`, without a sign-in for this computer only, fail-closed in prod)
   6. Realtime `Live` (`/_lyn/live`, GET only, 1..32 channels, deny-by-default, ETag 304, native SSE — H-19)
   7. Runtime JS (`/_lyn/lyn.js`, `?part=nav|hmr`, immutable cache)
   8. Dev refresh + `Server-Timing`
@@ -133,11 +133,12 @@ defmodule Lyn.Http.App do
           resp = Studio.handle(%{app.studio | app_middlewares_fn: fn -> describe_middlewares(app) end}, raw_req)
           attach_session_cookies(resp, req)
 
-        # 2. HMR runs BEFORE global middleware & CORS, guarded by Studio.refuse_request (H-01)
+        # 2. HMR runs BEFORE global middleware & CORS, guarded by Studio.refuse_reload (H-01)
         app.hmr != nil and req.path == Hmr.path() ->
+          Session.load_from_request(req)
           raw_req = %{req | ip: req.raw_peer}
 
-          case Studio.refuse_request(app.studio, raw_req) do
+          case Studio.refuse_reload(app.studio, raw_req) do
             %Response{} = denied -> denied
             nil -> Hmr.response(app.hmr, raw_req)
           end
@@ -190,7 +191,9 @@ defmodule Lyn.Http.App do
   defp dispatch_core(app, req) do
     Mesh.boot_from_env()
     # Functions marked @admin ask the console who may call them, at every way in
-    if app.admin, do: State.pput(:lyn_admin_panel, app.admin)
+    # (hot/2 may be called before or after admin/2)
+    admin = app.admin && %{app.admin | development: app.hmr != nil}
+    if admin, do: State.pput(:lyn_admin_panel, admin)
     State.pput(:lyn_req_current, req)
     path = req.path
 
@@ -205,7 +208,7 @@ defmodule Lyn.Http.App do
       # 2. Admin Console
       app.admin != nil and AdminPanel.handles?(app.admin, path) ->
         Project.boot(app.project)
-        AdminPanel.handle(app.admin, req)
+        AdminPanel.handle(admin, req)
 
       # 3. Realtime Live endpoint (H-19)
       path == Live.path() ->
@@ -253,7 +256,8 @@ defmodule Lyn.Http.App do
               Pages.new(app.project,
                 rpc_path: app.rpc_path,
                 runtime_path: app.runtime_path,
-                hmr_url: if(app.hmr, do: Hmr.path(), else: nil),
+                hmr_url: if(app.hmr != nil and Studio.reloads_for?(app.studio, req), do: Hmr.path()),
+                show_mistakes: app.hmr != nil,
                 lang: app.lang,
                 head_fn: app.head_fn
               )

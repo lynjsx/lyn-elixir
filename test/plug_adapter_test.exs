@@ -9,7 +9,7 @@ defmodule Lyn.PlugAdapterTest do
   alias Lyn.Http.App
 
   defmodule Conn do
-    defstruct method: "GET", request_path: "/", query_string: "", scheme: :http, remote_ip: {127, 0, 0, 1}, req_headers: [], resp_headers: [{"cache-control", "max-age=0, private, must-revalidate"}],
+    defstruct method: "GET", request_path: "/", query_string: "", scheme: :http, remote_ip: {127, 0, 0, 1}, peer: nil, req_headers: [], resp_headers: [{"cache-control", "max-age=0, private, must-revalidate"}],
               unread: "", body_params: nil, status: nil, resp_body: nil, chunks: [], halted: false, piece: 4
 
     def put_resp_header(c, k, v), do: %{c | resp_headers: List.keystore(c.resp_headers, k, 0, {k, v})}
@@ -19,6 +19,8 @@ defmodule Lyn.PlugAdapterTest do
     def chunk(c, "bye"), do: {:error, :closed} |> tap(fn _ -> c end)
     def chunk(c, data), do: {:ok, %{c | chunks: c.chunks ++ [data]}}
     def halt(c), do: %{c | halted: true}
+
+    def get_peer_data(c), do: %{address: c.peer || c.remote_ip, port: 4711, ssl_cert: nil}
 
     # In pieces, as a large body comes
     def read_body(%{unread: body, piece: n} = c, _opts) when byte_size(body) > n do
@@ -47,6 +49,11 @@ defmodule Lyn.PlugAdapterTest do
     def cookies(request :: Request) do
       Lyn.Auth.Session.put("seen", true)
       Response.json(request.cookies) |> Response.add_cookie("a=1; Path=/") |> Response.add_cookie("b=2; Path=/")
+    end
+
+    @route "/api/who"
+    def who(request :: Request) do
+      %{"ip" => request.ip, "https" => Request.secure?(request)}
     end
 
     @route "/api/stream"
@@ -118,6 +125,45 @@ defmodule Lyn.PlugAdapterTest do
   test "cookies that come in several headers, as with HTTP/2, all arrive", %{app: app} do
     conn = call(app, request_path: "/api/cookies", req_headers: [{"cookie", "x=1"}, {"cookie", "y=2"}])
     assert JSON.decode!(conn.resp_body) == %{"x" => "1", "y" => "2"}
+  end
+
+  describe "who the developer is" do
+    defp overview(app, conn) do
+      headers = [{"host", "localhost:4000"}, {"x-lyn-studio", "1"}] ++ Keyword.get(conn, :req_headers, [])
+      call(App.hot(app), Keyword.merge(conn, request_path: "/_lyn/studio/api/overview", req_headers: headers)).status
+    end
+
+    test "the address that connected decides, not what a plug in front made of a header", %{app: app} do
+      assert overview(app, []) == 200
+      assert overview(app, peer: {0, 0, 0, 0, 0, 0, 0, 1}) == 200
+      assert overview(app, peer: {192, 168, 1, 20}, remote_ip: {127, 0, 0, 1}, req_headers: [{"x-forwarded-for", "127.0.0.1"}]) == 403
+      # A Unix socket has a web server at its other end
+      assert overview(app, peer: {:local, ""}) == 403
+      assert overview(app, peer: {:local, ""}, remote_ip: nil) == 403
+    end
+
+    test "a header that comes twice counts twice", %{app: app} do
+      for {a, b} <- [{"127.0.0.1", "203.0.113.9"}, {"203.0.113.9", "127.0.0.1"}] do
+        assert overview(app, req_headers: [{"x-forwarded-for", a}, {"x-forwarded-for", b}]) == 403
+      end
+
+      assert overview(app, req_headers: [{"x-forwarded-for", "127.0.0.1"}, {"x-forwarded-for", "::1"}]) == 200
+    end
+
+    test "without Plug the connection's remote_ip is asked, and nobody is local without one", %{app: app} do
+      conn = %{request_path: "/_lyn/studio/api/overview", req_headers: [{"host", "localhost"}, {"x-lyn-studio", "1"}], status: nil, resp_headers: [], resp_body: nil}
+      status = fn conn -> Lyn.Integration.Plug.call(conn, app: App.hot(app), conn_module: NoPlugHere).status end
+      assert status.(Map.put(conn, :remote_ip, {127, 0, 0, 1})) == 200
+      assert status.(Map.put(conn, :remote_ip, {10, 0, 0, 9})) == 403
+      assert status.(conn) == 403
+    end
+  end
+
+  test "behind a web server at a Unix socket, visitors keep their own address and https", %{app: app} do
+    Lyn.Http.Request.trust_proxies(["127.0.0.1"])
+    headers = [{"x-forwarded-for", "203.0.113.9"}, {"x-forwarded-proto", "https"}]
+    conn = call(app, request_path: "/api/who", peer: {:local, ""}, remote_ip: {:local, ""}, req_headers: headers)
+    assert JSON.decode!(conn.resp_body) == %{"ip" => "203.0.113.9", "https" => true}
   end
 
   test "streams are sent piece by piece, until the visitor is gone", %{app: app} do

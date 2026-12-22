@@ -3,7 +3,7 @@ defmodule Lyn.Dev.Hmr do
   Instant Hot Module Reloading (`GET /_lyn/hmr`) with:
   - Native BEAM SSE push stream when `Accept: text/event-stream` (zero Go binary needed!).
   - Fast JSON `{code, css}` fingerprint polling fallback.
-  - Guarded by `Studio.refuse_request/1` BEFORE global middleware/CORS (H-01).
+  - Guarded by `Studio.refuse_reload/2` BEFORE global middleware/CORS (H-01).
   """
 
   alias Lyn.Http.{Request, Response}

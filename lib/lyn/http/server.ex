@@ -64,13 +64,7 @@ defmodule Lyn.Http.Server do
   end
 
   defp serve_client(sock, handler, max_body_override) do
-    peer_ip =
-      case :inet.peername(sock) do
-        {:ok, {ip_tuple, _port}} -> :inet.ntoa(ip_tuple) |> to_string()
-        _ -> "127.0.0.1"
-      end
-
-    case read_http_request(sock, peer_ip, max_body_override) do
+    case read_http_request(sock, peer_ip(sock), max_body_override) do
       {:ok, req} ->
         resp =
           case handler do
@@ -93,14 +87,24 @@ defmodule Lyn.Http.Server do
     :gen_tcp.close(sock)
   end
 
+  @doc false
+  def peer_ip(sock) do
+    case :inet.peername(sock) do
+      {:ok, {ip_tuple, _port}} -> :inet.ntoa(ip_tuple) |> to_string()
+      # Gone already: nobody knows who that was, so not the developer
+      _ -> ""
+    end
+  end
+
   defp read_http_request(sock, peer_ip, max_body_override) do
     case read_headers_block(sock, "", 0) do
       {:ok, head_bin, leftover} ->
         case String.split(head_bin, "\r\n") do
           [req_line | hdr_lines] ->
+            headers = parse_headers(hdr_lines)
+
             case String.split(req_line, " ", parts: 3) do
-              [method, uri, _ver] ->
-                headers = parse_headers(hdr_lines)
+              [method, uri, _ver] when is_map(headers) ->
                 ct = Map.get(headers, "content-type", "")
                 max_bytes = max_body_override || Endpoints.max_body_bytes(ct)
 
@@ -182,23 +186,18 @@ defmodule Lyn.Http.Server do
     end
   end
 
+  # A line that isn't "Name: value", or a second Host, makes the request a bad one (RFC 9112): left out, or read another
+  # way than a proxy in front read it, it could hide who the request is for (see Lyn.Http.LocalVisitor)
   defp parse_headers(lines) do
-    Enum.reduce(lines, %{}, fn line, acc ->
-      case String.split(line, ":", parts: 2) do
-        [k, v] ->
-          lk = String.downcase(String.trim(k))
-          val = String.trim(v)
+    pairs =
+      Enum.map(lines, fn line ->
+        case Regex.run(~r/\A([!#$%&'*+\-.^_`|~0-9A-Za-z]+):([^\r\n]*)\z/, line) do
+          [_, name, value] -> {name, String.replace(value, ~r/\A[ \t]+|[ \t]+\z/, "")}
+          nil -> :error
+        end
+      end)
 
-          if lk == "cookie" and Map.has_key?(acc, "cookie") do
-            Map.put(acc, "cookie", acc["cookie"] <> "; " <> val)
-          else
-            Map.put(acc, lk, val)
-          end
-
-        _ ->
-          acc
-      end
-    end)
+    if :error in pairs or Enum.count(pairs, fn {name, _} -> String.downcase(name) == "host" end) > 1, do: :error, else: Request.join_headers(pairs)
   end
 
   defp parse_content_length(nil), do: {:ok, 0}

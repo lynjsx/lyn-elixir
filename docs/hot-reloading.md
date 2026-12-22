@@ -38,7 +38,7 @@ A page tells `window` when it was updated:
 </script>
 ```
 
-To look at your app from a phone, start `lynx serve --host=0.0.0.0` and open `http://<your machine's IP address>:8080`. Pages reload there too; [Studio](studio.md#who-can-open-it) stays closed to it.
+To look at your app from a phone, start `lynx serve --host=0.0.0.0` and open `http://<your machine's IP address>:8080`. Pages don't reload there by themselves: `/_lyn/hmr` answers only your own machine, as [Studio](studio.md#who-can-open-it) does, so load the page again. The same goes for visitors of a tunnel.
 A host name other than `localhost` has to be in `LYN_STUDIO_HOSTS`, or `/_lyn/hmr` refuses it.
 
 ## Switch it off
@@ -57,4 +57,5 @@ app = if Lyn.Config.Env.is_production?(), do: app, else: Lyn.Http.App.hot(app)
 | What you see | Why |
 | --- | --- |
 | A change has no effect | Is the file in one of the `sources` of `lyn.json`? `lynx list` shows what was found |
+| Pages don't reload behind a proxy of your own | It has to send the `Host` you browse to, see [Tunnels and proxies](studio.md#tunnels-and-proxies) |
 | An edit to a model has no effect | `.ex` files load once, in the bootstrap file. Restart |

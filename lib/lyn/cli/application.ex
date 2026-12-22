@@ -163,7 +163,9 @@ defmodule Lyn.Cli.Application do
     case Server.start(app, host: host, port: port) do
       {:ok, _srv} ->
         IO.puts("Lyn Elixir dev server listening on http://#{host}:#{port}")
-        if hot?, do: IO.puts("  Studio: http://#{host}:#{port}/_lyn/studio\n  Admin:  http://#{host}:#{port}/_lyn/admin")
+        # (0.0.0.0 is every address of this computer, and the quick sign-in works at localhost)
+        local = if host in ["0.0.0.0", "::"], do: "localhost", else: host
+        if hot?, do: IO.puts("  Studio: http://#{local}:#{port}/_lyn/studio\n  Admin:  http://#{local}:#{port}/_lyn/admin")
         Process.sleep(:infinity)
         0
 

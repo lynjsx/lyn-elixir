@@ -1,7 +1,7 @@
 defmodule Lyn.Dev.Studio do
   @moduledoc """
   Lyn Studio (`/_lyn/studio`) — full developer management UI matching Lyn PHP:
-  - H-01 security gate: off in production, loopback raw peer IP, Host DNS-rebinding guard,
+  - H-01 security gate: off in production, only for a visitor at this computer, Host DNS-rebinding guard,
     `Sec-Fetch-Site`/Origin rejection on reads and mutations, `X-Lyn-Studio: 1` on mutations,
     runs BEFORE global middleware and CORS.
   - All 8 tabs & 25+ API endpoints (Overview + masked `.env`, Routes/RPC/Services/Playground, Component graph,
@@ -13,7 +13,7 @@ defmodule Lyn.Dev.Studio do
   alias Lyn.Config.Env
   alias Lyn.Db.{Migrator, Query, Schema}
   alias Lyn.Dev.Profiler
-  alias Lyn.Http.{Attributes, Request, Response}
+  alias Lyn.Http.{Attributes, LocalVisitor, Request, Response}
   alias Lyn.Runtime.{ComponentRegistry, ServerRegistry}
   alias Lyn.Service.Mesh
   alias Lyn.Ui.{RemoteRegistry, UiKit}
@@ -80,15 +80,21 @@ defmodule Lyn.Dev.Studio do
   end
 
   defp check_peer_or_guard(%__MODULE__{guard: nil}, req) do
-    if loopback_ip?(req.raw_peer), do: nil, else: Response.json(%{"error" => "Studio is only accessible from loopback (127.0.0.1 / ::1)"}, 403)
+    if LocalVisitor.local?(req.raw_peer, req.headers) do
+      nil
+    else
+      Response.json(%{"error" => "Studio is only accessible from loopback (127.0.0.1 / ::1)" <> LocalVisitor.reason(req.headers)}, 403)
+    end
   end
 
-  def loopback_ip?(ip) when is_binary(ip) do
-    clean = ip |> String.trim() |> String.trim_leading("[") |> String.trim_trailing("]") |> String.downcase()
-    clean in ["127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"]
-  end
+  @doc "Whether this visitor's pages reload by themselves: the developer's, and with a guard those of whom it lets in."
+  def reloads_for?(%__MODULE__{guard: nil}, %Request{} = req), do: LocalVisitor.local?(req.raw_peer, req.headers)
+  def reloads_for?(%__MODULE__{}, %Request{}), do: true
 
-  def loopback_ip?(_), do: false
+  @doc "What refuses a request to `/_lyn/hmr`, or nil."
+  def refuse_reload(%__MODULE__{} = studio, %Request{} = req) do
+    refuse_request(studio, req) || if(LocalVisitor.local?(req.raw_peer, req.headers), do: nil, else: check_peer_or_guard(studio, req))
+  end
 
   defp host_error(%__MODULE__{guard: guard, allowed_hosts: extra}, req) do
     host = Request.header(req, "host", "")
@@ -109,7 +115,7 @@ defmodule Lyn.Dev.Studio do
           low in allowed or
             (guard == nil and (low == "localhost" or String.ends_with?(low, ".localhost") or Request.valid_ip?(low)))
 
-        if ok?, do: nil, else: "Host '#{h_name}' is not allowed for Lyn Studio (DNS rebinding protection)"
+        if ok?, do: nil, else: "Host '#{String.replace_invalid(h_name)}' is not allowed for Lyn Studio (DNS rebinding protection)"
     end
   end
 
