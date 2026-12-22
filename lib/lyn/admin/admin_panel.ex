@@ -366,7 +366,7 @@ defmodule Lyn.Admin.AdminPanel do
       admin_only?(meta) ->
         if is_nil(panel), do: {:forbidden, "Forbidden: only for the admin console"}, else: check_admin_only(panel, meta, req)
 
-      Request.header(req, @header) != nil and guarded? and panel != nil ->
+      guarded? and panel != nil and (Request.header(req, @header) != nil or in_console?(meta)) ->
         with false <- refused_call?(panel, req), {:ok, %{user: %{} = user}} <- Access.check(panel, req), do: Auth.act_as(user)
         :ok
 
@@ -376,7 +376,7 @@ defmodule Lyn.Admin.AdminPanel do
   end
 
   defp check_admin_only(panel, meta, req) do
-    # RPC calls have shown that they don't come from another site; an address needs the console's header for that
+    # RPC calls have shown that they don't come from another site; for an address, that has to be seen
     rpc? = Request.header(req, ServerRegistry.header()) == "1"
 
     if (rpc? and Access.refusal(panel, req) != nil) or (not rpc? and refused_call?(panel, req)) do
@@ -390,7 +390,16 @@ defmodule Lyn.Admin.AdminPanel do
     end
   end
 
-  defp refused_call?(panel, req) do
-    Access.refusal(panel, req) != nil or Request.header(req, @header) != "1" or not Gate.from_own_page?(req) or Gate.other_origin?(req)
+  defp in_console?(meta), do: match?(%{} = admin when not is_map_key(admin, :hidden) or admin.hidden != true, Map.get(meta, :admin))
+
+  defp refused_call?(panel, req), do: Access.refusal(panel, req) != nil or not from_console?(panel, req)
+
+  # The console's page sends its header to its own API. An endpoint it asks at the endpoint's address, as any script of the
+  # site would. Without a sign-in (in development) nothing but what the browser says keeps another site's page out
+  defp from_console?(panel, req) do
+    case Request.header(req, @header) do
+      nil -> Gate.script_of_own_page?(req) and (not Access.open?(panel) or Request.header(req, "sec-fetch-site") != nil or req.method not in ["GET", "HEAD"])
+      header -> header == "1" and Gate.from_own_page?(req) and not Gate.other_origin?(req)
+    end
   end
 end

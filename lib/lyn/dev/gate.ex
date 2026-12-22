@@ -49,6 +49,24 @@ defmodule Lyn.Dev.Gate do
   @doc "Whether the browser says so: the header has to be there."
   def same_origin_frame?(%Request{} = req), do: site(req) == "same-origin"
 
+  @doc """
+  Whether the request is one that a script of this site's own page made: no link, form, picture or frame, and no other
+  site. A browser says so in `Sec-Fetch-Site`, `-Mode` and `-Dest`, which no page can write itself. At an address that
+  isn't https or localhost it leaves those out: then an `Origin` that is this host has to say it, and a GET, which has
+  none there, counts when it asks for no page (`sameSite` cookies don't come along with what another site embeds).
+  """
+  def script_of_own_page?(%Request{} = req) do
+    fetch = fn name -> req |> Request.header("sec-fetch-" <> name, "") |> String.trim() |> String.downcase() end
+    origin = Request.header(req, "origin")
+
+    cond do
+      origin != nil and not same_origin?(origin, Request.header(req, "host", "")) -> false
+      site(req) != "" or fetch.("mode") != "" -> site(req) == "same-origin" and fetch.("mode") in ["cors", "same-origin"] and fetch.("dest") in ["", "empty"]
+      req.method in ["GET", "HEAD"] -> not (req |> Request.header("accept", "") |> String.downcase() |> String.contains?(["html", "image/"]))
+      true -> origin != nil
+    end
+  end
+
   defp site(req), do: req |> Request.header("sec-fetch-site", "") |> String.replace(~r/\A[ \t]+|[ \t]+\z/, "") |> String.downcase()
 
   @doc "Whether the request has an `Origin` that isn't this host. `null` (a file, a sandboxed frame) is left to the other checks."
