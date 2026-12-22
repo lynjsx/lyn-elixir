@@ -22,22 +22,24 @@ defmodule Lyn.Http.Request do
             body: "",
             cookies: %{},
             ip: "127.0.0.1",
-            raw_peer: "127.0.0.1",
+            raw_peer: "",
             files: %{},
             form: %{},
             attributes: %{},
             https: false
 
+  @doc """
+  `raw_peer` is the address that connected: `Lyn.Http.LocalVisitor` tells the developer from a visitor by it, so a server
+  adapter always passes it. Without it (or `ip`) nobody is local.
+
+  `headers` may be a map, or a list in which a name comes more than once: those are joined, so that none hides another.
+  """
   def new(opts \\ []) do
     method = Keyword.get(opts, :method, "GET") |> to_string() |> String.upcase()
     uri = Keyword.get(opts, :uri, Keyword.get(opts, :path, "/")) |> to_string()
     path = Keyword.get(opts, :path) || path_of(uri)
 
-    headers =
-      Keyword.get(opts, :headers, %{})
-      |> Enum.reduce(%{}, fn {k, v}, acc ->
-        Map.put(acc, String.downcase(to_string(k)), to_string(v))
-      end)
+    headers = opts |> Keyword.get(:headers, %{}) |> join_headers()
 
     query =
       case Keyword.get(opts, :query) do
@@ -52,7 +54,7 @@ defmodule Lyn.Http.Request do
       end
 
     body = Keyword.get(opts, :body, "") |> to_string()
-    raw_peer = Keyword.get(opts, :raw_peer, Keyword.get(opts, :ip, "127.0.0.1")) |> to_string()
+    raw_peer = to_string(Keyword.get(opts, :raw_peer) || Keyword.get(opts, :ip) || "")
     ip = Keyword.get(opts, :ip) || client_ip(raw_peer, Map.get(headers, "x-forwarded-for"))
 
     init_files = Keyword.get(opts, :files, %{})
@@ -67,7 +69,7 @@ defmodule Lyn.Http.Request do
             parse_multipart(Map.get(headers, "content-type", ""), body)
 
           String.starts_with?(ct, "application/x-www-form-urlencoded") ->
-            {URI.decode_query(body), %{}}
+            {decode_query(body), %{}}
 
           true ->
             {%{}, %{}}
@@ -91,6 +93,14 @@ defmodule Lyn.Http.Request do
       attributes: Keyword.get(opts, :attributes, %{}),
       https: !!Keyword.get(opts, :https, false)
     }
+  end
+
+  @doc "Headers by their name in lower case. What a client sent in more than one line is joined, as HTTP says."
+  def join_headers(headers) do
+    Enum.reduce(headers, %{}, fn {k, v}, acc ->
+      name = String.downcase(to_string(k))
+      Map.update(acc, name, to_string(v), &(&1 <> if(name == "cookie", do: "; ", else: ", ") <> to_string(v)))
+    end)
   end
 
   @doc "H-09: Preserves leading `//` and only strips explicit `scheme://host` from absolute-form request targets."
@@ -412,7 +422,7 @@ defmodule Lyn.Http.Request do
       case String.split(String.trim(pair), "=", parts: 2) do
         [k, v] when k != "" ->
           key = String.trim(k)
-          if Map.has_key?(acc, key), do: acc, else: Map.put(acc, key, URI.decode_www_form(String.trim(v)))
+          if Map.has_key?(acc, key), do: acc, else: Map.put(acc, key, decode_part(String.trim(v)))
 
         _ ->
           acc
@@ -423,11 +433,25 @@ defmodule Lyn.Http.Request do
   defp parse_query_from_uri(uri) do
     case String.split(uri, "?", parts: 2) do
       [_, qs] ->
-        qs |> String.split("#", parts: 2) |> hd() |> URI.decode_query()
+        qs |> String.split("#", parts: 2) |> hd() |> decode_query()
 
       _ ->
         %{}
     end
+  end
+
+  # As URI.decode_query/1, but a % that starts no escape is a % instead of an error
+  defp decode_query(text) do
+    for pair <- String.split(text, "&"), pair != "", into: %{} do
+      case String.split(pair, "=", parts: 2) do
+        [key, value] -> {decode_part(key), decode_part(value)}
+        [key] -> {decode_part(key), ""}
+      end
+    end
+  end
+
+  defp decode_part(text) do
+    Regex.replace(~r/%([0-9a-fA-F]{2})/, String.replace(text, "+", " "), fn _, hex -> Base.decode16!(hex, case: :mixed) end)
   end
 
   defp normalize_form(m) when is_map(m), do: Map.new(m, fn {k, v} -> {to_string(k), v} end)

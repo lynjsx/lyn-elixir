@@ -67,7 +67,8 @@ defmodule Lyn.Http.Server do
     peer_ip =
       case :inet.peername(sock) do
         {:ok, {ip_tuple, _port}} -> :inet.ntoa(ip_tuple) |> to_string()
-        _ -> "127.0.0.1"
+        # (nobody knows who that is, so not the developer)
+        _ -> ""
       end
 
     case read_http_request(sock, peer_ip, max_body_override) do
@@ -98,9 +99,10 @@ defmodule Lyn.Http.Server do
       {:ok, head_bin, leftover} ->
         case String.split(head_bin, "\r\n") do
           [req_line | hdr_lines] ->
+            headers = parse_headers(hdr_lines)
+
             case String.split(req_line, " ", parts: 3) do
-              [method, uri, _ver] ->
-                headers = parse_headers(hdr_lines)
+              [method, uri, _ver] when is_map(headers) ->
                 ct = Map.get(headers, "content-type", "")
                 max_bytes = max_body_override || Endpoints.max_body_bytes(ct)
 
@@ -182,23 +184,21 @@ defmodule Lyn.Http.Server do
     end
   end
 
+  # A header that comes twice is joined. A line that isn't "Name: value" makes the request a bad one: left out, or read
+  # another way than a proxy in front read it, it could hide who the request is for (see Lyn.Http.LocalVisitor)
   defp parse_headers(lines) do
-    Enum.reduce(lines, %{}, fn line, acc ->
-      case String.split(line, ":", parts: 2) do
-        [k, v] ->
-          lk = String.downcase(String.trim(k))
-          val = String.trim(v)
+    pairs =
+      Enum.map(lines, fn line ->
+        case Regex.run(~r/\A([!#$%&'*+\-.^_`|~0-9A-Za-z]+):([^\r\n]*)\z/s, line) do
+          [_, name, value] -> {name, String.replace(value, ~r/\A[ \t]+|[ \t]+\z/, "")}
+          nil -> :error
+        end
+      end)
 
-          if lk == "cookie" and Map.has_key?(acc, "cookie") do
-            Map.put(acc, "cookie", acc["cookie"] <> "; " <> val)
-          else
-            Map.put(acc, lk, val)
-          end
+    names = for {name, _} <- pairs, do: String.downcase(name)
+    twice? = Enum.any?(["host", "content-length", "transfer-encoding"], fn name -> Enum.count(names, &(&1 == name)) > 1 end)
 
-        _ ->
-          acc
-      end
-    end)
+    if :error in pairs or twice?, do: :error, else: Request.join_headers(pairs)
   end
 
   defp parse_content_length(nil), do: {:ok, 0}
@@ -317,6 +317,7 @@ defmodule Lyn.Http.Server do
   defp status_reason(403), do: "Forbidden"
   defp status_reason(404), do: "Not Found"
   defp status_reason(405), do: "Method Not Allowed"
+  defp status_reason(409), do: "Conflict"
   defp status_reason(413), do: "Payload Too Large"
   defp status_reason(415), do: "Unsupported Media Type"
   defp status_reason(422), do: "Unprocessable Entity"

@@ -51,11 +51,11 @@ defmodule Lyn.Integration.Plug do
       end
 
     plug = Keyword.get(opts, :conn_module, Plug.Conn)
-    headers = request_headers(conn)
+    headers = conn |> Map.get(:req_headers, []) |> Request.join_headers()
 
     {conn, resp} =
       case read_body(plug, conn, headers) do
-        {:ok, conn, body} -> {conn, App.handle(app, request(conn, headers, body))}
+        {:ok, conn, body} -> {conn, App.handle(app, request(plug, conn, headers, body))}
         {:too_large, conn} -> {conn, Response.json(%{"error" => "Payload Too Large"}, 413)}
       end
 
@@ -66,34 +66,36 @@ defmodule Lyn.Integration.Plug do
     end
   end
 
-  # A header may come more than once: HTTP/2 sends each cookie in one of its own
-  defp request_headers(conn) do
-    Enum.reduce(Map.get(conn, :req_headers, []), %{}, fn {k, v}, acc ->
-      name = String.downcase(to_string(k))
-      Map.update(acc, name, to_string(v), &(&1 <> if(name == "cookie", do: "; ", else: ", ") <> to_string(v)))
-    end)
-  end
-
-  defp request(conn, headers, body) do
+  defp request(plug, conn, headers, body) do
     query = Map.get(conn, :query_string, "")
     path = Map.get(conn, :request_path, "/")
-
-    peer =
-      case Map.get(conn, :remote_ip) do
-        tuple when is_tuple(tuple) -> :inet.ntoa(tuple) |> to_string()
-        _ -> "127.0.0.1"
-      end
+    remote = conn |> Map.get(:remote_ip) |> address()
 
     Request.new(
       [
         method: Map.get(conn, :method, "GET"),
         uri: if(query != "", do: "#{path}?#{query}", else: path),
         headers: headers,
-        raw_peer: peer,
+        raw_peer: peer(plug, conn, remote),
+        ip: Request.client_ip(remote, Map.get(headers, "x-forwarded-for")),
         https: Map.get(conn, :scheme) == :https
       ] ++ body
     )
   end
+
+  # Who connected, as the web server knows it. conn.remote_ip may be what a plug in front (RemoteIp, Plug.RewriteOn) made
+  # of a header, and a visitor can write any address in that
+  defp peer(plug, conn, remote) do
+    if Code.ensure_loaded?(plug) and function_exported?(plug, :get_peer_data, 1) do
+      conn |> plug.get_peer_data() |> Map.get(:address) |> address()
+    else
+      remote
+    end
+  end
+
+  # "" is nobody known, such as at the other end of a Unix socket
+  defp address(ip) when is_tuple(ip) and tuple_size(ip) in [4, 8], do: ip |> :inet.ntoa() |> to_string()
+  defp address(_), do: ""
 
   # What Request.new/1 should know about the body: its bytes, or what Plug.Parsers made of them when it came first
   defp read_body(plug, conn, headers) do

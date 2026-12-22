@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <sqlite3.h>
 
@@ -16,6 +17,10 @@
 #define OP_EXEC_RAW 2
 #define OP_QUERY    3
 #define OP_CLOSE    4
+#define OP_READ     5
+
+/* The most bytes of rows that a read keeps */
+#define MAX_READ_BYTES (32u * 1024 * 1024)
 
 #define TYPE_NULL   0
 #define TYPE_INT    1
@@ -161,14 +166,23 @@ static void send_error(int code, const char *msg) {
     buf_free(&out);
 }
 
-static void send_empty_ok(sqlite3 *db) {
+/*
+ * SQLite keeps the counts of the last INSERT, UPDATE or DELETE, also after a read or a CREATE TABLE. `before`
+ * is sqlite3_total_changes() from before the statement: if it didn't move, this statement changed nothing.
+ */
+static void buf_counts(Buf *out, sqlite3 *db, int before) {
+    int changed = db && sqlite3_total_changes(db) != before;
+    buf_i64(out, changed ? (int64_t)sqlite3_changes(db) : 0);
+    buf_i64(out, changed ? (int64_t)sqlite3_last_insert_rowid(db) : 0);
+}
+
+static void send_empty_ok(sqlite3 *db, int before) {
     Buf out;
     buf_init(&out);
     buf_u8(&out, 0);
     buf_u32(&out, 0); /* col_count */
     buf_u32(&out, 0); /* row_count */
-    buf_i64(&out, db ? (int64_t)sqlite3_changes(db) : 0);
-    buf_i64(&out, db ? (int64_t)sqlite3_last_insert_rowid(db) : 0);
+    buf_counts(&out, db, before);
     send_frame(&out);
     buf_free(&out);
 }
@@ -225,7 +239,7 @@ static void handle_open(sqlite3 **db_ptr, const uint8_t *req, size_t len) {
         sqlite3_exec(*db_ptr, "PRAGMA journal_mode = WAL;", NULL, NULL, &errmsg);
         if (errmsg) { sqlite3_free(errmsg); errmsg = NULL; }
     }
-    send_empty_ok(*db_ptr);
+    send_empty_ok(*db_ptr, sqlite3_total_changes(*db_ptr));
 }
 
 static void handle_exec_raw(sqlite3 *db, const uint8_t *req, size_t len) {
@@ -243,6 +257,7 @@ static void handle_exec_raw(sqlite3 *db, const uint8_t *req, size_t len) {
     sql[slen] = '\0';
 
     char *errmsg = NULL;
+    int before = sqlite3_total_changes(db);
     int rc = sqlite3_exec(db, sql, NULL, NULL, &errmsg);
     free(sql);
     if (rc != SQLITE_OK) {
@@ -250,7 +265,96 @@ static void handle_exec_raw(sqlite3 *db, const uint8_t *req, size_t len) {
         if (errmsg) sqlite3_free(errmsg);
         return;
     }
-    send_empty_ok(db);
+    send_empty_ok(db, before);
+}
+
+/*
+ * A limit on how long a statement may run. It is kept here, where the statement runs: a caller that only stopped
+ * waiting would leave it running, and get its late answer for the next statement.
+ */
+static double deadline = 0;
+static int timed_out = 0;
+
+static double now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1000000.0;
+}
+
+static int out_of_time(void *unused) {
+    (void)unused;
+    timed_out = now_ms() > deadline;
+    return timed_out;
+}
+
+static void limit_time(sqlite3 *db, uint32_t ms) {
+    timed_out = 0;
+    if (ms == 0) return;
+    deadline = now_ms() + (double)ms;
+    sqlite3_progress_handler(db, 1000, out_of_time, NULL);
+}
+
+static void lift_limit(sqlite3 *db) {
+    sqlite3_progress_handler(db, 0, NULL, NULL);
+}
+
+static void send_db_error(sqlite3 *db, int rc, uint32_t ms) {
+    if (rc == SQLITE_INTERRUPT && timed_out) {
+        char msg[80];
+        snprintf(msg, sizeof(msg), "Stopped: it ran longer than %g second(s)", (double)ms / 1000.0);
+        send_error(rc, msg);
+    } else {
+        send_error(rc, sqlite3_errmsg(db));
+    }
+}
+
+static int only_blanks_after(sqlite3 *db, const char *sql, const char *end) {
+    while (sql < end) {
+        sqlite3_stmt *next = NULL;
+        const char *tail = NULL;
+        int rc = sqlite3_prepare_v2(db, sql, (int)(end - sql), &next, &tail);
+        if (rc != SQLITE_OK || next) {
+            sqlite3_finalize(next);
+            return 0;
+        }
+        if (!tail || tail <= sql) break;
+        sql = tail; /* a lone ';' */
+    }
+    return 1;
+}
+
+static void buf_columns(Buf *out, sqlite3_stmt *stmt, int col_count) {
+    buf_u32(out, (uint32_t)col_count);
+    for (int c = 0; c < col_count; c++) {
+        const char *cname = sqlite3_column_name(stmt, c);
+        if (!cname) cname = "";
+        buf_str(out, cname, strlen(cname));
+    }
+}
+
+static void buf_row(Buf *rows, sqlite3_stmt *stmt, int col_count) {
+    for (int c = 0; c < col_count; c++) {
+        int ct = sqlite3_column_type(stmt, c);
+        if (ct == SQLITE_INTEGER) {
+            buf_u8(rows, TYPE_INT);
+            buf_i64(rows, (int64_t)sqlite3_column_int64(stmt, c));
+        } else if (ct == SQLITE_FLOAT) {
+            buf_u8(rows, TYPE_FLOAT);
+            buf_double(rows, sqlite3_column_double(stmt, c));
+        } else if (ct == SQLITE_TEXT) {
+            const unsigned char *txt = sqlite3_column_text(stmt, c);
+            int nbytes = sqlite3_column_bytes(stmt, c);
+            buf_u8(rows, TYPE_TEXT);
+            buf_str(rows, (const char *)txt, (size_t)nbytes);
+        } else if (ct == SQLITE_BLOB) {
+            const void *blob = sqlite3_column_blob(stmt, c);
+            int nbytes = sqlite3_column_bytes(stmt, c);
+            buf_u8(rows, TYPE_BLOB);
+            buf_str(rows, (const char *)blob, (size_t)nbytes);
+        } else {
+            buf_u8(rows, TYPE_NULL);
+        }
+    }
 }
 
 static void handle_query(sqlite3 *db, const uint8_t *req, size_t len) {
@@ -322,60 +426,114 @@ static void handle_query(sqlite3 *db, const uint8_t *req, size_t len) {
     buf_init(&rows);
     uint32_t row_count = 0;
 
+    int before = sqlite3_total_changes(db);
+
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         row_count++;
-        for (int c = 0; c < col_count; c++) {
-            int ct = sqlite3_column_type(stmt, c);
-            if (ct == SQLITE_NULL) {
-                buf_u8(&rows, TYPE_NULL);
-            } else if (ct == SQLITE_INTEGER) {
-                buf_u8(&rows, TYPE_INT);
-                buf_i64(&rows, (int64_t)sqlite3_column_int64(stmt, c));
-            } else if (ct == SQLITE_FLOAT) {
-                buf_u8(&rows, TYPE_FLOAT);
-                buf_double(&rows, sqlite3_column_double(stmt, c));
-            } else if (ct == SQLITE_TEXT) {
-                const unsigned char *txt = sqlite3_column_text(stmt, c);
-                int nbytes = sqlite3_column_bytes(stmt, c);
-                buf_u8(&rows, TYPE_TEXT);
-                buf_str(&rows, (const char *)txt, (size_t)nbytes);
-            } else if (ct == SQLITE_BLOB) {
-                const void *blob = sqlite3_column_blob(stmt, c);
-                int nbytes = sqlite3_column_bytes(stmt, c);
-                buf_u8(&rows, TYPE_BLOB);
-                buf_str(&rows, (const char *)blob, (size_t)nbytes);
-            } else {
-                buf_u8(&rows, TYPE_NULL);
-            }
-        }
+        buf_row(&rows, stmt, col_count);
     }
 
     if (rc != SQLITE_DONE) {
-        const char *err = sqlite3_errmsg(db);
         buf_free(&rows);
+        send_error(rc, sqlite3_errmsg(db));
         sqlite3_finalize(stmt);
-        send_error(rc, err);
         return;
     }
 
     Buf out;
     buf_init(&out);
     buf_u8(&out, 0);
-    buf_u32(&out, (uint32_t)col_count);
-    for (int c = 0; c < col_count; c++) {
-        const char *cname = sqlite3_column_name(stmt, c);
-        if (!cname) cname = "";
-        buf_str(&out, cname, strlen(cname));
-    }
+    buf_columns(&out, stmt, col_count);
     buf_u32(&out, row_count);
     buf_bytes(&out, rows.data, rows.len);
-    buf_i64(&out, (int64_t)sqlite3_changes(db));
-    buf_i64(&out, (int64_t)sqlite3_last_insert_rowid(db));
+    buf_counts(&out, db, before);
 
     buf_free(&rows);
     sqlite3_finalize(stmt);
     send_frame(&out);
     buf_free(&out);
+}
+
+static int query_only(sqlite3 *db) {
+    sqlite3_stmt *stmt = NULL;
+    int on = 0;
+    if (sqlite3_prepare_v2(db, "PRAGMA query_only", -1, &stmt, NULL) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW) {
+        on = sqlite3_column_int(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+    return on;
+}
+
+/*
+ * One statement that only reads, for Studio's SQL Runner: SQLite refuses it when it writes (query_only, for this one
+ * statement: the app's own come before or after it, never in between). It keeps the first `keep` rows, counts the
+ * others, and stops after `ms`. The two counts at the end are the number of rows it read, and 0.
+ */
+static void handle_read(sqlite3 *db, const uint8_t *req, size_t len) {
+    if (!db) { send_error(SQLITE_MISUSE, "Database not open"); return; }
+    if (len < 12) { send_error(SQLITE_MISUSE, "Invalid READ frame"); return; }
+    uint32_t keep = rd_u32(req);
+    uint32_t ms = rd_u32(req + 4);
+    uint32_t slen = rd_u32(req + 8);
+    const char *sql = (const char *)(req + 12);
+    if (12 + (size_t)slen > len) { send_error(SQLITE_MISUSE, "Truncated SQL"); return; }
+    if (memchr(sql, 0, slen) != NULL) { send_error(SQLITE_MISUSE, "SQL contains NUL byte"); return; }
+
+    int was = query_only(db);
+    sqlite3_exec(db, "PRAGMA query_only = ON", NULL, NULL, NULL);
+    sqlite3_stmt *stmt = NULL;
+    const char *tail = NULL;
+    int64_t count = 0;
+    uint32_t kept = 0;
+    int col_count = 0;
+    const char *problem = NULL;
+    Buf rows;
+    buf_init(&rows);
+    int rc = sqlite3_prepare_v2(db, sql, (int)slen, &stmt, &tail);
+    if (rc == SQLITE_OK && !stmt) {
+        problem = "There is no SQL statement to run";
+    } else if (rc == SQLITE_OK && !only_blanks_after(db, tail, sql + slen)) {
+        problem = "One statement at a time: there is more SQL after the first one";
+    } else if (rc == SQLITE_OK && sqlite3_bind_parameter_count(stmt) > 0) {
+        problem = "The statement has parameters, but no values were given";
+    } else if (rc == SQLITE_OK && !sqlite3_stmt_readonly(stmt)) {
+        problem = "This statement writes to the database";
+    } else if (rc == SQLITE_OK) {
+        col_count = sqlite3_column_count(stmt);
+        limit_time(db, ms);
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            count++;
+            if (kept < keep) {
+                kept++;
+                buf_row(&rows, stmt, col_count);
+                if (rows.len > MAX_READ_BYTES) {
+                    problem = "The rows are larger than 32 MB: select fewer columns, or fewer rows";
+                    break;
+                }
+            }
+        }
+        lift_limit(db);
+    }
+
+    if (problem) {
+        send_error(SQLITE_MISUSE, problem);
+    } else if (rc != SQLITE_DONE) {
+        send_db_error(db, rc, ms);
+    } else {
+        Buf out;
+        buf_init(&out);
+        buf_u8(&out, 0);
+        buf_columns(&out, stmt, col_count);
+        buf_u32(&out, kept);
+        buf_bytes(&out, rows.data, rows.len);
+        buf_i64(&out, count);
+        buf_i64(&out, 0);
+        send_frame(&out);
+        buf_free(&out);
+    }
+    buf_free(&rows);
+    sqlite3_finalize(stmt);
+    if (!was) sqlite3_exec(db, "PRAGMA query_only = OFF", NULL, NULL, NULL);
 }
 
 int main(void) {
@@ -404,12 +562,14 @@ int main(void) {
             handle_exec_raw(db, req + 1, len - 1);
         } else if (op == OP_QUERY) {
             handle_query(db, req + 1, len - 1);
+        } else if (op == OP_READ) {
+            handle_read(db, req + 1, len - 1);
         } else if (op == OP_CLOSE) {
             if (db) {
                 sqlite3_close(db);
                 db = NULL;
             }
-            send_empty_ok(NULL);
+            send_empty_ok(NULL, 0);
             free(req);
             break;
         } else {

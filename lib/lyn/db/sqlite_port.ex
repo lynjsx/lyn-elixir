@@ -13,6 +13,7 @@ defmodule Lyn.Db.SqlitePort do
   @op_exec_raw 2
   @op_query 3
   @op_close 4
+  @op_read 5
 
   # Milliseconds that a statement waits for the transaction of another process
   @max_wait 30_000
@@ -30,6 +31,12 @@ defmodule Lyn.Db.SqlitePort do
   # The server answers within its own time limits, so callers don't need one
   def exec_raw(pid, sql), do: GenServer.call(pid, {{:exec_raw, sql}, who()}, :infinity)
   def query(pid, sql, bindings \\ []), do: GenServer.call(pid, {{:query, sql, bindings}, who()}, :infinity)
+
+  @doc """
+  One statement that only reads: SQLite refuses it when it writes. Keeps the first `keep` rows, each a list of values,
+  and counts them all in `count`. Stopped after `ms` milliseconds.
+  """
+  def read(pid, sql, keep, ms), do: GenServer.call(pid, {{:read, sql, keep, ms}, who()}, :infinity)
 
   @doc "Starts a transaction with `sql` (`BEGIN`) and keeps other processes out until `finish/2`."
   def begin(pid, sql), do: GenServer.call(pid, {{:begin, sql}, who()}, :infinity)
@@ -110,6 +117,15 @@ defmodule Lyn.Db.SqlitePort do
     {:noreply, %{state | waiting: :queue.from_list(waiting)}}
   end
 
+  # An answer that never came would be taken for the next statement's: the connection ends, and the next use opens another
+  def handle_info(:give_up, state) do
+    for {_ref, _timer, _request, _who, from} <- :queue.to_list(state.waiting) do
+      GenServer.reply(from, {:error, {-1, "The connection was closed: SQLite didn't answer in time"}})
+    end
+
+    {:stop, :normal, state}
+  end
+
   def handle_info(_message, state), do: {:noreply, state}
 
   defp may_run?(nil, _who), do: true
@@ -143,6 +159,12 @@ defmodule Lyn.Db.SqlitePort do
       ])
 
     {send_and_recv(state.port, frame), state}
+  end
+
+  defp run({:read, sql, keep, ms}, _who, state) do
+    port = state.port
+    Port.command(port, <<@op_read, keep::big-unsigned-32, ms::big-unsigned-32, byte_size(sql)::big-unsigned-32, sql::binary>>)
+    {await(port, ms + 5_000, &decode_read/1), state}
   end
 
   defp run({:begin, _sql}, _who, %{owner: {_, _}} = state) do
@@ -185,15 +207,20 @@ defmodule Lyn.Db.SqlitePort do
 
   defp send_and_recv(port, frame) do
     Port.command(port, frame)
+    await(port, 30_000, &decode_response/1)
+  end
 
+  defp await(port, ms, decode) do
     receive do
       {^port, {:data, resp}} ->
-        decode_response(resp)
+        decode.(resp)
 
       {^port, {:exit_status, status}} ->
+        send(self(), :give_up)
         {:error, {status, "SQLite port exited unexpectedly with status #{status}"}}
     after
-      30_000 ->
+      ms ->
+        send(self(), :give_up)
         {:error, {-1, "SQLite port query timed out"}}
     end
   end
@@ -244,6 +271,21 @@ defmodule Lyn.Db.SqlitePort do
 
   defp decode_response(other) do
     {:error, {-1, "Malformed SQLite port response (#{byte_size(other)} bytes)"}}
+  end
+
+  defp decode_read(<<0, col_count::big-unsigned-32, rest::binary>>) do
+    {cols, <<kept::big-unsigned-32, rest::binary>>} = decode_strings(col_count, rest, [])
+    {rows, <<count::big-signed-64, _::binary>>} = decode_lists(kept, col_count, rest, [])
+    {:ok, %{columns: cols, rows: rows, count: count}}
+  end
+
+  defp decode_read(other), do: decode_response(other)
+
+  defp decode_lists(0, _width, rest, acc), do: {Enum.reverse(acc), rest}
+
+  defp decode_lists(n, width, rest, acc) do
+    {row, rest} = Enum.map_reduce(List.duplicate(nil, width), rest, fn _, rest -> decode_val(rest) end)
+    decode_lists(n - 1, width, rest, [row | acc])
   end
 
   defp decode_strings(0, rest, acc), do: {Enum.reverse(acc), rest}

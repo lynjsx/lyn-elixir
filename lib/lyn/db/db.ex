@@ -167,6 +167,27 @@ defmodule Lyn.Db do
     end
   end
 
+  @doc """
+  One statement that only reads, for looking around: the database refuses it when it writes, and it is stopped after
+  `:timeout` milliseconds (10 000). Keeps the first `:keep` rows (200), each a list of values in the order of `columns`;
+  `count` is how many there were.
+  """
+  def read(sql, opts \\ []) when is_binary(sql) do
+    check_no_nul!(sql, "SQL")
+    conn_name = opts |> Keyword.get(:connection, "default") |> to_string()
+    conn = ensure_connected!(conn_name)
+    t0 = System.monotonic_time(:microsecond)
+
+    case SqlitePort.read(conn.pid, sql, Keyword.get(opts, :keep, 200), Keyword.get(opts, :timeout, 10_000)) do
+      {:ok, res} ->
+        record_query_log(conn_name, sql, [], t0, res.count)
+        res
+
+      {:error, {code, msg}} ->
+        raise Error, message: msg, code: code
+    end
+  end
+
   defp execute_query(sql, bindings, connection) when is_binary(sql) and is_list(bindings) do
     check_no_nul!(sql, "SQL")
     clean_bindings = check_bindings!(bindings)
@@ -200,6 +221,9 @@ defmodule Lyn.Db do
       v when is_binary(v) ->
         check_no_nul!(v, "SQL binding")
         v
+
+      v when is_integer(v) and v not in -0x8000000000000000..0x7FFFFFFFFFFFFFFF ->
+        raise ArgumentError, "SQL binding is too large for a 64-bit integer: #{v}"
 
       v when is_integer(v) or is_float(v) or is_nil(v) ->
         v

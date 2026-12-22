@@ -1,0 +1,162 @@
+defmodule Lyn.Http.LocalVisitor do
+  @moduledoc """
+  Whether a request comes from this computer, for what only the developer may use: Lyn Studio, hot reloading, and the
+  Admin Console without a password.
+
+  A connection from 127.0.0.1 isn't enough: a tunnel (ngrok, cloudflared) or a reverse proxy runs on this computer too,
+  and connects from 127.0.0.1 for a visitor anywhere. Most say who they connect for in a header, so every address in such
+  a header has to be this computer's as well. The headers can only make a visitor less local: one who connects from
+  elsewhere and sends `X-Forwarded-For: 127.0.0.1` stays remote.
+
+  What passes on no address can't be told from a local browser: raw TCP (`ssh -R`, `ngrok tcp`), and a proxy that isn't
+  set to send `X-Forwarded-For`, such as nginx with only `proxy_pass`.
+  """
+
+  # Headers in which proxies name the visitor's address, in the order in which they are looked at
+  @address_headers [
+    "x-forwarded-for",
+    "x-real-ip",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-client-ip",
+    "x-cluster-client-ip",
+    "fly-client-ip"
+  ]
+
+  @doc """
+  `peer` is the address that connected (`request.raw_peer`), never one from a header; `headers` is a map or a list of
+  name and value.
+  """
+  def local?(peer, headers), do: loopback?(peer) and remote_header(headers) == nil
+
+  @doc "The first header that says the request was made for someone elsewhere, as \"Name: value\", or nil."
+  def remote_header(headers) do
+    # X_Forwarded_For and X.Forwarded.For are X-Forwarded-For to CGI-style servers, so to this too
+    named = for {name, value} <- headers, value = blank_trim(to_string(value)), value != "", do: {header_name(to_string(name)), value}
+    host = Enum.find_value(named, fn {name, value} -> if name == "host", do: host_name(value) end)
+
+    Enum.find_value(@address_headers ++ ["forwarded", "x-forwarded-host"], fn name ->
+      Enum.find_value(named, fn
+        {^name, value} -> if remote_value?(name, value, host), do: "#{title(name)}: #{shown(value)}"
+        _ -> nil
+      end)
+    end)
+  end
+
+  @doc "For a refusal: which header told, when one did. Otherwise nothing."
+  def reason(headers) do
+    case remote_header(headers) do
+      nil ->
+        ""
+
+      header ->
+        ". This request is from another computer, or came through a proxy or tunnel (#{header}): open it at localhost," <>
+          " on the port `lynx serve` shows"
+    end
+  end
+
+  @doc "Whether `address` is this computer's: 127.0.0.0/8 or ::1, also written ::ffff:127.0.0.1."
+  def loopback?(address) when is_binary(address) do
+    case parse_ip(address |> blank_trim() |> String.downcase()) do
+      {127, _, _, _} -> true
+      {0, 0, 0, 0, 0, 0, 0, 1} -> true
+      {0, 0, 0, 0, 0, 0xFFFF, high, _} -> div(high, 256) == 127
+      _ -> false
+    end
+  end
+
+  def loopback?(_), do: false
+
+  @doc "Whether a `Host` header names this computer: localhost, *.localhost, 127.0.0.1 or [::1], with any port."
+  def local_host?(host) when is_binary(host) do
+    case host_name(host) do
+      nil -> false
+      name -> name == "localhost" or String.ends_with?(name, ".localhost") or loopback?(name)
+    end
+  end
+
+  def local_host?(_), do: false
+
+  @doc "Whether `text` is an IP address, written in full: 127.1 and 0x7f.0.0.1 aren't, whatever inet makes of them."
+  def ip?(text) when is_binary(text), do: parse_ip(text) != nil
+
+  @doc "The name in a `Host` header, lowercased, without its port or IPv6 brackets: \"[::1]:8080\" is \"::1\". Or nil."
+  def host_name(host) when is_binary(host) do
+    # (only blanks are cut off: a NUL stays, and makes it a name nobody has)
+    host = host |> blank_trim() |> String.downcase()
+
+    name =
+      case host do
+        "[" <> rest ->
+          case String.split(rest, "]", parts: 2) do
+            [name, _] -> name
+            _ -> ""
+          end
+
+        _ ->
+          case String.split(host, ":") do
+            [name, _port] -> name
+            _ -> host
+          end
+      end
+
+    if name == "", do: nil, else: name
+  end
+
+  def host_name(_), do: nil
+
+  @doc "A header's name with every character other than letters and digits read as `-`, in lower case."
+  def header_name(name), do: for(<<c <- String.downcase(name)>>, into: "", do: if(c in ?a..?z or c in ?0..?9, do: <<c>>, else: "-"))
+
+  defp remote_value?("forwarded", value, _host), do: value |> forwarded_for() |> remote_hop?()
+
+  # A tunnel that asks for localhost here tells the name the visitor used
+  defp remote_value?("x-forwarded-host", value, host) do
+    value
+    |> String.split(",")
+    |> Enum.map(&bare/1)
+    |> Enum.any?(fn name -> name != "" and not local_host?(name) and host_name(name) != host end)
+  end
+
+  defp remote_value?(_address_header, value, _host), do: value |> String.split(",") |> remote_hop?()
+
+  # The address alone, 192.0.2.1:4711 or [2001:db8::1]:4711. Anything more isn't an address ("unknown", "_hidden"), and
+  # counts as remote: a quote the visitor left open can swallow what the proxy added after it
+  defp remote_hop?(hops) do
+    Enum.any?(hops, fn hop ->
+      hop = bare(hop)
+
+      address =
+        case Regex.run(~r/\A(?:\[([^\[\]]+)\]|([^:\[\]]+))(?::\d+)?\z/, hop) do
+          [_, "", plain] -> plain
+          [_, bracketed] -> bracketed
+          nil -> hop
+        end
+
+      hop != "" and not loopback?(address)
+    end)
+  end
+
+  # The for= values of a Forwarded header (RFC 7239)
+  defp forwarded_for(value) do
+    ~r/(?:\A|[;,])\s*for\s*=\s*("[^"]*"|[^;,\s]*)/i |> Regex.scan(value) |> Enum.map(fn [_, address] -> address end)
+  end
+
+  defp parse_ip(text) do
+    if Regex.match?(~r/\A(?:(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}|[0-9a-fA-F:.]*:[0-9a-fA-F:.]*)\z/, text) do
+      case :inet.parse_strict_address(String.to_charlist(text)) do
+        {:ok, address} -> address
+        _ -> nil
+      end
+    end
+  end
+
+  defp blank_trim(text), do: String.replace(text, ~r/\A[ \t]+|[ \t]+\z/, "")
+  defp bare(text), do: String.replace(text, ~r/\A[ \t"]+|[ \t"]+\z/, "")
+  defp title(name), do: name |> String.split("-") |> Enum.map_join("-", &String.capitalize/1)
+
+  defp shown(value) do
+    text = String.replace_invalid(value)
+    if String.length(text) > 100, do: String.slice(text, 0, 100) <> "...", else: text
+  end
+end
