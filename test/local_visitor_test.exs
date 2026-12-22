@@ -1,7 +1,7 @@
 defmodule Lyn.LocalVisitorTest do
   @moduledoc """
   Who counts as the developer at this computer. A tunnel (ngrok, cloudflared) connects from 127.0.0.1 for visitors
-  anywhere: they must not get Studio, hot reloading, the Admin Console without a sign-in, or its quick sign-in.
+  anywhere: they must not get Studio, source maps, the Admin Console without a sign-in, or its quick sign-in.
   """
   use ExUnit.Case, async: false
 
@@ -9,7 +9,7 @@ defmodule Lyn.LocalVisitorTest do
   alias Lyn.Auth.Session
   alias Lyn.Config.Env
   alias Lyn.Db.{Query, Schema, Table}
-  alias Lyn.Http.{App, LocalVisitor, Request, Server}
+  alias Lyn.Http.{App, LocalVisitor, Request, Response, Server}
   alias Lyn.Test.OsProcess
   alias Lyn.Testing.{AppTester, TestResponse}
 
@@ -42,6 +42,8 @@ defmodule Lyn.LocalVisitorTest do
     {"more than an address", %{"host" => "localhost", "x-forwarded-for" => "127.0.0.1:80 203.0.113.9"}},
     {"a name that begins like an address", %{"host" => "localhost", "x-forwarded-for" => "127.0.0.1.evil.test"}},
     {"unknown", %{"host" => "localhost", "x-forwarded-for" => "unknown"}},
+    {"X-Original-Forwarded-For", %{"host" => "localhost", "x-original-forwarded-for" => "203.0.113.9"}},
+    {"another name with the same end", %{"host" => "localhost", "x-forwarded-for" => "127.0.0.1", "x_envoy.cf-connecting-ip" => "203.0.113.9"}},
     {"not text", %{"host" => "localhost", "x-forwarded-for" => <<255, 254>>}},
     {"a NUL", %{"host" => "localhost", "x-forwarded-for" => "127.0.0.1\0"}},
     {"another spelling of the header", %{"host" => "localhost", "x_forwarded.for" => "203.0.113.9"}},
@@ -59,6 +61,8 @@ defmodule Lyn.LocalVisitorTest do
     {"two local proxies", %{"host" => "localhost", "x-forwarded-for" => "127.0.0.1, ::1"}},
     {"a proxy with other headers", %{"host" => "localhost", "forwarded" => "for=\"[::1]:4711\";proto=http", "x-real-ip" => "::1"}},
     {"a proxy that writes spaces", %{"host" => "localhost", "forwarded" => "for = \"127.0.0.1\" ; proto=http , For=127.0.0.1 ;by=\"203.0.113.1\""}},
+    {"another proxy's header with 127.0.0.1", %{"host" => "localhost", "x-original-forwarded-for" => "127.0.0.1"}},
+    {"a name that only looks alike", %{"host" => "localhost", "x-forwarded-for-count" => "2", "xx-real-ip" => "no address", "x-not-forwarded" => "for=203.0.113.9"}},
     {"an empty header", %{"host" => "localhost", "x-forwarded-for" => "", "x-forwarded-host" => " "}}
   ]
 
@@ -118,12 +122,12 @@ defmodule Lyn.LocalVisitorTest do
     test "addresses and hosts of this computer" do
       for ip <- ["127.0.0.1", "127.8.9.10", "::1", "0:0:0:0:0:0:0:1", "::ffff:127.0.0.1", " 127.0.0.1 ", "localhost"], do: assert(LocalVisitor.loopback?(ip), ip)
 
-      for ip <- ["", "128.0.0.1", "10.0.0.1", "0.0.0.0", "::", "::2", "::ffff:10.0.0.1", "2001:db8::1", "127.0.0.1.evil.test", "127.1", "127.0.0.01", "0x7f.0.0.1", "0177.0.0.1", "127.0.0.300", "2130706433", "unknown", "::1%lo0", "127.0.0.1\n", "é", nil],
+      for ip <- ["", "128.0.0.1", "10.0.0.1", "0.0.0.0", "::", "::2", "::ffff:10.0.0.1", "2001:db8::1", "127.0.0.1.evil.test", "127.evil.example", "127.0.0.evil.example", "127.0.0.1%lo0", "127.1", "127.0.0.01", "0x7f.0.0.1", "0177.0.0.1", "127.0.0.300", "2130706433", "unknown", "::1%lo0", "127.0.0.1\n", "é", nil],
           do: refute(LocalVisitor.loopback?(ip), inspect(ip))
 
       for host <- ["localhost", "LOCALHOST:8080", "a.localhost", "127.0.0.1:80", "[::1]", "[::1]:80", "::1"], do: assert(LocalVisitor.local_host?(host), host)
 
-      for host <- ["", ":80", "[]", "[::1", "evil.test", "localhost.evil.test", "evillocalhost", "localhost@evil.test", "192.168.1.5", "0.0.0.0", "[2001:db8::1]", "localhost\0", nil],
+      for host <- ["", ":80", "[]", "[::1", "evil.test", "localhost.evil.test", "127.evil.example", "127.evil.example:8080", "127.0.0.1.evil.test", "[127.evil.example]", "127.1", "0177.0.0.1", "0x7f.0.0.1", "evillocalhost", "localhost@evil.test", "192.168.1.5", "0.0.0.0", "[2001:db8::1]", "localhost\0", nil],
           do: refute(LocalVisitor.local_host?(host), inspect(host))
     end
 
@@ -163,7 +167,7 @@ defmodule Lyn.LocalVisitorTest do
     end
   end
 
-  describe "Studio and hot reloading" do
+  describe "Studio" do
     test "are for this computer", %{project: project} do
       client = project |> hot() |> AppTester.new()
 
@@ -178,8 +182,6 @@ defmodule Lyn.LocalVisitorTest do
       for {name, headers} <- @tunnels do
         assert client |> overview(headers) |> status() == 403, name
         assert client |> AppTester.get("/_lyn/studio", headers) |> status() == 403, name
-        assert client |> hmr(headers) |> status() == 403, name
-        assert client |> hmr(Map.put(headers, "accept", "text/event-stream")) |> status() == 403, name
       end
 
       assert client |> overview(%{"host" => "localhost", "x-real-ip" => "203.0.113.9"}) |> error() =~ "loopback (127.0.0.1 / ::1). This request is from another computer, or came through a proxy or tunnel (X-Real-Ip: 203.0.113.9)"
@@ -190,60 +192,197 @@ defmodule Lyn.LocalVisitorTest do
 
       lan = AppTester.with_ip(client, "192.168.1.20")
       assert lan |> overview(%{"host" => "192.168.1.5:8080", "x-forwarded-for" => "127.0.0.1"}) |> status() == 403
-      assert lan |> hmr(%{"host" => "192.168.1.5:8080"}) |> status() == 403
     end
 
     test "don't take their visitor from a trusted proxy's header", %{project: project} do
       Request.trust_proxies(["127.0.0.1", "192.168.1.0/24"])
       app = project |> hot()
 
-      for peer <- ["192.168.1.20", "127.0.0.1"], path <- ["/_lyn/studio/api/overview", "/_lyn/hmr", "/_lyn/admin/api/schema"] do
+      for peer <- ["192.168.1.20", "127.0.0.1"], path <- ["/_lyn/studio/api/overview", "/_lyn/admin/api/schema"] do
         headers = Map.merge(@studio_call, %{"x-lyn-admin" => "1", "host" => "localhost", "x-forwarded-for" => if(peer == "127.0.0.1", do: "203.0.113.9", else: "127.0.0.1")})
         assert App.handle(app, Request.new(path: path, raw_peer: peer, headers: headers)).status == 403, "#{peer} #{path}"
       end
     end
 
-    test "with a guard, it decides, and the developer's pages still reload", %{project: project} do
+    test "with a guard, it decides, and pages reload for everybody", %{project: project} do
       guard = fn request -> Request.header(request, "x-key") == "k" end
       client = project |> hot(guard: guard) |> AppTester.new()
       {_, tunnel} = hd(@tunnels)
       assert client |> overview(Map.put(tunnel, "x-key", "k")) |> status() == 200
       assert client |> overview(tunnel) |> status() == 403
       assert client |> hmr(Map.put(tunnel, "x-key", "k")) |> status() == 200
-      assert client |> hmr(tunnel) |> status() == 403
+      assert client |> hmr(tunnel) |> status() == 200
       assert client |> hmr(%{"host" => "localhost"}) |> status() == 200
       assert client |> AppTester.get("/", tunnel) |> TestResponse.body() =~ "lyn-hmr"
     end
 
-    test "a guard that asks who is signed in works for hot reloading too", %{project: project} do
-      State.put_global(:auth, :user_resolver, fn id -> %{"id" => id} end)
-      client = project |> hot(guard: fn _ -> Auth.id() == 7 end) |> AppTester.new() |> AppTester.with_ip("172.17.0.1")
-      assert client |> hmr(%{}) |> status() == 403
-      assert client |> AppTester.acting_as(%{"id" => 7}) |> hmr(%{}) |> status() == 200
-    end
-
-    test "pages for others come without the script that asks for changes, and still show mistakes", %{project: project, dir: dir} do
-      client = project |> hot() |> AppTester.new()
-      {_, tunnel} = hd(@tunnels)
-      mine = AppTester.get(client, "/", %{"host" => "localhost"})
-      theirs = AppTester.get(client, "/", tunnel)
-      assert {status(mine), status(theirs)} == {200, 200}
-      assert TestResponse.body(mine) =~ "lyn-hmr"
-      assert TestResponse.body(theirs) =~ "Hello"
-      refute TestResponse.body(theirs) =~ "hmr"
-
-      File.write!(Path.join(dir, "ui/pages/index.lynx"), "def Index() do\n  <h1>Hello</p>\nend\n")
-      assert client |> AppTester.get("/", tunnel) |> status() == 500
-    end
-
-    test "a Host that isn't text is refused", %{project: project} do
+    test "a Host that isn't text, or only begins like an address, is refused", %{project: project} do
       client = project |> hot() |> AppTester.new()
 
-      for host <- [<<255, 254>>, "a\0b"] do
+      for host <- [<<255, 254>>, "a\0b", "127.evil.example", "127.0.0.1.evil.test:8080"] do
         assert client |> overview(%{"host" => host}) |> status() == 403
         assert client |> schema(%{"host" => host}) |> status() == 403
         assert client |> quick(%{"host" => host}) |> status() == 403
       end
+    end
+  end
+
+  describe "hot reloading" do
+    @phone "192.168.1.20"
+
+    # What it sends must stay this little: phones and visitors of a tunnel get it too
+    test "tells a phone and visitors of a tunnel that a file changed, and nothing else", %{project: project, dir: dir} do
+      client = project |> hot() |> AppTester.new()
+      phone = AppTester.with_ip(client, @phone)
+      at_ip = %{"host" => "192.168.1.5:8080"}
+      Env.set("LYN_STUDIO_HOSTS", "abc.example-tunnel.dev")
+
+      for {name, headers} <- @tunnels, do: assert(client |> hmr(headers) |> status() == 200, name)
+
+      before = phone |> hmr(at_ip) |> TestResponse.json()
+      File.write!(Path.join(dir, "ui/pages/index.lynx"), "def Index() do\n  <h1>Secret plans</h1>\nend\n")
+      later = phone |> hmr(at_ip) |> TestResponse.json()
+      assert before["code"] != later["code"] and before["css"] == later["css"]
+
+      for answer <- [before, later] do
+        assert answer |> Map.keys() |> Enum.sort() == ["code", "css"]
+        for {_, print} <- answer, do: assert(print =~ ~r/\A[0-9a-f]{16}\z/)
+      end
+
+      body = phone |> AppTester.get("/", at_ip) |> TestResponse.body()
+      assert body =~ "Secret plans" and body =~ ~s(<meta name="lyn-hmr" content="/_lyn/hmr">) and body =~ "part=hmr"
+    end
+
+    test "asks for a host of this computer, a number or an allowed name, and for no other site", %{project: project} do
+      client = project |> hot() |> AppTester.new()
+
+      for peer <- ["127.0.0.1", @phone],
+          headers <- [
+            %{"host" => "evil.test"},
+            %{"host" => "127.evil.example"},
+            %{"host" => "192.168.1.5", "origin" => "https://evil.test"},
+            %{"host" => "192.168.1.5", "sec-fetch-site" => "cross-site"}
+          ] do
+        assert client |> AppTester.with_ip(peer) |> hmr(headers) |> status() == 403, inspect({peer, headers})
+      end
+    end
+
+    test "opens nothing else to a phone", %{project: project} do
+      phone = project |> hot() |> AppTester.new() |> AppTester.with_ip(@phone)
+      at_ip = %{"host" => "192.168.1.5:8080"}
+      assert phone |> hmr(at_ip) |> status() == 200
+      assert phone |> overview(at_ip) |> status() == 403
+      assert phone |> AppTester.get("/_lyn/studio", at_ip) |> status() == 403
+      assert phone |> schema(at_ip) |> status() == 403
+      users()
+      assert phone |> quick(at_ip) |> status() == 403
+    end
+  end
+
+  describe "source maps" do
+    setup %{dir: dir} do
+      File.write!(Path.join(dir, "ui/pages/index.lynx"), """
+      defp secret_sum(n), do: n + 48151623
+
+      def Index() do
+        n = state(rem(secret_sum(0), 2))
+        <button onClick={fn -> n = n + 1 end}>{n}</button>
+      end
+      """)
+
+      {:ok, project: Project.from_dir(dir)}
+    end
+
+    # The page, and what is in its maps
+    defp page(client, headers) do
+      response = AppTester.get(client, "/", headers)
+      assert status(response) == 200
+      body = TestResponse.body(response)
+      assert body =~ "__lyn.register("
+      maps = ~r/sourceMappingURL=data:application\/json;charset=utf-8;base64,([A-Za-z0-9+\/=]+)/ |> Regex.scan(body) |> Enum.map(fn [_, map] -> Base.decode64!(map) end)
+      {body, Enum.join(maps)}
+    end
+
+    defp refute_source(client, headers, name) do
+      {body, maps} = page(client, headers)
+      assert maps == "", name
+      for text <- ["sourceMappingURL", "sourceURL", "48151623", "index.lynx"], do: refute(body =~ text, "#{name}: #{text}")
+    end
+
+    test "are in the developer's pages only", %{project: project} do
+      client = project |> hot() |> AppTester.new()
+
+      for {name, headers} <- @local do
+        {_, maps} = page(client, headers)
+        assert maps =~ "48151623", name
+      end
+
+      Env.set("LYN_STUDIO_HOSTS", "abc.example-tunnel.dev,myapp.test")
+      for {name, headers} <- @tunnels, do: refute_source(client, headers, name)
+      phone = AppTester.with_ip(client, "192.168.1.20")
+      for host <- ["192.168.1.5:8080", "localhost", "myapp.test"], do: refute_source(phone, %{"host" => host, "x-forwarded-for" => "127.0.0.1"}, "a phone at #{host}")
+      # (and one visitor's answer isn't the next one's)
+      assert client |> page(%{"host" => "myapp.test"}) |> elem(1) =~ "48151623"
+    end
+
+    test "don't reach others through a cache, in either order", %{project: project, dir: dir} do
+      test = self()
+
+      # An app that lets caches keep its pages
+      caching = fn request, next ->
+        response = next.(request)
+        send(test, {:inner, response.headers["Cache-Control"]})
+        Response.with_headers(response, %{"cache-control" => "public, max-age=600", "ETag" => ~s("v1"), "Last-Modified" => "Wed, 23 Dec 2026 00:00:00 GMT"})
+      end
+
+      client = project |> App.new() |> App.use_middleware(caching) |> App.hot() |> AppTester.new()
+      developer = %{"host" => "localhost"}
+      {_, tunnel} = hd(@tunnels)
+
+      # A cache in front, which keeps what it may
+      ask = fn headers, kept ->
+        response = kept || AppTester.get(client, "/", Map.put(headers, "if-none-match", ~s("v1")))
+        assert status(response) == 200
+        names = response.response.headers |> Map.new(fn {name, value} -> {String.downcase(name), value} end)
+        if kept == nil, do: assert_received({:inner, "no-store"})
+        {TestResponse.body(response) =~ "sourceMappingURL", names, if(names["cache-control"] =~ "no-store", do: nil, else: response)}
+      end
+
+      for order <- [[developer, tunnel, developer], [tunnel, developer, tunnel]] do
+        Enum.reduce(order, nil, fn headers, kept ->
+          {maps?, names, kept} = ask.(headers, kept)
+          assert maps? == (headers == developer)
+          assert names["cache-control"] == "no-store"
+          for name <- ["etag", "last-modified", "expires"], do: refute(Map.has_key?(names, name))
+          kept
+        end)
+      end
+
+      # A page without a map is the same for everybody, and stays as the app says
+      File.write!(Path.join(dir, "ui/pages/plain.lynx"), "def Plain() do\n  <p>Hi</p>\nend\n")
+      assert client |> AppTester.get("/plain", developer) |> TestResponse.header("ETag") == ~s("v1")
+    end
+
+    test "aren't for a name that a website can point at this machine, also with a guard", %{project: project} do
+      for opts <- [[], [guard: fn _ -> true end]], host <- ["evil.test", "127.evil.example", "127.0.0.1.evil.test", <<255>>] do
+        project |> hot(opts) |> AppTester.new() |> refute_source(%{"host" => host}, inspect({opts, host}))
+      end
+    end
+
+    test "aren't for others with --no-hot either, or where nobody knows who asks", %{project: project} do
+      Lyn.Runtime.ComponentRegistry.set_debug(true)
+      client = project |> App.new() |> AppTester.new()
+      assert client |> page(%{"host" => "localhost"}) |> elem(1) =~ "48151623"
+      {_, tunnel} = hd(@tunnels)
+      refute_source(client, tunnel, "a tunnel")
+      client |> AppTester.with_ip("192.168.1.20") |> refute_source(%{"host" => "192.168.1.5"}, "a phone")
+
+      # In a view of Phoenix, say, also after a page for the developer in the same process
+      assert client |> page(%{"host" => "localhost"}) |> elem(1) != ""
+      Lyn.Integration.Islands.render("Index")
+      scripts = Lyn.Integration.Islands.scripts()
+      assert scripts =~ "__lyn.register("
+      refute scripts =~ "sourceMappingURL"
     end
   end
 
@@ -511,7 +650,6 @@ defmodule Lyn.LocalVisitorTest do
       ways = [
         {"GET", "/_lyn/studio", "200"},
         {"GET", "/_lyn/studio/api/overview", "200"},
-        {"GET", "/_lyn/hmr", "200"},
         {"POST", "/_lyn/admin/api/dev-login", "200"},
         # (with a users table, the console wants a sign-in)
         {"GET", "/_lyn/admin/api/schema", "401"}
@@ -521,7 +659,7 @@ defmodule Lyn.LocalVisitorTest do
         assert {path, port |> raw(@ok, path, {127, 0, 0, 1}, method) |> code()} == {path, here}
         assert {path, port |> raw(@ok ++ ["X-Forwarded-For: 127.0.0.1"], path, {127, 0, 0, 1}, method) |> code()} == {path, here}
 
-        for line <- ["X-Forwarded-For: 203.0.113.9", "Forwarded: for=203.0.113.9", "Forwarded: for=127.0.0.1 for=203.0.113.9", "CF-Connecting-IP: 203.0.113.9", "X-Forwarded-Host: abc.example-tunnel.dev", "X-FORWARDED-FOR:203.0.113.9"] do
+        for line <- ["X-Forwarded-For: 203.0.113.9", "Forwarded: for=203.0.113.9", "Forwarded: for=127.0.0.1 for=203.0.113.9", "CF-Connecting-IP: 203.0.113.9", "X-Forwarded-Host: abc.example-tunnel.dev", "X-Original-Forwarded-For: 203.0.113.9", "X-FORWARDED-FOR:203.0.113.9"] do
           assert {path, line, port |> raw(@ok ++ [line], path, {127, 0, 0, 1}, method) |> code()} == {path, line, "403"}
         end
       end
@@ -562,7 +700,7 @@ defmodule Lyn.LocalVisitorTest do
     os = OsProcess.start(System.find_executable("elixir"), args, env: [{"LYN_ENV", nil}, {"APP_ENV", nil}, {"LYN_ADMIN_PASSWORD", nil}, {"LYN_ADMIN_PASSWORD_HASH", nil}])
     assert OsProcess.output(os, "_lyn/admin") =~ "Studio: http://localhost:#{port}/_lyn/studio\n  Admin:  http://localhost:#{port}/_lyn/admin"
 
-    for path <- ["/_lyn/studio/api/overview", "/_lyn/hmr", "/_lyn/admin/api/schema"] do
+    for path <- ["/_lyn/studio/api/overview", "/_lyn/admin/api/schema"] do
       assert {path, port |> raw(@ok, path) |> code()} == {path, "200"}
       assert {path, port |> raw(@ok ++ ["X-Forwarded-For: 203.0.113.9"], path) |> code()} == {path, "403"}
 
@@ -570,6 +708,7 @@ defmodule Lyn.LocalVisitorTest do
         for host <- ["localhost", to_string(:inet.ntoa(ip))] do
           lines = ["Host: #{host}", "X-Lyn-Studio: 1", "X-Lyn-Admin: 1", "X-Forwarded-For: 127.0.0.1"]
           assert {path, host, port |> raw(lines, path, ip) |> code()} == {path, host, "403"}
+          assert port |> raw(lines, "/_lyn/hmr", ip) |> code() == "200"
         end
       end
     end

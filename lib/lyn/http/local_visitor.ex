@@ -1,6 +1,6 @@
 defmodule Lyn.Http.LocalVisitor do
   @moduledoc """
-  Whether a request comes from this computer, for what only the developer may use: Lyn Studio, hot reloading, the Admin
+  Whether a request comes from this computer, for what only the developer may use: Lyn Studio, source maps, the Admin
   Console without a sign-in, and its quick sign-in.
 
   A connection from 127.0.0.1 isn't enough: a tunnel (ngrok, cloudflared) or a reverse proxy runs on this computer too,
@@ -12,9 +12,10 @@ defmodule Lyn.Http.LocalVisitor do
   set to send `X-Forwarded-For`, such as nginx with only `proxy_pass`.
   """
 
-  # Headers in which proxies name the visitor's address, in the order in which they are looked at
+  # How the names of the headers end in which proxies pass on the visitor's address (X-Forwarded-For,
+  # X-Original-Forwarded-For), in the order in which they are looked at
   @address_headers [
-    "x-forwarded-for",
+    "forwarded-for",
     "x-real-ip",
     "cf-connecting-ip",
     "true-client-ip",
@@ -35,10 +36,10 @@ defmodule Lyn.Http.LocalVisitor do
     named = for {name, value} <- headers, do: {header_name(to_string(name)), value |> to_string() |> blank_trim()}
     host = Enum.find_value(named, fn {name, value} -> if name == "host", do: host_name(value) end)
 
-    Enum.find_value(@address_headers ++ ["forwarded", "x-forwarded-host"], fn name ->
-      Enum.find_value(named, fn
-        {^name, value} -> if remote_value?(name, value, host), do: "#{title(name)}: #{shown(value)}"
-        _ -> nil
+    Enum.find_value(@address_headers ++ ["forwarded", "x-forwarded-host"], fn known ->
+      Enum.find_value(named, fn {name, value} ->
+        if (name == known or (known in @address_headers and String.ends_with?(name, "-" <> known))) and remote_value?(known, value, host),
+          do: "#{title(name)}: #{shown(value)}"
       end)
     end)
   end

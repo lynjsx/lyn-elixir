@@ -87,13 +87,12 @@ defmodule Lyn.Dev.Studio do
     end
   end
 
-  @doc "Whether this visitor's pages reload by themselves: the developer's, and with a guard those of whom it lets in."
-  def reloads_for?(%__MODULE__{guard: nil}, %Request{} = req), do: LocalVisitor.local?(req.raw_peer, req.headers)
-  def reloads_for?(%__MODULE__{}, %Request{}), do: true
-
-  @doc "What refuses a request to `/_lyn/hmr`, or nil."
-  def refuse_reload(%__MODULE__{} = studio, %Request{} = req) do
-    refuse_request(studio, req) || if(LocalVisitor.local?(req.raw_peer, req.headers), do: nil, else: check_peer_or_guard(studio, req))
+  @doc """
+  Whether this visitor's pages come with source maps, which hold the whole `.lynx` file: the developer's do, at a name that
+  a website can't point at this machine. A guard has no say, and without Studio the names are the same.
+  """
+  def shows_source?(studio, %Request{} = req) do
+    LocalVisitor.local?(req.raw_peer, req.headers) and host_error(%{(studio || %__MODULE__{}) | guard: nil}, req) == nil
   end
 
   defp host_error(%__MODULE__{guard: guard, allowed_hosts: extra}, req) do

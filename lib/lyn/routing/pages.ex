@@ -17,7 +17,6 @@ defmodule Lyn.Routing.Pages do
             rpc_path: "/_lyn/rpc",
             runtime_path: "/_lyn/lyn.js",
             hmr_url: nil,
-            show_mistakes: false,
             lang: "en",
             head_fn: nil
 
@@ -27,7 +26,6 @@ defmodule Lyn.Routing.Pages do
       rpc_path: Keyword.get(opts, :rpc_path, "/_lyn/rpc"),
       runtime_path: Keyword.get(opts, :runtime_path, "/_lyn/lyn.js"),
       hmr_url: Keyword.get(opts, :hmr_url),
-      show_mistakes: Keyword.get(opts, :show_mistakes, Keyword.get(opts, :hmr_url) != nil),
       lang: Keyword.get(opts, :lang, "en"),
       head_fn: Keyword.get(opts, :head_fn)
     }
@@ -65,7 +63,7 @@ defmodule Lyn.Routing.Pages do
 
   defp dispatch_page(pages, routes, req) do
     # In development a file with a mistake in it shows, also when pages could go on with its last version
-    if pages.show_mistakes do
+    if pages.hmr_url != nil do
       with [error | _] <- Project.broken_files(pages.project), do: raise(error)
     end
 

@@ -6,7 +6,7 @@ Compliance matrix against the Lyn common hardening baseline (**H-01 to H-35**), 
 
 | # | Item | Status | Implementation |
 |---|---|---|---|
-| H-01 | Dev tools off in prod, loopback, Host check, same-site, before CORS | Met | `Lyn.Http.App.hot/2` & `studio/2` refuse production; `Studio.refuse_request/2` enforces Host, `Sec-Fetch-Site` and `Origin`, and `Lyn.Http.LocalVisitor` a loopback `raw_peer` and no forwarding header that names another computer, before middleware for both `/_lyn/studio*` and `/_lyn/hmr`. |
+| H-01 | Dev tools off in prod, loopback, Host check, same-site, before CORS | Met | `Lyn.Http.App.hot/2` & `studio/2` refuse production; `Studio.refuse_request/2` enforces Host, `Sec-Fetch-Site` and `Origin`, and `Lyn.Http.LocalVisitor` a loopback `raw_peer` and no forwarding header that names another computer, before middleware. `/_lyn/hmr` has the first three checks: it sends two fingerprints and nothing else. Source maps are only in pages for the visitors Studio lets in without a guard (`Studio.shows_source?/2`). |
 | H-02 | Explicit production detection; no debug output in prod | Met | `Lyn.Config.Env.is_production?/0` (`LYN_ENV` then `APP_ENV` in `production`/`prod`); `ServerRegistry.debug?/0`, `ComponentRegistry.debug?/0`, `ErrorPage`, and Admin dev login all disabled in prod. |
 | H-03 | No default secret; >= 32 bytes in production | Met | `Env.check_secret!/2` refuses empty secrets and secrets < 32 bytes in production for `Auth`, `OAuth`, `LocalDisk`, and `ServiceAuth`. |
 | H-04 | Health endpoints don't disclose runtime versions | Met | API scaffold `/api/health` returns `%{"status" => "ok"}` only; server never emits `X-Powered-By`. |

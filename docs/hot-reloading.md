@@ -26,6 +26,8 @@ Mistakes that the Elixir compiler finds show as well, such as `undefined variabl
 
 An exception while a page renders shows an error page with the source, the stack and the request. Only the development server does this.
 
+The source maps, with which the browser's debugger shows your `.lynx` files, come only with pages that you open on your own machine, at an address that Studio answers at too: they hold whole files, server functions included.
+
 ## How it works
 
 The browser keeps a connection to `/_lyn/hmr` open. The server looks at the files every 150 milliseconds and sends a fingerprint when they changed. No other program is needed.
@@ -38,7 +40,7 @@ A page tells `window` when it was updated:
 </script>
 ```
 
-To look at your app from a phone, start `lynx serve --host=0.0.0.0` and open `http://<your machine's IP address>:8080`. Pages don't reload there by themselves: `/_lyn/hmr` answers only your own machine, as [Studio](studio.md#who-can-open-it) does, so load the page again. The same goes for visitors of a tunnel.
+To look at your app from a phone, start `lynx serve --host=0.0.0.0` and open `http://<your machine's IP address>:8080`. Pages reload there too; [Studio](studio.md#who-can-open-it) stays closed to it. `/_lyn/hmr` tells such a visitor only that a file changed: no names, no content.
 A host name other than `localhost` has to be in `LYN_STUDIO_HOSTS`, or `/_lyn/hmr` refuses it.
 
 ## Switch it off
