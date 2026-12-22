@@ -1,4 +1,4 @@
-# Lyn Elixir (.lynx · v0.4.0)
+# Lyn Elixir (.lynx · v0.4.1)
 
 > Server-first web framework for Elixir 1.18+ / OTP 27+. Pages, components and server functions are written in `.lynx` files: Elixir with JSX markup. The server renders HTML; only interactive components ship JavaScript. No Hex dependencies; SQLite through a small C port. Preview: see docs/limits.md for what doesn't work.
 
@@ -80,6 +80,7 @@ end
 - `/_lyn/admin` shows functions marked `@admin`: types stats, table, chart, log, detail, form, import, action, custom. Only the console can call such a function, unless it has `@auth`/`@permission` of its own, which then decide, or `@admin public: true`.
 - `Lyn.Admin.register("id", fn args -> ... end, opts)` makes one that only the console can call.
 - In production `"admin": {"ability": "admin"}` in `lyn.json` turns it on, with `Lyn.Auth.define_gate("admin", fn user -> user["role"] == "admin" end)`. Being signed in to the app isn't enough to enter.
+- In development, Studio, source maps and the console without a sign-in are only for your own computer, not visitors of a tunnel. For those: `LYN_ADMIN_PASSWORD` and the tunnel's name in `LYN_ADMIN_HOSTS`.
 - Permission Objects are names such as `orders.refund`, given to roles and groups in the console. Check them with `permission="orders.refund"` on an element, `@permission "orders.refund"` above a function or component, and `is_allowed("orders.refund")` / `isAllowed(...)` in code. Wildcards: `*`, `orders.*`. Alternatives: `a|b`.
 
 ## Production

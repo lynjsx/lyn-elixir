@@ -11,8 +11,8 @@ defmodule Lyn.HardeningBaselineTest do
   alias Lyn.Config.Env
   alias Lyn.Db
   alias Lyn.Db.{Schema, Table}
-  alias Lyn.Dev.{ErrorPage, Profiler, Studio}
-  alias Lyn.Http.{App, Cors, Outbound, Request, Response, SecurityHeaders}
+  alias Lyn.Dev.{ErrorPage, Profiler}
+  alias Lyn.Http.{App, Cors, LocalVisitor, Outbound, Request, Response, SecurityHeaders}
   alias Lyn.Live
   alias Lyn.Mail.{Message, SmtpTransport}
   alias Lyn.Project
@@ -57,8 +57,8 @@ defmodule Lyn.HardeningBaselineTest do
   test "H-01..H-05: Dev tools production refusal, secret strength, PBKDF2, session rotation, CSRF" do
     Env.set("LYN_ENV", "production")
     assert_raise RuntimeError, fn -> App.refuse_in_production!("Studio") end
-    assert Studio.loopback_ip?("127.0.0.1")
-    refute Studio.loopback_ip?("8.8.8.8")
+    assert LocalVisitor.loopback?("127.0.0.1")
+    refute LocalVisitor.loopback?("8.8.8.8")
 
     assert_raise RuntimeError, fn -> Env.check_secret!("short", "LYN_SECRET") end
     Env.reset()

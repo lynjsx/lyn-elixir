@@ -1,11 +1,11 @@
 defmodule Lyn.Http.App do
   @moduledoc """
   Standalone HTTP front controller matching `phpeir`'s exact dispatch & security order:
-  1. Studio (`/_lyn/studio*`, raw peer IP, BEFORE middleware/CORS/SecurityHeaders, off in prod — H-01)
-  2. HMR (`/_lyn/hmr`, raw peer IP, `Studio.refuse_request`, BEFORE middleware/CORS, off in prod — H-01)
+  1. Studio (`/_lyn/studio*`, for this computer only, BEFORE middleware/CORS/SecurityHeaders, off in prod — H-01)
+  2. HMR (`/_lyn/hmr`, tells only that a file changed, `Studio.refuse_request`, BEFORE middleware/CORS, off in prod — H-01)
   3. Session load + Default `SecurityHeaders` (H-05) + Global Middleware Pipeline + Profiler
   4. RPC (`/_lyn/rpc`)
-  5. Admin Console (`/_lyn/admin*`, raw peer IP, fail-closed in prod)
+  5. Admin Console (`/_lyn/admin*`, without a sign-in for this computer only, fail-closed in prod)
   6. Realtime `Live` (`/_lyn/live`, GET only, 1..32 channels, deny-by-default, ETag 304, native SSE — H-19)
   7. Runtime JS (`/_lyn/lyn.js`, `?part=nav|hmr`, immutable cache)
   8. Dev refresh + `Server-Timing`
@@ -123,6 +123,8 @@ defmodule Lyn.Http.App do
     State.reset_request_state()
     # Who is asking may be in the request itself (see Auth.use_stateless_token/1)
     State.pput(:lyn_req_current, req)
+    # (asked of the request as it came, before any middleware)
+    if ComponentRegistry.debug?(), do: State.pput(:lyn_source_maps, Studio.shows_source?(app.studio, req))
 
     try do
       cond do
@@ -154,7 +156,7 @@ defmodule Lyn.Http.App do
                   dispatch_core(app, r)
                 end)
 
-              apply_default_security_headers(app, inner, req)
+              app |> apply_default_security_headers(inner, req) |> keep_versions_apart()
             rescue
               e ->
                 if app.profiler do
@@ -190,7 +192,9 @@ defmodule Lyn.Http.App do
   defp dispatch_core(app, req) do
     Mesh.boot_from_env()
     # Functions marked @admin ask the console who may call them, at every way in
-    if app.admin, do: State.pput(:lyn_admin_panel, app.admin)
+    # (hot/2 may be called before or after admin/2)
+    admin = app.admin && %{app.admin | development: app.hmr != nil}
+    if admin, do: State.pput(:lyn_admin_panel, admin)
     State.pput(:lyn_req_current, req)
     path = req.path
 
@@ -205,7 +209,7 @@ defmodule Lyn.Http.App do
       # 2. Admin Console
       app.admin != nil and AdminPanel.handles?(app.admin, path) ->
         Project.boot(app.project)
-        AdminPanel.handle(app.admin, req)
+        AdminPanel.handle(admin, req)
 
       # 3. Realtime Live endpoint (H-19)
       path == Live.path() ->
@@ -258,8 +262,19 @@ defmodule Lyn.Http.App do
                 head_fn: app.head_fn
               )
 
-            Pages.handle(pages, req)
+            pages |> Pages.handle(req) |> keep_versions_apart()
         end
+    end
+  end
+
+  # In development a page is one thing for the developer, with source maps, and another for everybody else: no cache may
+  # give one's to the other. Said to the app's middleware, which may keep pages, and again after it
+  defp keep_versions_apart(resp) do
+    if State.pget(:lyn_two_versions, false) do
+      headers = Map.reject(resp.headers, fn {name, _} -> String.downcase(name) in ["cache-control", "etag", "last-modified", "expires"] end)
+      Response.with_header(%{resp | headers: headers}, "Cache-Control", "no-store")
+    else
+      resp
     end
   end
 

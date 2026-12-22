@@ -173,6 +173,16 @@ Without an icon, a tab gets one that fits its name.
 
 Under `lynx serve` the console only answers your own machine. Without a `users` table it is open to you. With one, you sign in with an account, or pick one whose `role` is `admin`, `super`, `superadmin`, `super_admin` or `owner` from a list, without a password.
 
+That list is only for you, at this computer:
+
+- The address in the browser has to be `localhost`, a name ending in `.localhost`, `127.0.0.1` or `[::1]`. A name in `LYN_ADMIN_HOSTS` or `allowed_hosts` isn't enough.
+- It is gone once `LYN_ADMIN_PASSWORD` or `LYN_ADMIN_PASSWORD_HASH`, `ability`, `guard` or `authenticate` is set. Sign in with that instead. A sign-in made from the list ends then too.
+- Visitors of a tunnel or proxy that says whom it connects for (ngrok and cloudflared do) don't get it, and without one of these settings they don't get the console at all.
+
+To show the console to somebody through a tunnel, set `LYN_ADMIN_PASSWORD`, and put the tunnel's name in `LYN_ADMIN_HOSTS`: in development, the console answers only at `localhost`, at addresses in numbers and at the names you list there, with a password too.
+
+**Tunnels and proxies that pass on no address open the console to everyone they let in.** [Which those are, and what a proxy of your own has to send](studio.md#tunnels-and-proxies).
+
 ### In production
 
 Say in `lyn.json` who may enter, and [`lynx start`](getting-started.md#production) has the console:
@@ -209,7 +219,7 @@ Being signed in to your app is not enough to get in. Who is, depends on what you
 | `prefix` | Another address than `/_lyn/admin` |
 | `allowed_hosts` | The host names it answers on. `LYN_ADMIN_HOSTS` does the same |
 | `auto_discover`, `include_all` | Find functions by their names (`true`); show every endpoint and function (`false`) |
-| `require_login` | `true` or `false` instead of deciding by the options above |
+| `require_login` | `true` or `false` instead of deciding by the options above. In development, a console without a login only answers your own machine |
 
 Without any gate, the app refuses to start in production:
 

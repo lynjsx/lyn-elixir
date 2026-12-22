@@ -29,6 +29,8 @@ function part(name, api) {
 
 // --- live() ------------------------------------------------------------------------------------------------------------
 
+const elements = [];
+
 // One tab: answers are what the server gives for the next polls, asked is what it was asked
 function tab(answers = []) {
   const asked = [];
@@ -46,7 +48,7 @@ function tab(answers = []) {
   };
   const lyn = { callServer: async () => null };
   const live = part('live', { lyn, report() {} });
-  const el = (connected = true) => ({ isConnected: connected });
+  const el = (connected = true) => { elements.push({ isConnected: connected }); return elements.at(-1); };
   const follow = (channel, cursor, state = {}, element = el()) => { live.bind(state, { v: { channel, cursor } }, element); return { state, el: element }; };
   return { lyn, live, asked, sources, follow, poll: () => lyn.live.refresh(), bc: () => channels[0], hear: (m) => channels[0].onmessage({ data: m }) };
 }
@@ -139,6 +141,7 @@ await test('live: an event that comes while the last one is being fetched is fet
   let calls = 0;
   const done = [];
   const el = { isConnected: true };
+  elements.push(el);
   t.lyn.callServer = () => { calls++; return new Promise((r) => done.push(r)); };
   const state = {};
   t.live.bind(state, { v: { channel: 'a', cursor: 1, rpc: 'list' } }, el);
@@ -221,6 +224,10 @@ await test('call: an upload goes out as a form, shows its progress, and the last
   assert.equal(sent[3].aborted, true);
   delete global.XMLHttpRequest;
 });
+
+// The tabs above go on polling, with whatever global.fetch is by then: a late poll was the first request that the tests
+// below saw. Without elements on the page they stop
+for (const el of elements) el.isConnected = false;
 
 // --- nav ---------------------------------------------------------------------------------------------------------------
 

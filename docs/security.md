@@ -36,7 +36,7 @@ end
 | Uploads that pretend | The type comes from the content. Stored files get a random name and a harmless ending |
 | Large or deep requests | 1 MB, or 50 MB for uploads; JSON up to 64 levels deep |
 | Requests that Lyn makes | Certificates are checked, redirects aren't followed. Addresses of this machine and of private networks are refused, except those that you configured for services, storage and live hubs. A host name that leads to such an address isn't noticed: check the URLs that visitors give you |
-| Development tools | Studio and hot reloading refuse to start in production. Studio answers only your own machine |
+| Development tools | Studio and hot reloading refuse to start in production. Studio, source maps and the console without a login are only for your own machine, and not for visitors of a tunnel or proxy that passes their address on. [Some pass on none](studio.md#tunnels-and-proxies) |
 
 ## Headers
 

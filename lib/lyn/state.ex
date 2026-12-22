@@ -37,6 +37,8 @@ defmodule Lyn.State do
     :lyn_comp_counter,
     :lyn_comp_prefix,
     :lyn_req_current,
+    :lyn_source_maps,
+    :lyn_two_versions,
     :lyn_live_track,
     :lyn_live_deferred,
     :lyn_db_tx_depth,
