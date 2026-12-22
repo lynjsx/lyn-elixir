@@ -81,6 +81,7 @@ defmodule Lyn.Test.FakeRedis do
   end
 
   defp run("GET", [k], d), do: {value(d, k), d}
+  defp run("STRLEN", [k], d), do: {byte_size(value(d, k) || ""), d}
   defp run("DEL", keys, d), do: {Enum.count(keys, &Map.has_key?(d, &1)), Map.drop(d, keys)}
 
   defp run("TTL", [k], d) do
