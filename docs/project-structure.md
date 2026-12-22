@@ -141,3 +141,12 @@ These commands and pages changed with the layout:
 - The Admin Console is named `<name> Admin`, unless `title` says otherwise.
 - The Admin Console no longer shows a function without an address that no page calls just because it is named
   `admin_something`. Put `@admin` above it.
+
+These rules became stricter. An app that relied on the old ones has to change something:
+
+- `require_login: false` in production needs a `guard` or an `ability`. With only `LYN_ADMIN_PASSWORD_HASH` or
+  `authenticate`, nobody was asked for the password and everyone could come in: the console now answers everyone with
+  403. Remove `require_login: false` to have people sign in.
+- A role or group that doesn't exist can't be given any more: `Permissions.create_user_group`, `set_group_roles`,
+  `assign_role_to_user` and the others raise an `ArgumentError` such as `Role #9 not found.`
+- The server answers 400 to a request with two `Content-Length` or `Transfer-Encoding` headers, as it did for two `Host` headers.

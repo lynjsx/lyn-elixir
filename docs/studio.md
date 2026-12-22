@@ -42,7 +42,7 @@ Lyn.Auth.configure(impersonatable_accounts: fn limit -> MyApp.Accounts.sample(li
 - What you look at is what you install: the branch is looked up once, and everything is read at that commit.
 - Each install is written down in `lyn-ui.lock.json` next to `lyn.json`, with the commit and the hashes of the file. Commit it with your code. Installing again at a commit that is in there must give the same file, or nothing is written.
 - A component that needs others of its repository says which ones are missing. A file that is there stays, unless you ask to replace it.
-- **A demo runs code from that repository on your computer.** For another repository than Lyn's own, Studio asks first. The demo runs in a process of its own, without your `.env` and the environment's secrets, in a new empty folder, for 10 seconds at most, and shows in a frame that can't reach Studio. That is no container: only try what you would also install.
+- **A demo runs code from that repository on your computer.** For another repository than Lyn's own, Studio asks first. The demo runs in a process of its own, without your `.env` and the environment's secrets, in a new empty folder, for 10 seconds at most, and shows in a frame that can't reach Studio. Code that calls more than what builds a page (files, processes, the network) isn't run, and macOS keeps the process from them as well. That is no container: only try what you would also install.
 - Without a connection, or when GitHub's limit for anonymous requests is reached (60 an hour), the tab says so. The rest of Studio works.
 
 ## The component graph

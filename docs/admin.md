@@ -221,7 +221,7 @@ Being signed in to your app is not enough to get in. Who is, depends on what you
 | `prefix` | Another address than `/_lyn/admin` |
 | `allowed_hosts` | The host names it answers on. `LYN_ADMIN_HOSTS` does the same |
 | `auto_discover`, `include_all` | Find functions by their names (`true`); show every endpoint and function (`false`) |
-| `require_login` | `true` or `false` instead of deciding by the options above. In development, a console without a login only answers your own machine |
+| `require_login` | `true` or `false` instead of deciding by the options above. With `false`, a `guard` or an `ability` decides alone. Without those, the console answers only your own machine in development, and nobody in production: a password that nobody is asked for keeps nobody out |
 
 Without any gate, the app refuses to start in production:
 
