@@ -31,6 +31,8 @@ function part(name, api) {
 
 // --- live() ------------------------------------------------------------------------------------------------------------
 
+const elements = [];
+
 // One tab: answers are what the server gives for the next polls, asked is what it was asked
 function tab(answers = []) {
   const asked = [];
@@ -238,6 +240,10 @@ await test('call: an upload goes out as a form, shows its progress, and the last
   assert.equal(sent[3].aborted, true);
   delete global.XMLHttpRequest;
 });
+
+// The tabs above go on polling, with whatever global.fetch is by then: a late poll was the first request that the tests
+// below saw. Without elements on the page they stop
+for (const el of elements) el.isConnected = false;
 
 // --- nav ---------------------------------------------------------------------------------------------------------------
 

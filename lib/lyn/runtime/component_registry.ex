@@ -174,13 +174,20 @@ defmodule Lyn.Runtime.ComponentRegistry do
     if used == [] do
       ""
     else
+      # A source map holds the whole file, server functions included: only for the developer (see Studio.shows_source?/2)
+      maps? = State.pget(:lyn_source_maps, false)
+
       js_parts =
         used
         |> Enum.uniq()
         |> Enum.map(fn fqn ->
-          case get(fqn) do
-            nil -> ""
-            entry -> if debug?() and is_binary(entry[:debug_js]) and entry[:debug_js] != "", do: entry[:debug_js], else: entry[:js] || ""
+          entry = get(fqn) || %{}
+
+          if debug?() and entry[:debug_js] not in [nil, ""] do
+            State.pput(:lyn_two_versions, true)
+            if maps?, do: entry[:debug_js], else: entry[:js]
+          else
+            entry[:js] || ""
           end
         end)
         |> Enum.reject(&(&1 == ""))

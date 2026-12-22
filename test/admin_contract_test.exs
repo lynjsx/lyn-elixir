@@ -240,7 +240,10 @@ defmodule Lyn.AdminContractTest do
         assert {action, {403, "Missing X-Lyn-Admin header"}} == {action, refused(client, :admin, action, nil, %{"x-lyn-admin" => "yes"})}
         for site <- ["cross-site", "same-site", <<255>>, "same-origin, cross-site"], do: assert({action, {403, "Cross-site requests to Lyn Admin are not allowed"}} == {action, refused(client, :admin, action, nil, %{"sec-fetch-site" => site})})
         for origin <- ["http://evil.example", "http://127.0.0.1:81", "https://localhost", "junk", <<255, 0>>], do: assert({action, origin, 403} == {action, origin, client |> refused(:admin, action, nil, %{"origin" => origin}) |> elem(0)})
+        # (which ends the quick sign-in that was used there)
         assert {403, _} = refused(client, :admin, action, nil, %{"host" => "evil.example"})
+        assert {401, _} = refused(client, :admin, "schema")
+        sign_in(client)
       end
 
       for {action, allowed, method} <- [

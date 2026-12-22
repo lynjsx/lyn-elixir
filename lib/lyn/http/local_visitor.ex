@@ -1,7 +1,7 @@
 defmodule Lyn.Http.LocalVisitor do
   @moduledoc """
-  Whether a request comes from this computer, for what only the developer may use: Lyn Studio, the Admin Console without a
-  password, and its quick sign-in.
+  Whether a request comes from this computer, for what only the developer may use: Lyn Studio, source maps, the Admin
+  Console without a sign-in, and its quick sign-in.
 
   A connection from 127.0.0.1 isn't enough: a tunnel (ngrok, cloudflared) or a reverse proxy runs on this computer too,
   and connects from 127.0.0.1 for a visitor anywhere. Most say who they connect for in a header, so every address in such
@@ -12,9 +12,10 @@ defmodule Lyn.Http.LocalVisitor do
   set to send `X-Forwarded-For`, such as nginx with only `proxy_pass`.
   """
 
-  # Headers in which proxies name the visitor's address, in the order in which they are looked at
+  # How the names of the headers end in which proxies pass on the visitor's address (X-Forwarded-For,
+  # X-Original-Forwarded-For), in the order in which they are looked at
   @address_headers [
-    "x-forwarded-for",
+    "forwarded-for",
     "x-real-ip",
     "cf-connecting-ip",
     "true-client-ip",
@@ -32,13 +33,13 @@ defmodule Lyn.Http.LocalVisitor do
   @doc "The first header that says the request was made for someone elsewhere, as \"Name: value\", or nil."
   def remote_header(headers) do
     # X_Forwarded_For and X.Forwarded.For are X-Forwarded-For to CGI-style servers, so to this too
-    named = for {name, value} <- headers, value = blank_trim(to_string(value)), value != "", do: {header_name(to_string(name)), value}
+    named = for {name, value} <- headers, do: {header_name(to_string(name)), value |> to_string() |> blank_trim()}
     host = Enum.find_value(named, fn {name, value} -> if name == "host", do: host_name(value) end)
 
-    Enum.find_value(@address_headers ++ ["forwarded", "x-forwarded-host"], fn name ->
-      Enum.find_value(named, fn
-        {^name, value} -> if remote_value?(name, value, host), do: "#{title(name)}: #{shown(value)}"
-        _ -> nil
+    Enum.find_value(@address_headers ++ ["forwarded", "x-forwarded-host"], fn known ->
+      Enum.find_value(named, fn {name, value} ->
+        if (name == known or (known in @address_headers and String.ends_with?(name, "-" <> known))) and remote_value?(known, value, host),
+          do: "#{title(name)}: #{shown(value)}"
       end)
     end)
   end
@@ -55,9 +56,11 @@ defmodule Lyn.Http.LocalVisitor do
     end
   end
 
-  @doc "Whether `address` is this computer's: 127.0.0.0/8 or ::1, also written ::ffff:127.0.0.1."
+  @doc "Whether `address` is this computer's: 127.0.0.0/8 or ::1, also written ::ffff:127.0.0.1, or `localhost`."
   def loopback?(address) when is_binary(address) do
-    case parse_ip(address |> blank_trim() |> String.downcase()) do
+    address = address |> blank_trim() |> String.downcase()
+
+    case if(address == "localhost", do: {127, 0, 0, 1}, else: parse_ip(address)) do
       {127, _, _, _} -> true
       {0, 0, 0, 0, 0, 0, 0, 1} -> true
       {0, 0, 0, 0, 0, 0xFFFF, high, _} -> div(high, 256) == 127
@@ -80,45 +83,38 @@ defmodule Lyn.Http.LocalVisitor do
   @doc "Whether `text` is an IP address, written in full: 127.1 and 0x7f.0.0.1 aren't, whatever inet makes of them."
   def ip?(text) when is_binary(text), do: parse_ip(text) != nil
 
-  @doc "The name in a `Host` header, lowercased, without its port or IPv6 brackets: \"[::1]:8080\" is \"::1\". Or nil."
+  @doc """
+  The name in a `Host` header, lowercased, without its port or IPv6 brackets: "[::1]:8080" is "::1". Nil when it is no
+  name with maybe a port: `localhost:80@evil.example` and `[::1].evil.example` name nothing.
+  """
   def host_name(host) when is_binary(host) do
-    # (only blanks are cut off: a NUL stays, and makes it a name nobody has)
+    # (only blanks are cut off: a NUL stays, and makes it no name)
     host = host |> blank_trim() |> String.downcase()
 
-    name =
-      case host do
-        "[" <> rest ->
-          case String.split(rest, "]", parts: 2) do
-            [name, _] -> name
-            _ -> ""
-          end
-
-        _ ->
-          case String.split(host, ":") do
-            [name, _port] -> name
-            _ -> host
-          end
-      end
-
-    if name == "", do: nil, else: name
+    case Regex.run(~r/\A(?:\[([^\[\]]*)\](?::\d*)?|([^:]*:[^:]*:.*)|([\w\-\x80-\xff][\w.\-\x80-\xff]*)(?::\d*)?)\z/, host) do
+      [_, "", "", name] -> name
+      [_, "", bare] -> address6(bare)
+      [_, bracketed] -> address6(bracketed)
+      nil -> nil
+    end
   end
 
   def host_name(_), do: nil
 
-  @doc "A header's name with every character other than letters and digits read as `-`, in lower case."
-  def header_name(name), do: for(<<c <- String.downcase(name)>>, into: "", do: if(c in ?a..?z or c in ?0..?9, do: <<c>>, else: "-"))
+  defp address6(text), do: if(String.contains?(text, ":") and ip?(text), do: text)
 
-  defp remote_value?("forwarded", value, _host), do: value |> forwarded_for() |> remote_hop?()
+  # A header's name with every character other than letters and digits read as `-`, in lower case
+  defp header_name(name), do: for(<<c <- String.downcase(name)>>, into: "", do: if(c in ?a..?z or c in ?0..?9, do: <<c>>, else: "-"))
 
-  # A tunnel that asks for localhost here tells the name the visitor used
-  defp remote_value?("x-forwarded-host", value, host) do
-    value
-    |> String.split(",")
-    |> Enum.map(&bare/1)
-    |> Enum.any?(fn name -> name != "" and not local_host?(name) and host_name(name) != host end)
-  end
+  defp remote_value?("forwarded", value, host), do: value |> forwarded("for") |> remote_hop?() or value |> forwarded("host") |> other_host?(host)
+  defp remote_value?("x-forwarded-host", value, host), do: value |> String.split(",") |> other_host?(host)
 
   defp remote_value?(_address_header, value, _host), do: value |> String.split(",") |> remote_hop?()
+
+  # A tunnel that asks for localhost here tells the name the visitor used
+  defp other_host?(names, host) do
+    names |> Enum.map(&bare/1) |> Enum.any?(fn name -> name != "" and not local_host?(name) and (host == nil or host_name(name) != host) end)
+  end
 
   # The address alone, 192.0.2.1:4711 or [2001:db8::1]:4711. Anything more isn't an address ("unknown", "_hidden"), and
   # counts as remote: a quote the visitor left open can swallow what the proxy added after it
@@ -137,11 +133,14 @@ defmodule Lyn.Http.LocalVisitor do
     end)
   end
 
-  # The for= values of a Forwarded header (RFC 7239)
-  defp forwarded_for(value) do
-    ~r/(?:\A|[;,])\s*for\s*=\s*("[^"]*"|[^;,\s]*)/i |> Regex.scan(value) |> Enum.map(fn [_, address] -> address end)
-  end
+  # The for= or host= values of a Forwarded header (RFC 7239), each up to the next separator: what follows an address
+  # (`for=127.0.0.1 for=203.0.113.9`, `for="127.0.0.1"x`) belongs to it, and makes it unreadable
+  defp forwarded(value, "for"), do: values(~r/(?:\A|[;,])\s*for\s*=\s*([^;,]*)/i, value)
+  defp forwarded(value, "host"), do: values(~r/(?:\A|[;,])\s*host\s*=\s*([^;,]*)/i, value)
 
+  defp values(pattern, value), do: pattern |> Regex.scan(value) |> Enum.map(fn [_, found] -> found end)
+
+  # (written in full: 127.1 and 0x7f.0.0.1 are no addresses here, whatever inet makes of them)
   defp parse_ip(text) do
     if Regex.match?(~r/\A(?:(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}|[0-9a-fA-F:.]*:[0-9a-fA-F:.]*)\z/, text) do
       case :inet.parse_strict_address(String.to_charlist(text)) do
@@ -152,7 +151,8 @@ defmodule Lyn.Http.LocalVisitor do
   end
 
   defp blank_trim(text), do: String.replace(text, ~r/\A[ \t]+|[ \t]+\z/, "")
-  defp bare(text), do: String.replace(text, ~r/\A[ \t"]+|[ \t"]+\z/, "")
+  # (without the pair of quotes around it: one that is only opened stays, and makes it unreadable)
+  defp bare(text), do: Regex.replace(~r/\A"(.*)"\z/s, blank_trim(text), "\\1") |> blank_trim()
   defp title(name), do: name |> String.split("-") |> Enum.map_join("-", &String.capitalize/1)
 
   defp shown(value) do

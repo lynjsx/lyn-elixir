@@ -28,7 +28,7 @@ defmodule Lyn.Admin.Access do
   nothing protects answers this machine only.
   """
   def refusal(%AdminPanel{} = panel, %Request{} = req) do
-    local? = not own_rule?(panel) and (not env_credentials?() or development?(panel))
+    local? = open?(panel) or (not own_rule?(panel) and (not env_credentials?() or development?(panel)))
     allowed = Gate.allowed_names(panel.allowed_hosts, @hosts_env)
     host = if local? or allowed != [], do: Gate.refused_host(req, allowed, numbers: local?)
 
@@ -82,6 +82,10 @@ defmodule Lyn.Admin.Access do
       open?(panel) ->
         {:ok, %{user: Auth.user(), full: true}}
 
+      # (a password or authenticator that nobody is asked for protects nothing)
+      panel.require_login == false and explicit?(panel) ->
+        {:forbidden, "In production, require_login: false needs a guard or an ability: otherwise everyone could come in."}
+
       true ->
         {:forbidden, "The console needs a guard, an ability, an authenticator or LYN_ADMIN_PASSWORD_HASH."}
     end
@@ -92,8 +96,14 @@ defmodule Lyn.Admin.Access do
 
   defp own_rule?(panel), do: panel.guard != nil or panel.ability != nil or panel.authenticate != nil
 
-  @doc "A console in development that only the developer's computer protects."
-  def open?(%AdminPanel{} = panel), do: panel.allow_loopback_dev and not explicit?(panel) and not Env.is_production?()
+  @doc """
+  A console in development that only the developer's computer protects: nothing says who may come in, or
+  `require_login: false` says that nobody signs in.
+  """
+  def open?(%AdminPanel{} = panel), do: not Env.is_production?() and (unruled?(panel) or (panel.require_login == false and not own_guard?(panel)))
+
+  defp unruled?(panel), do: panel.allow_loopback_dev and not explicit?(panel)
+  defp own_guard?(panel), do: panel.guard != nil or panel.ability != nil
 
   @doc "Whether the app is being developed here: with hot reloading, or without anything that says who may come in."
   def development?(%AdminPanel{} = panel), do: not Env.is_production?() and (panel.allow_loopback_dev or panel.development)
@@ -135,7 +145,7 @@ defmodule Lyn.Admin.Access do
   @doc "A developer for whom the quick sign-in would work at localhost, but not at the name in the address."
   def quick_at_localhost?(%AdminPanel{} = panel, %Request{} = req), do: developer?(panel, req) and not this_computer?(req) and users_table?()
 
-  defp developer?(panel, req), do: open?(panel) and LocalVisitor.local?(req.raw_peer, req.headers)
+  defp developer?(panel, req), do: not Env.is_production?() and unruled?(panel) and LocalVisitor.local?(req.raw_peer, req.headers)
 
   defp this_computer?(req) do
     host = Request.header(req, "host", "")

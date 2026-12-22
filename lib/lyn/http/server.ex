@@ -64,14 +64,7 @@ defmodule Lyn.Http.Server do
   end
 
   defp serve_client(sock, handler, max_body_override) do
-    peer_ip =
-      case :inet.peername(sock) do
-        {:ok, {ip_tuple, _port}} -> :inet.ntoa(ip_tuple) |> to_string()
-        # (nobody knows who that is, so not the developer)
-        _ -> ""
-      end
-
-    case read_http_request(sock, peer_ip, max_body_override) do
+    case read_http_request(sock, peer_ip(sock), max_body_override) do
       {:ok, req} ->
         resp =
           case handler do
@@ -92,6 +85,15 @@ defmodule Lyn.Http.Server do
     end
   after
     :gen_tcp.close(sock)
+  end
+
+  @doc false
+  def peer_ip(sock) do
+    case :inet.peername(sock) do
+      {:ok, {ip_tuple, _port}} -> :inet.ntoa(ip_tuple) |> to_string()
+      # Gone already: nobody knows who that was, so not the developer
+      _ -> ""
+    end
   end
 
   defp read_http_request(sock, peer_ip, max_body_override) do
@@ -184,12 +186,12 @@ defmodule Lyn.Http.Server do
     end
   end
 
-  # A header that comes twice is joined. A line that isn't "Name: value" makes the request a bad one: left out, or read
-  # another way than a proxy in front read it, it could hide who the request is for (see Lyn.Http.LocalVisitor)
+  # A line that isn't "Name: value", or a second Host or length, makes the request a bad one (RFC 9112): left out, or read another
+  # way than a proxy in front read it, it could hide who the request is for (see Lyn.Http.LocalVisitor)
   defp parse_headers(lines) do
     pairs =
       Enum.map(lines, fn line ->
-        case Regex.run(~r/\A([!#$%&'*+\-.^_`|~0-9A-Za-z]+):([^\r\n]*)\z/s, line) do
+        case Regex.run(~r/\A([!#$%&'*+\-.^_`|~0-9A-Za-z]+):([^\r\n]*)\z/, line) do
           [_, name, value] -> {name, String.replace(value, ~r/\A[ \t]+|[ \t]+\z/, "")}
           nil -> :error
         end

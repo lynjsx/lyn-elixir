@@ -81,6 +81,8 @@ defmodule Lyn.Admin.AdminPanel do
     cond do
       refusal != nil ->
         {:refused, why} = refusal
+        # (a quick sign-in whose cookie is used from elsewhere is over)
+        SignIn.current(panel, req)
         error(403, why)
 
       sub == "/login" ->

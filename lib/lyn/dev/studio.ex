@@ -112,6 +112,15 @@ defmodule Lyn.Dev.Studio do
     if studio.guard == nil or allowed != [], do: Gate.refused_host(req, allowed, numbers: studio.guard == nil)
   end
 
+  @doc """
+  Whether this visitor's pages come with source maps, which hold the whole `.lynx` file: the developer's do, at a name that
+  a website can't point at this machine. A guard has no say, and without Studio the names are the same.
+  """
+  def shows_source?(studio, %Request{} = req) do
+    allowed = Gate.allowed_names((studio || %__MODULE__{}).allowed_hosts, @hosts_env)
+    LocalVisitor.local?(req.raw_peer, req.headers) and Gate.refused_host(req, allowed, numbers: true) == nil
+  end
+
   defp refuse_other_origin(req) do
     if Gate.other_origin?(req), do: refuse("Cross-origin requests to Lyn Studio are not allowed")
   end

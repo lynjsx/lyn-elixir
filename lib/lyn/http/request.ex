@@ -54,7 +54,7 @@ defmodule Lyn.Http.Request do
       end
 
     body = Keyword.get(opts, :body, "") |> to_string()
-    raw_peer = to_string(Keyword.get(opts, :raw_peer) || Keyword.get(opts, :ip) || "")
+    raw_peer = to_string(Keyword.get(opts, :raw_peer) || Keyword.get(opts, :ip))
     ip = Keyword.get(opts, :ip) || client_ip(raw_peer, Map.get(headers, "x-forwarded-for"))
 
     init_files = Keyword.get(opts, :files, %{})
@@ -219,7 +219,7 @@ defmodule Lyn.Http.Request do
         mesh_ip
 
       nil ->
-        peer_ip = strip_ip_port(peer || "127.0.0.1")
+        peer_ip = peer_address(peer)
         trusted = trusted_proxies()
 
         if trusted == [] or not is_binary(forwarded_for) or String.trim(forwarded_for) == "" or
@@ -237,6 +237,10 @@ defmodule Lyn.Http.Request do
         end
     end
   end
+
+  # Nobody known connected (a Unix socket): that counts as the proxy on this computer, as far as proxies go
+  defp peer_address(peer) when peer in [nil, ""], do: "127.0.0.1"
+  defp peer_address(peer), do: strip_ip_port(peer)
 
   defp walk_xff([], _trusted, fallback), do: fallback
 
@@ -256,7 +260,7 @@ defmodule Lyn.Http.Request do
 
   def secure?(%__MODULE__{} = req) do
     trusted = trusted_proxies()
-    peer = strip_ip_port(req.raw_peer)
+    peer = peer_address(req.raw_peer)
 
     if trusted != [] and ("*" in trusted or ip_in_ranges?(peer, trusted)) do
       proto = header(req, "x-forwarded-proto", "") |> String.split(",") |> hd() |> String.trim() |> String.downcase()
@@ -483,7 +487,7 @@ defmodule Lyn.Http.Request do
   end
 
   def valid_ip?(ip) when is_binary(ip) do
-    match?({:ok, _}, :inet.parse_address(String.to_charlist(ip)))
+    String.valid?(ip) and match?({:ok, _}, :inet.parse_address(String.to_charlist(ip)))
   end
 
   def ip_in_ranges?(ip, ranges) when is_binary(ip) and is_list(ranges) do

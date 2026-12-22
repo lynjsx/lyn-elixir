@@ -92,19 +92,10 @@ Studio can read your database and act as any user, so it is strict:
 
 - It isn't there in production. `App.studio/2 (Lyn Studio) is refused in production` stops an app that tries.
 - Only requests from your own machine are answered. Others read `Lyn Studio is restricted to localhost unless an explicit guard is configured`, and why.
+- That leaves out visitors of a tunnel or proxy that says whom it connects for. ngrok, cloudflared and reverse proxies connect from your machine for visitors anywhere, so Studio also reads the address that they pass on (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `X-Original-Forwarded-For`, `Forwarded` and the like). When it isn't this computer's, or `X-Forwarded-Host` or `Forwarded` names another host than the one asked for, the answer is `403` and says which header it was. A name in `LYN_STUDIO_HOSTS` doesn't change that.
 - The address has to be `localhost`, a name ending in `.localhost`, or an IP address. A name such as `myapp.test` is refused, since any website could point its name at your machine. Allow yours with
   `LYN_STUDIO_HOSTS=myapp.test`; `lynx serve --host=myapp.test` allows its own.
-- Not through a tunnel or a proxy that says whom it connects for. ngrok, cloudflared and reverse proxies connect from your machine for visitors anywhere. Studio reads whom they connect for (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `Forwarded` and the like), and refuses unless that is this computer too. It does the same when `X-Forwarded-Host` names another host than the one asked for.
 - Calls from pages of other sites are refused. Calls that change something, run SQL or show a secret (`db/query`, `env/reveal`, migrations, the queue, the cache, impersonation, installs) also have to be a `POST` with the `X-Lyn-Studio: 1` header, which only Studio's own page sends.
-
-**What passes on no address opens Studio to everyone it lets in**, because nothing tells its visitors from you. Never put these in front of a development server that others can reach: a raw TCP forward (`ssh -R`, `ngrok tcp`, a port forwarded in a router), or a proxy that isn't set to pass the address on, such as nginx with only `proxy_pass`. A proxy on your own computer needs these lines (Apache passes the address on by itself; add `ProxyPreserveHost On`):
-
-```nginx
-proxy_set_header Host $host;
-proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-```
-
-To use Studio on another machine, bring its port to your own computer (`ssh -L 8080:127.0.0.1:8080 user@machine`) and open `http://localhost:8080/_lyn/studio`.
 
 To open it to others, for example in a container, start the app from a script with a guard. `request` is the whole request:
 
@@ -115,6 +106,24 @@ app =
 ```
 
 With a guard, the rule about your own machine no longer holds, and `allowed_hosts` should name the hosts you use.
+
+### Tunnels and proxies
+
+**What passes on no address opens Studio to everyone it lets in**, because nothing tells its visitors from you. Never put these in front of a development server that others can reach:
+
+- a raw TCP forward: `ssh -R`, `ngrok tcp`, or a port forwarded in a router
+- a proxy that isn't set to pass the address on, such as nginx with only `proxy_pass`
+
+A proxy on your own machine has to send the name you browse to and the visitor's address. In nginx:
+
+```nginx
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+```
+
+Apache passes the address on by itself; add `ProxyPreserveHost On`.
+
+To use Studio on another machine, bring its port to yours with `ssh -L 8080:127.0.0.1:8080 user@machine` and open `http://localhost:8080/_lyn/studio`.
 
 ## Good to know
 
