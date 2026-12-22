@@ -171,7 +171,7 @@ end
 defmodule Lyn.Lsp.Server do
   @moduledoc "LSP 3.17 JSON-RPC 2.0 server over stdio (`lynx lsp`)."
 
-  alias Lyn.Lsp.Analyzer
+  alias Lyn.Lsp.{Analyzer, HostCheck}
 
   @version "0.3.0"
 
@@ -206,30 +206,29 @@ defmodule Lyn.Lsp.Server do
 
       "textDocument/didOpen" ->
         td = params["textDocument"] || %{}
-        uri = td["uri"] || ""
-        text = td["text"] || ""
-        docs = Map.put(state.docs, uri, text)
-        diag = Analyzer.diagnostics(uri, text)
-        {[notify("textDocument/publishDiagnostics", %{"uri" => uri, "diagnostics" => diag})], %{state | docs: docs}}
+        text_changed(td["uri"] || "", td["text"] || "", 0, state)
 
       "textDocument/didChange" ->
         uri = get_in(params, ["textDocument", "uri"]) || ""
         text = case params["contentChanges"] do [%{"text" => t} | _] -> t; _ -> Map.get(state.docs, uri, "") end
-        docs = Map.put(state.docs, uri, text)
-        diag = Analyzer.diagnostics(uri, text)
-        {[notify("textDocument/publishDiagnostics", %{"uri" => uri, "diagnostics" => diag})], %{state | docs: docs}}
+        text_changed(uri, text, nil, state)
 
       "textDocument/didSave" ->
         uri = get_in(params, ["textDocument", "uri"]) || ""
-        text = params["text"] || Map.get(state.docs, uri, "")
-        docs = Map.put(state.docs, uri, text)
-        diag = Analyzer.diagnostics(uri, text)
-        {[notify("textDocument/publishDiagnostics", %{"uri" => uri, "diagnostics" => diag})], %{state | docs: docs}}
+        text_changed(uri, params["text"] || Map.get(state.docs, uri, ""), 0, state)
 
       "textDocument/didClose" ->
         uri = get_in(params, ["textDocument", "uri"]) || ""
         docs = Map.delete(state.docs, uri)
-        {[notify("textDocument/publishDiagnostics", %{"uri" => uri, "diagnostics" => []})], %{state | docs: docs}}
+
+        case state do
+          %{checker: pid} when is_pid(pid) ->
+            HostCheck.closed(pid, uri)
+            {[], %{state | docs: docs}}
+
+          _ ->
+            {[notify("textDocument/publishDiagnostics", %{"uri" => uri, "diagnostics" => []})], %{state | docs: docs}}
+        end
 
       "textDocument/completion" ->
         uri = get_in(params, ["textDocument", "uri"]) || ""
@@ -261,6 +260,22 @@ defmodule Lyn.Lsp.Server do
     end
   end
 
+  # Lyn's diagnostics at once. With a checker (the server over stdio), it publishes them, and then the Elixir compiler's
+  # (`delay` ms after the change; nil: its usual delay after typing).
+  defp text_changed(uri, text, delay, state) do
+    docs = Map.put(state.docs, uri, text)
+    diag = Analyzer.diagnostics(uri, text)
+
+    case state do
+      %{checker: pid} when is_pid(pid) ->
+        HostCheck.changed(pid, uri, text, diag, delay)
+        {[], %{state | docs: docs}}
+
+      _ ->
+        {[notify("textDocument/publishDiagnostics", %{"uri" => uri, "diagnostics" => diag})], %{state | docs: docs}}
+    end
+  end
+
   def frame(map) when is_map(map) do
     json = JSON.encode!(map)
     "Content-Length: #{byte_size(json)}\r\n\r\n#{json}"
@@ -269,15 +284,21 @@ defmodule Lyn.Lsp.Server do
   def run_stdio do
     # Messages are bytes with their number in front. With any other encoding, Erlang converts them on the way.
     :ok = :io.setopts(:standard_io, encoding: :latin1)
-    loop(%{docs: %{}, shutdown: false, exit: false})
+    # (it writes every message, so that the compiler's diagnostics never overtake newer ones)
+    {:ok, checker} = HostCheck.start_link(fn message -> IO.binwrite(:stdio, frame(message)) end)
+    loop(%{docs: %{}, shutdown: false, exit: false, checker: checker})
   end
 
-  defp loop(%{exit: true, shutdown: shutdown?}), do: if(shutdown?, do: 0, else: 1)
+  defp loop(%{exit: true, shutdown: shutdown?, checker: checker}) do
+    GenServer.call(checker, :busy?)
+    if(shutdown?, do: 0, else: 1)
+  end
 
   defp loop(state) do
     case read_frame() do
       :eof ->
-        if state.shutdown, do: 0, else: 0
+        GenServer.call(state.checker, :busy?)
+        0
 
       {:ok, raw} ->
         {replies, next_state} =
@@ -286,7 +307,7 @@ defmodule Lyn.Lsp.Server do
             _ -> {[rpc_error(nil, -32700, "Parse error")], state}
           end
 
-        Enum.each(replies, fn r -> IO.binwrite(:stdio, frame(r)) end)
+        Enum.each(replies, &HostCheck.write(state.checker, &1))
         loop(next_state)
     end
   end
