@@ -59,10 +59,12 @@ defmodule Lyn.EdgeCasesTest do
       for _ <- 1..2, do: Queue.dispatch("broken", %{"n" => 9_007_199_254_740_993}, max_attempts: 1)
       Queue.work("default", max_jobs: 10, stop_when_empty: true)
       assert [%{"id" => one}, %{"id" => two}] = Queue.failed()
+      # (the database would take these for the number)
+      for id <- ["#{one}.0", one + 0.0, "0#{one}", " #{one}", "#{one}\0", "x", nil, %{}, [one]], do: assert({id, nil, false} == {id, Queue.retry_failed(id), Queue.forget(id)})
       assert 4 |> at_once(fn -> Queue.retry_failed(one) end) |> Enum.count(& &1) == 1
       assert 4 |> at_once(fn -> Queue.forget(two) end) |> Enum.count(& &1) == 1
       assert %{"pending" => 1, "failed" => 0} = Queue.stats()
-      for id <- [one, "#{one}.0", "x\0", nil, 1.5, %{}], do: assert({id, nil} == {id, Queue.retry_failed(id)})
+      assert Queue.retry_failed(one) == nil
     end
 
     test "two requests open one database" do

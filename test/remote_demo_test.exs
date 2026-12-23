@@ -174,6 +174,26 @@ defmodule Lyn.RemoteDemoTest do
       # Erlang gets no node name, and its own files only
       assert not Enum.any?(rest, &(&1 in ~w(-sname -name -setcookie -remsh)))
     end
+
+    # (macOS always has its own)
+    if match?({_, :linux}, :os.type()) do
+      test "says why when this Linux can't confine a program" do
+        package = Path.join(System.tmp_dir!(), "lyn_package_#{System.unique_integer([:positive])}")
+        program = Path.join(package, "priv/lyn_sqlite_port")
+        File.mkdir_p!(Path.dirname(program))
+        File.write!(program, "#!/bin/sh\necho 'No demo runs here: this Linux has no Landlock'\nexit 77\n")
+        File.chmod!(program, 0o755)
+        before = System.get_env("LYN_PACKAGE_ROOT")
+        System.put_env("LYN_PACKAGE_ROOT", package)
+
+        on_exit(fn ->
+          if before, do: System.put_env("LYN_PACKAGE_ROOT", before), else: System.delete_env("LYN_PACKAGE_ROOT")
+          File.rm_rf!(package)
+        end)
+
+        assert said(demo("<p>x</p>")) == "No demo runs here: this Linux has no Landlock"
+      end
+    end
   end
 
   describe "a demo is refused before it runs" do

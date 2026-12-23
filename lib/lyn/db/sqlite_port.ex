@@ -18,6 +18,8 @@ defmodule Lyn.Db.SqlitePort do
   # Milliseconds that a statement waits for the transaction of another process
   @max_wait 30_000
 
+  @gone "The connection to the database was closed: its program ended or didn't answer. The next statement opens another"
+
   @type_null 0
   @type_int 1
   @type_float 2
@@ -29,20 +31,27 @@ defmodule Lyn.Db.SqlitePort do
   end
 
   # The server answers within its own time limits, so callers don't need one
-  def exec_raw(pid, sql), do: GenServer.call(pid, {{:exec_raw, sql}, who()}, :infinity)
-  def query(pid, sql, bindings \\ []), do: GenServer.call(pid, {{:query, sql, bindings}, who()}, :infinity)
+  def exec_raw(pid, sql), do: call(pid, {:exec_raw, sql})
+  def query(pid, sql, bindings \\ []), do: call(pid, {:query, sql, bindings})
 
   @doc """
   One statement that only reads: SQLite refuses it when it writes. Keeps the first `keep` rows, each a list of values,
   and counts them all in `count`. Stopped after `ms` milliseconds.
   """
-  def read(pid, sql, keep, ms), do: GenServer.call(pid, {{:read, sql, keep, ms}, who()}, :infinity)
+  def read(pid, sql, keep, ms), do: call(pid, {:read, sql, keep, ms})
 
   @doc "Starts a transaction with `sql` (`BEGIN`) and keeps other processes out until `finish/2`."
-  def begin(pid, sql), do: GenServer.call(pid, {{:begin, sql}, who()}, :infinity)
+  def begin(pid, sql), do: call(pid, {:begin, sql})
 
   @doc "Ends the transaction with `sql`. A `COMMIT` that fails leaves it open, for a `ROLLBACK`."
-  def finish(pid, sql), do: GenServer.call(pid, {{:finish, sql}, who()}, :infinity)
+  def finish(pid, sql), do: call(pid, {:finish, sql})
+
+  # (an exit would carry the statement and its values into logs)
+  defp call(pid, request) do
+    GenServer.call(pid, {request, who()}, :infinity)
+  catch
+    :exit, _ -> {:error, {-1, @gone}}
+  end
 
   defp who, do: [self() | Process.get(:"$callers", [])]
 
@@ -61,6 +70,8 @@ defmodule Lyn.Db.SqlitePort do
     path = Keyword.fetch!(opts, :path)
     wal = if Keyword.get(opts, :wal, false), do: 1, else: 0
     bin = port_binary()
+    # (when its program dies, those who wait are told: see :give_up)
+    Process.flag(:trap_exit, true)
 
     port =
       Port.open({:spawn_executable, bin}, [
@@ -117,10 +128,13 @@ defmodule Lyn.Db.SqlitePort do
     {:noreply, %{state | waiting: :queue.from_list(waiting)}}
   end
 
+  # (between two statements)
+  def handle_info({:EXIT, port, _reason}, %{port: port} = state), do: handle_info(:give_up, state)
+
   # An answer that never came would be taken for the next statement's: the connection ends, and the next use opens another
   def handle_info(:give_up, state) do
     for {_ref, _timer, _request, _who, from} <- :queue.to_list(state.waiting) do
-      GenServer.reply(from, {:error, {-1, "The connection was closed: SQLite didn't answer in time"}})
+      GenServer.reply(from, {:error, {-1, @gone}})
     end
 
     {:stop, :normal, state}
@@ -163,7 +177,7 @@ defmodule Lyn.Db.SqlitePort do
 
   defp run({:read, sql, keep, ms}, _who, state) do
     port = state.port
-    Port.command(port, <<@op_read, keep::big-unsigned-32, ms::big-unsigned-32, byte_size(sql)::big-unsigned-32, sql::binary>>)
+    tell(port, <<@op_read, keep::big-unsigned-32, ms::big-unsigned-32, byte_size(sql)::big-unsigned-32, sql::binary>>)
     {await(port, ms + 5_000, &decode_read/1), state}
   end
 
@@ -206,8 +220,15 @@ defmodule Lyn.Db.SqlitePort do
   end
 
   defp send_and_recv(port, frame) do
-    Port.command(port, frame)
+    tell(port, frame)
     await(port, 30_000, &decode_response/1)
+  end
+
+  # (a port that is gone has left a message, which `await/3` finds)
+  defp tell(port, frame) do
+    Port.command(port, frame)
+  rescue
+    ArgumentError -> false
   end
 
   defp await(port, ms, decode) do
@@ -218,6 +239,10 @@ defmodule Lyn.Db.SqlitePort do
       {^port, {:exit_status, status}} ->
         send(self(), :give_up)
         {:error, {status, "SQLite port exited unexpectedly with status #{status}"}}
+
+      {:EXIT, ^port, _reason} ->
+        send(self(), :give_up)
+        {:error, {-1, @gone}}
     after
       ms ->
         send(self(), :give_up)

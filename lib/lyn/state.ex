@@ -42,6 +42,7 @@ defmodule Lyn.State do
     :lyn_live_track,
     :lyn_live_deferred,
     :lyn_db_tx_depth,
+    :lyn_db_tx_on,
     :lyn_db_after_commit,
     :lyn_db_query_log_req,
     :lyn_route,

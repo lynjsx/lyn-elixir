@@ -148,6 +148,7 @@ defmodule Lyn.Db do
     disconnect(nil)
     State.clear_global(@ns)
     State.pdelete(:lyn_db_tx_depth)
+    State.pdelete(:lyn_db_tx_on)
     State.pdelete(:lyn_db_after_commit)
     State.pdelete(:lyn_db_query_log_req)
     :ok
@@ -300,7 +301,8 @@ defmodule Lyn.Db do
 
   # Whatever ends the function, also a throw or an exit, the transaction ends with it
   defp attempt_transaction(fun, conn, begin_sql) do
-    control(&SqlitePort.begin/2, begin_sql, conn)
+    pid = control(&SqlitePort.begin/2, begin_sql, conn)
+    State.pput(:lyn_db_tx_on, Map.put(State.pget(:lyn_db_tx_on, %{}), conn, pid))
     set_tx_level(conn, 1)
 
     try do
@@ -363,8 +365,12 @@ defmodule Lyn.Db do
     t0 = System.monotonic_time(:microsecond)
 
     case send.(conn.pid, sql) do
-      {:ok, res} -> record_query_log(conn_name, sql, [], t0, res.changes)
-      {:error, {code, msg}} -> raise Error, message: msg, code: code
+      {:ok, res} ->
+        record_query_log(conn_name, sql, [], t0, res.changes)
+        conn.pid
+
+      {:error, {code, msg}} ->
+        raise Error, message: msg, code: code
     end
   end
 
@@ -546,6 +552,10 @@ defmodule Lyn.Db do
   defp short(text, most), do: if(byte_size(text) > most, do: text |> binary_part(0, most) |> :binary.copy(), else: text)
 
   defp ensure_connected!(name) do
+    on = if transaction_level(name) > 0, do: State.pget(:lyn_db_tx_on, %{})[name]
+    # The first half of a transaction went with its connection: the rest must not be written on another one
+    if on != nil and not Process.alive?(on), do: raise(Error, message: "The connection to the database was closed in the middle of a transaction", code: -1)
+
     case State.get_global(@ns, {:conn, name}) do
       %{pid: pid} = conn when is_pid(pid) ->
         if Process.alive?(pid) do

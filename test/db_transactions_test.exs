@@ -130,22 +130,62 @@ defmodule Lyn.DbTransactionsTest do
       id
     end
 
-    test "that statement fails and the next one gets another" do
+    defp kill, do: System.cmd("kill", ["-9", to_string(program())])
+    defp why(fun), do: (try do fun.() rescue e in Db.Error -> Exception.message(e) end)
+
+    test "the next statement gets another one, or fails and the one after it does" do
       add("before")
       id = program()
-      System.cmd("kill", ["-9", to_string(id)])
-      # (whether the end was known before the statement or came in its place)
-      results = for n <- 1..3, do: (try do add("#{n}") rescue Db.Error -> :failed catch :exit, _ -> :exited end)
+      kill()
+      results = for n <- 1..3, do: why(fn -> add("#{n}") end)
       assert List.last(results) == 1, inspect(results)
+      assert Enum.all?(results, &(&1 == 1 or &1 =~ ~r/closed|exited/)), inspect(results)
       assert program() != id
       assert "before" in values()
     end
 
+    test "a statement that runs says so, without its values" do
+      long = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT COUNT(*) FROM n WHERE i = ?"
+      running = Task.async(fn -> why(fn -> Db.select(long, ["S3cret"]) end) end)
+      Process.sleep(100)
+      reading = Task.async(fn -> why(fn -> Db.read("SELECT 1") end) end)
+      # (while the server waits for the answer it says nothing about itself)
+      {:links, links} = Process.info(State.get_global(:db, {:conn, "default"}).pid, :links)
+      port = Enum.find(links, &is_port/1)
+      Process.sleep(100)
+      {:os_pid, id} = Port.info(port, :os_pid)
+      System.cmd("kill", ["-9", to_string(id)])
+      for answer <- Task.await_many([running, reading], 5000), do: assert(is_binary(answer) and answer =~ ~r/closed|exited/ and not (answer =~ "S3cret"), inspect(answer))
+      assert add("after") == 1
+    end
+
+    test "the rest of a transaction isn't written without its beginning" do
+      add("before")
+
+      message =
+        why(fn ->
+          Db.transaction(fn ->
+            add("first half")
+            kill()
+            for _ <- 1..3, do: why(fn -> add("second half") end)
+            # (somebody else has opened the database again meanwhile)
+            spawn_monitor(fn -> add("another's") end)
+            assert_receive {:DOWN, _, _, _, :normal}, 5000
+            add("second half")
+          end)
+        end)
+
+      assert message == "The connection to the database was closed in the middle of a transaction"
+      refute Db.in_transaction?()
+      assert values() == ["before", "another's"]
+      assert Db.transaction(fn -> add("next") end) == 1
+    end
+
     test "those who wait for a transaction are told, and nothing waits for ever" do
       pid = holding(fn -> receive do: (:go -> add("more")) end)
-      waiting = for n <- 1..3, do: Task.async(fn -> (try do add("#{n}") rescue e in Db.Error -> Exception.message(e) end) end)
+      waiting = for n <- 1..3, do: Task.async(fn -> why(fn -> add("#{n}") end) end)
       Process.sleep(100)
-      System.cmd("kill", ["-9", to_string(program())])
+      kill()
       send(pid, :go)
       assert_receive {:DOWN, _, _, ^pid, _}, 5000
       for answer <- Task.await_many(waiting, 5000), do: assert(answer == 1 or answer =~ ~r/closed|exited/, inspect(answer))
