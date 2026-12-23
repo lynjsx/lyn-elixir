@@ -233,8 +233,7 @@ defmodule Lyn.Http.Server do
 
   # ...and what came with it: the next piece may be in the same packet
   defp read_at_least(_sock, buf, target) when byte_size(buf) >= target do
-    <<body::binary-size(^target), more::binary>> = buf
-    {:ok, body, more}
+    {:ok, binary_part(buf, 0, target), binary_part(buf, target, byte_size(buf) - target)}
   end
 
   defp read_at_least(sock, buf, target) do
