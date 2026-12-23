@@ -51,6 +51,16 @@ defmodule Lyn.BrowserCodeTest do
     assert html == ~S(<p title="a\b 1">\1\x\1|d\d &quot;1&quot; #{n}) <> "\n" <> ~S(|s\1|C:\new\t #{name} &quot;q&quot; \|C:\new\c\n #{name} &quot;q&quot; \|k\1</p>)
   end
 
+  test "a text with a value in it can hold characters that Elixir only takes as numbers" do
+    src = ~S'''
+    def Odd(n) do
+      <p>{"\u202A#{n}\u2028\u2069"}|{"\r\n\t\0#{n}\e\""}</p>
+    end
+    '''
+
+    assert render(src, "Odd", %{"n" => 1}) == "<p>\u202A1\u2028\u2069|\r\n\t\0" <> "1\e&quot;</p>"
+  end
+
   defp component(body), do: "def C(rows, user) do\n  n = state(1)\n#{body}\nend\n"
 
   test "what the browser can't do is refused at its line" do

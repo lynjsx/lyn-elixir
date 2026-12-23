@@ -1276,7 +1276,14 @@ defmodule Lyn.Compiler.FileCompiler do
     Enum.any?(parts, &is_tuple/1) and Enum.all?(parts, &(is_binary(&1) or match?({:"::", _, [{{:., _, [Kernel, :to_string]}, _, [_]}, {:binary, _, _}]}, &1)))
   end
 
-  defp escaped(part) when is_binary(part), do: part |> String.replace("\\", "\\\\") |> String.replace("\#{", "\\\#{")
+  # (characters that change the direction of writing, or end a line, are refused by Elixir as they are)
+  @not_written ~w(2028 2029 202A 202B 202C 202D 202E 2066 2067 2068 2069)
+
+  defp escaped(part) when is_binary(part) do
+    part = part |> String.replace("\\", "\\\\") |> String.replace("\#{", "\\\#{")
+    Enum.reduce(@not_written, part, fn code, part -> String.replace(part, <<String.to_integer(code, 16)::utf8>>, "\\u{#{code}}") end)
+  end
+
   defp escaped(part), do: part
 
   # The code the server runs is written out again from what was parsed, so its lines aren't those of the .lynx file.
