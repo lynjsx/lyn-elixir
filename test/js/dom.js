@@ -19,6 +19,7 @@ class Event {
 
 class Node {
   constructor(doc) { this.ownerDocument = doc; this.parentNode = null; this.childNodes = []; this.listeners = {}; }
+  get isConnected() { return this.ownerDocument.contains(this); }
   get parentElement() { return this.parentNode instanceof Element ? this.parentNode : null; }
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
   contains(other) { for (let n = other; n; n = n.parentNode) if (n === this) return true; return false; }
@@ -27,6 +28,13 @@ class Node {
     if (this.parentNode) this.parentNode.childNodes = this.parentNode.childNodes.filter(c => c !== this);
     this.parentNode = null;
     if (active && this.contains(active)) this.ownerDocument.focused = null;
+  }
+  replaceWith(other) {
+    other.remove();
+    const all = this.parentNode.childNodes;
+    all[all.indexOf(this)] = other;
+    other.parentNode = this.parentNode;
+    this.parentNode = null;
   }
   appendChild(child) { child.remove(); child.parentNode = this; this.childNodes.push(child); return child; }
   dispatchEvent(ev) {
@@ -45,20 +53,27 @@ class Node {
 class Text extends Node {
   constructor(doc, data) { super(doc); this.data = data; }
   get textContent() { return this.data; }
+  get outerHTML() { return RAW.has(this.parentNode.tag) ? this.data : this.data.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c])); }
 }
 
 class Element extends Node {
   constructor(doc, tag) { super(doc); this.tag = tag; this.attrs = new Map(); this.props = {}; this.style = {}; }
   get tagName() { return this.tag.toUpperCase(); }
+  get localName() { return this.tag; }
+  getAttributeNames() { return [...this.attrs.keys()]; }
   getAttribute(name) { return this.attrs.has(name) ? this.attrs.get(name) : null; }
   setAttribute(name, value) { this.attrs.set(name, String(value)); }
   removeAttribute(name) { this.attrs.delete(name); }
   hasAttribute(name) { return this.attrs.has(name); }
   get children() { return this.childNodes.filter(c => c instanceof Element); }
   get dataset() {
+    const names = el => [...el.attrs.keys()].filter(k => k.startsWith('data-')).map(k => k.slice(5).replace(/-([a-z])/g, (m, c) => c.toUpperCase()));
     return new Proxy(this, {
+      ownKeys: el => [...new Set([...names(el), ...Reflect.ownKeys(el)])],
+      getOwnPropertyDescriptor: (el, key) => names(el).includes(key) ? { value: el.getAttribute('data-' + key.replace(/[A-Z]/g, c => '-' + c.toLowerCase())), enumerable: true, configurable: true } : { ...Reflect.getOwnPropertyDescriptor(el, key), enumerable: false },
       get: (el, key) => el.getAttribute('data-' + String(key).replace(/[A-Z]/g, c => '-' + c.toLowerCase())) ?? undefined,
       set: (el, key, value) => { el.setAttribute('data-' + key.replace(/[A-Z]/g, c => '-' + c.toLowerCase()), value); return true; },
+      deleteProperty: (el, key) => { el.removeAttribute('data-' + key.replace(/[A-Z]/g, c => '-' + c.toLowerCase())); return true; },
     });
   }
   get classList() {
@@ -78,6 +93,10 @@ class Element extends Node {
     [...this.childNodes].forEach(c => c.remove());
     this.source = String(html);
     parse(this.ownerDocument, this.source, this);
+  }
+  get outerHTML() {
+    const attrs = [...this.attrs].map(([k, v]) => ` ${k}="${v.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"`).join('');
+    return `<${this.tag}${attrs}>` + (VOID.has(this.tag) ? '' : this.childNodes.map(c => c.outerHTML).join('') + `</${this.tag}>`);
   }
   insertAdjacentHTML(where, html) {
     const box = new Element(this.ownerDocument, 'div');
@@ -103,6 +122,10 @@ class Element extends Node {
     return this.getAttribute('value') ?? (this.tag === 'option' ? this.textContent : '');
   }
   set value(v) { this.props.value = String(v); }
+  get selectedIndex() { const all = this.querySelectorAll('option'); return this.props.index ?? Math.max(0, all.findIndex(o => o.hasAttribute('selected'))); }
+  set selectedIndex(i) { this.props.index = i; const o = this.querySelectorAll('option')[i]; if (o) this.props.value = o.value; }
+  get defaultValue() { return this.getAttribute('value') ?? ''; }
+  get defaultChecked() { return this.hasAttribute('checked'); }
   get checked() { return this.props.checked ?? this.hasAttribute('checked'); }
   set checked(v) { this.props.checked = !!v; }
   focus() {
@@ -113,7 +136,7 @@ class Element extends Node {
     this.dispatchEvent(new Event('focusin', { relatedTarget: before }));
   }
   click() { if (!this.disabled) this.dispatchEvent(new Event('click')); }
-  setSelectionRange() {}
+  setSelectionRange(from, to) { this.selectionStart = from; this.selectionEnd = to; }
   scrollIntoView() {}
   select() {}
   getBoundingClientRect() { return { x: 0, y: 0, left: 0, top: 0, width: 800, height: 600 }; }
@@ -177,7 +200,7 @@ function parse(doc, html, into) {
     if (lt < 0) { text(html.slice(at)); break; }
     text(html.slice(at, lt));
     if (html.startsWith('<!--', lt)) { const end = html.indexOf('-->', lt); at = end < 0 ? html.length : end + 3; continue; }
-    if (html[lt + 1] === '!') { at = html.indexOf('>', lt) + 1; continue; }
+    if (html[lt + 1] === '!') { at = html.indexOf('>', lt) + 1 || html.length; continue; }
     const close = /^<\/([a-zA-Z][^\s/>]*)[^>]*>/.exec(html.slice(lt, lt + 200));
     if (close) {
       const open = stack.map(e => e.tag).lastIndexOf(close[1].toLowerCase());
@@ -230,7 +253,7 @@ function parse(doc, html, into) {
 class Document extends Node {
   constructor(window) { super(null); this.ownerDocument = this; this.window = window; this.focused = null; }
   get documentElement() { return this.childNodes.find(c => c instanceof Element); }
-  get body() { return this.documentElement.children.find(c => c.tag === 'body'); }
+  get body() { return this.documentElement?.children.find(c => c.tag === 'body'); }
   get head() { return this.documentElement.children.find(c => c.tag === 'head'); }
   get activeElement() { return this.focused || this.body; }
   getElementById(id) { for (const el of descendants(this)) if (el.id === id) return el; return null; }
@@ -238,6 +261,20 @@ class Document extends Node {
   querySelector(s) { return Element.prototype.querySelector.call(this, s); }
   createElement(tag) { return new Element(this, tag.toLowerCase()); }
   createElementNS(ns, tag) { return new Element(this, tag); }
+}
+
+// new DOMParser().parseFromString(): the same parser, in a document of its own. (Not a browser's: what a mail's HTML
+// can hide from one that takes it apart is tested with jsdom, see activity.js)
+class DOMParser {
+  parseFromString(html) {
+    const doc = new Document({ listeners: {} });
+    const [root, head, body, all] = ['html', 'head', 'body', 'div'].map(tag => new Element(doc, tag));
+    doc.appendChild(root); root.appendChild(head); root.appendChild(body);
+    parse(doc, html, all);
+    const put = nodes => { for (const n of [...nodes]) if (['html', 'head', 'body'].includes(n.tag)) put(n.childNodes); else body.appendChild(n); };
+    put(all.childNodes);
+    return doc;
+  }
 }
 
 // Opens a page. `fetch(url, options)` gives {status, body} (body: text, or data to send as JSON), or throws
@@ -248,7 +285,7 @@ function open(html, { fetch, hash = '', globals = {} } = {}) {
   window.addEventListener = (type, fn) => { (window.listeners[type] ||= []).push(fn); };
   const document = new Document(window);
   const context = vm.createContext(Object.assign(window, {
-    window, document, console, performance, URLSearchParams, FormData, File, Blob, setTimeout, clearTimeout,
+    window, document, console, performance, URLSearchParams, DOMParser, FormData, File, Blob, setTimeout, clearTimeout,
     navigator: { clipboard: { writeText: async t => { window.copied = t; } } },
     matchMedia: () => ({ matches: false }),
     localStorage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)) },

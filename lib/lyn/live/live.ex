@@ -84,6 +84,56 @@ defmodule Lyn.Live.RedisTransport do
         %{"cursor" => after_id, "events" => []}
     end
   end
+
+  @max_channels 1000
+  @scores """
+  local out = {}
+  for i = 1, #KEYS do
+    local found = redis.call('ZREVRANGE', KEYS[i], 0, ARGV[1] - 1, 'WITHSCORES')
+    local scores = {}
+    for j = 2, #found, 2 do scores[#scores + 1] = found[j] end
+    out[i] = scores
+  end
+  return out
+  """
+
+  @doc "For Lyn Studio: the `limit` newest events of all channels, as `{channel, text}`, and the channels, latest event first."
+  def newest(%__MODULE__{} = r, limit) do
+    with {:ok, keys} <- channel_keys(r, "0", MapSet.new()),
+         {:ok, scores} <- if(keys == [], do: {:ok, []}, else: command(r, ["EVAL", @scores, length(keys) | keys] ++ [limit])) do
+      found = for {key, list} <- Enum.zip(keys, scores), score <- list, do: {score |> Float.parse() |> elem(0) |> trunc(), key}
+      found = Enum.sort(found, :desc)
+      name = &String.replace_prefix(&1, "#{r.prefix}:ch:", "")
+
+      with {:ok, events} <- events(r, Enum.take(found, limit)) do
+        {:ok, for({{_, key}, text} <- events, do: {name.(key), text}), found |> Enum.map(&name.(elem(&1, 1))) |> Enum.uniq()}
+      end
+    end
+  end
+
+  defp events(_r, []), do: {:ok, []}
+
+  defp events(r, wanted) do
+    with {:ok, replies} <- Redis.pipeline(r.url, for({score, key} <- wanted, do: ["ZRANGEBYSCORE", key, score, score]), timeout: r.timeout) do
+      # (one that went in the meantime isn't there)
+      {:ok, for({one, {:ok, [text | _]}} <- Enum.zip(wanted, replies), do: {one, text})}
+    end
+  end
+
+  # (SCAN: `KEYS` would hold up everybody else)
+  defp channel_keys(r, cursor, found) do
+    pattern = String.replace("#{r.prefix}:ch:", ~r/[\\*?\[\]]/, "\\\\\\0") <> "*"
+
+    with {:ok, [next, keys]} <- command(r, ["SCAN", cursor, "MATCH", pattern, "COUNT", "500"]) do
+      found = Enum.into(keys, found)
+
+      cond do
+        MapSet.size(found) > @max_channels -> {:error, "More than #{@max_channels} channels: too many to list"}
+        next == "0" -> {:ok, Enum.sort(found)}
+        true -> channel_keys(r, next, found)
+      end
+    end
+  end
 end
 
 defmodule Lyn.Live.MercureTransport do
@@ -253,7 +303,7 @@ defmodule Lyn.Live do
 
   def can_subscribe?(ch, user) when is_binary(ch) do
     cond do
-      ch == "" or byte_size(ch) > 191 or Regex.match?(~r/[\x00-\x1F\x7F]/, ch) ->
+      not name?(ch) ->
         false
 
       true ->
@@ -281,6 +331,11 @@ defmodule Lyn.Live do
   end
 
   def can_subscribe?(_, _), do: false
+
+  defp name?(ch), do: ch != "" and byte_size(ch) <= 191 and not Regex.match?(~r/[\x00-\x1F\x7F]/, ch)
+
+  @doc "Whether the app has a channel of this name, or a pattern for it, that a page may follow (when its guard lets it)."
+  def registered?(ch) when is_binary(ch), do: name?(ch) and has_channel_matching?(ch)
 
   def has_channels?, do: State.get_global(@ns, :channels, []) != []
 
@@ -473,6 +528,97 @@ defmodule Lyn.Live do
         end
     end
   end
+
+  # --- For Lyn Studio ---------------------------------------------------------------------------------------------------
+
+  @doc """
+  The channels and the newest events that the transport keeps, for Lyn Studio. Nothing is made or changed by it:
+  `%{"transport", "scope", "error", "channels" => [%{"name", "pattern", "subscribers"}], "events"}`.
+  `subscribers` are the answers that this server keeps open.
+  """
+  def overview(opts \\ []) do
+    max_events = Keyword.get(opts, :events, 50)
+    max_channels = Keyword.get(opts, :channels, 200)
+    {transport, scope, found} = newest(State.get_global(@ns, :transport), max_events)
+    {events, seen, error} = with {:error, why} <- found, do: {nil, [], why}
+    streams = Lyn.Live.Push.channels()
+    own = State.get_global(@ns, :channels, []) |> Enum.uniq_by(& &1.pattern)
+    names = Enum.map(own, & &1.pattern)
+    others = for name <- Enum.uniq(seen ++ (streams |> List.flatten() |> Enum.sort())), name not in names, do: %{pattern: name, regex: nil}
+
+    channels =
+      for %{pattern: name, regex: regex} <- Enum.take(own ++ others, max_channels) do
+        follows? = fn channel -> channel == name or (regex != nil and Regex.match?(regex, channel)) end
+        %{"name" => name, "pattern" => pattern?(name), "subscribers" => Enum.count(streams, fn channels -> Enum.any?(channels, follows?) end)}
+      end
+
+    %{"transport" => transport, "scope" => scope, "error" => error, "channels" => channels, "events" => events}
+  end
+
+  @doc "Whether a name stands for many channels: `orders:{id}`, `orders:*`."
+  def pattern?(name), do: name =~ ~r/\*|\{[A-Za-z_][A-Za-z0-9_]*\}/
+
+  # {transport, scope, {events, channels, nil} | {:error, why}}
+  defp newest(nil, limit) do
+    {"database", "shared",
+     cond do
+       not Db.has_connection?() ->
+         {:error, "Events are kept in the database, and none is connected"}
+
+       Db.not_made_yet?() or not Schema.has_table?(@events_table) ->
+         {[], [], nil}
+
+       true ->
+         # (a payload may be long: no more of it is read than is shown)
+         rows = Db.select("SELECT id, channel, event, substr(payload, 1, 8200) AS payload, created_at FROM \"#{@events_table}\" ORDER BY id DESC LIMIT ?", [limit])
+
+         channels =
+           Db.select("SELECT channel, MAX(id) AS last FROM (SELECT id, channel FROM \"#{@events_table}\" ORDER BY id DESC LIMIT 1000) GROUP BY channel ORDER BY last DESC")
+
+         {for(row <- rows, do: shown(row["id"], row["channel"], row["event"], row["payload"] || "null", row["created_at"])), Enum.map(channels, & &1["channel"]), nil}
+     end}
+  rescue
+    e -> {"database", "shared", {:error, Exception.message(e)}}
+  end
+
+  defp newest(%RedisTransport{} = redis, limit) do
+    {"redis", "shared",
+     with {:ok, events, channels} <- RedisTransport.newest(redis, limit) do
+       events =
+         for {channel, text} <- events, {:object, fields} <- [ordered(text)] do
+           field = fn name -> with({_, value} <- List.keyfind(fields, name, 0), do: value) end
+           shown(field.("id"), channel, field.("event"), written(field.("payload")), field.("createdAt"))
+         end
+
+       {events, channels, nil}
+     end}
+  end
+
+  defp newest(%MercureTransport{hub_url: url}, limit) do
+    ring = State.get_global(:mercure_ring, url, []) |> Enum.reverse()
+    events = for event <- Enum.take(ring, limit), do: shown(event["id"], event["channel"], event["event"], JSON.encode!(event["payload"]), event["createdAt"])
+    {"mercure", "process", {events, ring |> Enum.map(& &1["channel"]) |> Enum.uniq(), nil}}
+  end
+
+  defp shown(id, channel, event, payload, at) do
+    {payload, _} = Lyn.Dev.Mask.start(payload, 8192)
+    %{"id" => id, "channel" => channel, "event" => event, "payload" => payload, "createdAt" => at}
+  end
+
+  # JSON whose objects keep their order (`{:object, [{name, value}]}`), and back to its text
+  defp ordered(text) do
+    case JSON.decode(text, nil, object_start: fn _ -> [] end, object_push: fn key, value, acc -> [{key, value} | acc] end, object_finish: fn acc, old -> {{:object, Enum.reverse(acc)}, old} end) do
+      {value, _, _} -> value
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  end
+
+  defp written(value), do: value |> written_parts() |> IO.iodata_to_binary()
+  defp written_parts({:object, fields}), do: [?{, fields |> Enum.map(fn {key, value} -> [JSON.encode!(key), ?:, written_parts(value)] end) |> Enum.intersperse(?,), ?}]
+  defp written_parts(list) when is_list(list), do: [?[, list |> Enum.map(&written_parts/1) |> Enum.intersperse(?,), ?]]
+  defp written_parts(value), do: JSON.encode!(value)
 
   # `latest` was read before the events: what comes between the two is for the next time. And when there are more events
   # than were asked for, the next page starts after the last one of this.

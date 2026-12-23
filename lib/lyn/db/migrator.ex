@@ -35,6 +35,13 @@ defmodule Lyn.Db.Migrator do
     )
   end
 
+  @doc """
+  Whether the migrations can run on this connection. Those written in Elixir name the default one wherever they name none
+  (`Schema.create("users", ...)`), so on another connection only a folder with `.sql` files alone can run.
+  """
+  def runnable?(%__MODULE__{connection: "default"}), do: true
+  def runnable?(%__MODULE__{} = m), do: m.directory |> migration_files() |> Enum.all?(&String.ends_with?(&1, ".sql"))
+
   @doc "Runs what hasn't run yet, and gives the names. Somebody who asks for the same at the same time waits, and finds nothing to do."
   def migrate(%__MODULE__{} = m), do: alone(m, fn -> run_pending(m) end)
 

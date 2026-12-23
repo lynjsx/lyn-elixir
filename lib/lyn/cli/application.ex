@@ -13,6 +13,7 @@ defmodule Lyn.Cli.Application do
   alias Lyn.Compiler.FileCompiler
   alias Lyn.Config.Env
   alias Lyn.Db.Migrator
+  alias Lyn.Dev.Activity
   alias Lyn.Http.{App, Server}
   alias Lyn.Lsp.Server, as: LspServer
   alias Lyn.Runtime.{BrowserRuntime, ComponentRegistry, PageRenderer, ServerRegistry}
@@ -162,7 +163,9 @@ defmodule Lyn.Cli.Application do
         {if(hot?, do: App.hot(app), else: app), port}
       end
 
-    case Server.start(app, host: host, port: port) do
+    Activity.keep_in(app.project)
+
+    case if(answered?(host, port), do: {:error, :eaddrinuse}, else: Server.start(app, host: host, port: port)) do
       {:ok, _srv} ->
         IO.puts("Lyn Elixir dev server listening on http://#{host}:#{port}")
         # (0.0.0.0 is every address of this computer, and the quick sign-in works at localhost)
@@ -342,6 +345,7 @@ defmodule Lyn.Cli.Application do
   defp dispatch("queue:work", pos, flags) do
     proj = load_project(resolve_target(List.first(pos)))
     Project.boot(proj)
+    Activity.keep_in(proj)
     q = Map.get(flags, "queue", "default")
     sleep = whole!(flags, "sleep", 250)
     lease = whole!(flags, "lease", 60)
@@ -393,7 +397,12 @@ defmodule Lyn.Cli.Application do
     Project.run_bootstrap(proj)
 
     Enum.each(Schedule.all(), fn t ->
-      next = Lyn.Schedule.Task.next_run_date(t) |> DateTime.to_iso8601()
+      next =
+        case Schedule.problem(t) do
+          nil -> with(%DateTime{} = at <- Lyn.Schedule.Task.next_run_date(t), do: DateTime.to_iso8601(at), else: (_ -> "never"))
+          why -> "never (#{why})"
+        end
+
       ov = if t.prevent_overlap, do: " [no-overlap]", else: ""
       IO.puts("  #{String.pad_trailing(t.expression, 16)} #{t.name}#{ov}  next=#{next}  #{t.description}")
     end)
@@ -404,6 +413,7 @@ defmodule Lyn.Cli.Application do
   defp dispatch("schedule:run", pos, _flags) do
     proj = load_project(resolve_target(List.first(pos)))
     Project.run_bootstrap(proj)
+    Activity.keep_in(proj)
     results = Schedule.run_due()
 
     Enum.each(results, fn r ->
@@ -417,9 +427,11 @@ defmodule Lyn.Cli.Application do
   defp dispatch("schedule:work", pos, flags) do
     proj = load_project(resolve_target(List.first(pos)))
     Project.run_bootstrap(proj)
+    Activity.keep_in(proj)
+    for task <- Schedule.all(), why = Schedule.problem(task), do: IO.puts(:stderr, "[lyn-schedule] #{task.name} never runs: #{why}")
 
     if Map.has_key?(flags, "once") do
-      _ = Schedule.run_due()
+      say_failures(Schedule.run_due())
       0
     else
       schedule_loop(nil)
@@ -479,12 +491,27 @@ defmodule Lyn.Cli.Application do
     1
   end
 
+  # macOS lets a server have 127.0.0.1 while another has the same port at 0.0.0.0, and then browsers reach the one or the other
+  defp answered?(host, port) do
+    with true <- port != 0 and host in ["127.0.0.1", "localhost"], {:ok, socket} <- :gen_tcp.connect({127, 0, 0, 1}, port, [], 300) do
+      :gen_tcp.close(socket)
+      true
+    else
+      _ -> false
+    end
+  end
+
   defp schedule_loop(last_min) do
     now = DateTime.utc_now()
     cur_min = {now.year, now.month, now.day, now.hour, now.minute}
-    if cur_min != last_min, do: _ = Schedule.run_due(now)
+    if cur_min != last_min, do: say_failures(Schedule.run_due(now))
     Process.sleep(1000)
     schedule_loop(cur_min)
+  end
+
+  defp say_failures(results) do
+    for %{"status" => "failed"} = run <- results, do: IO.puts(:stderr, "[lyn-schedule] #{run["name"]} failed: #{run["error"]}")
+    :ok
   end
 
   defp start_services(proj, target, port, replicas) do

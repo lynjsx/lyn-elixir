@@ -238,7 +238,7 @@ defmodule Lyn.Project do
 
     problems = List.flatten(problems)
     names = if problems == [] and Keyword.get(opts, :names, false), do: check_names(proj, units), else: []
-    %{files: length(files), problems: config_problems(proj) ++ problems ++ names}
+    %{files: length(files), checked: files, problems: config_problems(proj) ++ problems ++ names}
   end
 
   @doc "What is wrong in lyn.json, as problems of that file."

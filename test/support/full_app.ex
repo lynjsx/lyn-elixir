@@ -25,7 +25,7 @@ defmodule Lyn.Test.FullApp do
       """,
       ".env" => "APP_NAME=\"Contract Shop\"\nCONTRACT_TOKEN=abcdef123456\nEMPTY=\n",
       "app/boot.exs" => ~S"""
-      alias Lyn.{Admin, Auth, Context, Permissions, Queue}
+      alias Lyn.{Admin, Auth, Context, Db, Live, Permissions, Queue, Schedule}
       Lyn.Config.Env.load(Path.expand("../.env", __DIR__))
       if not Code.ensure_loaded?(Contract.Mw), do: Code.require_file(Path.join(__DIR__, "mw.ex"))
       Auth.define_gate("staff", fn user -> user["role"] in ["admin", "staff"] end)
@@ -41,6 +41,12 @@ defmodule Lyn.Test.FullApp do
       Admin.register("sweep", fn args -> %{"days" => args["days"]} end,
         group: "Notes", type: :action, title: "Sweep", confirm: "Sure?", danger: true, ability: nil,
         fields: [{"days", %{"type" => "number", "min" => 1, "max" => 30, "step" => 1, "default" => 7, "help" => "How old", "placeholder" => "7"}}])
+      Db.register("sqlite:database/reports.sqlite", name: "reports")
+      Live.channel("orders:{id}", fn user, _id -> user != nil end)
+      Live.channel("news", fn -> true end)
+      Schedule.call(fn -> IO.puts("Nothing to clean") end, "clean-up", &(&1 |> Schedule.Task.daily_at("03:00") |> Schedule.Task.description("Removes old <b>notes</b>")))
+      Schedule.call(fn -> raise "No ink" end, "print", &Schedule.Task.hourly/1)
+      Schedule.call(fn -> :ok end, "never", &%{&1 | expression: "every night"})
       """,
       "app/mw.ex" => """
       defmodule Contract.Mw do
@@ -159,6 +165,37 @@ defmodule Lyn.Test.FullApp do
     }
   end
 
+  @doc """
+  The names that lyn-php's cases of the Admin Console (test/js/access.js) use: a list that loads by itself, an action that
+  asks first and a CSV import in "Cards", numbers in "Reports", and an action in "Maintenance".
+  """
+  def files_with_cards do
+    files()
+    |> Map.delete("ui/lib/broken.lynx")
+    |> Map.put("ui/api/cards.lynx", ~S"""
+    @admin group: "Cards", type: :table, title: "All cards", columns: ["id", "title"], order: 1, group_order: 0
+    @route "/api/cards"
+    def cards(q :: string \\ ""), do: %{"items" => [%{"id" => 1, "title" => "Card #{q}"}]}
+
+    @admin group: "Cards", type: :action, title: "Print", confirm: "Sure?", order: 2
+    def print_card(title :: string, copies :: integer \\ 1), do: %{"title" => title, "copies" => copies}
+
+    @admin group: "Cards", type: :import, title: "Import cards", columns: ["title"], order: 3
+    @route "/api/cards/import", method: :post
+    def import_cards(file :: UploadedFile), do: %{"size" => file.size}
+
+    @admin group: "Reports", type: :stats, title: "Numbers"
+    def numbers(), do: %{"cards" => 1}
+
+    @admin group: "Maintenance", type: :action, title: "Tidy up"
+    def tidy(), do: %{"done" => 1}
+
+    @permission "cards.view", label: "See cards", group: "Cards"
+    @route "/api/cards/one"
+    def one_card(), do: %{}
+    """)
+  end
+
   @component ~S"""
   def StatusBadge(label :: string, tone \\ "gray") do
     <span class={"badge " <> tone}>{label}</span>
@@ -192,6 +229,7 @@ defmodule Lyn.Test.FullApp do
   def make(files \\ files()) do
     DevApp.reset()
     cookies(%{})
+    Process.delete({__MODULE__, :said})
     # (fewer rounds than an app has: these tests make many passwords)
     Auth.configure(pbkdf2_iterations: 100_000)
     RemoteRegistry.reset()
@@ -222,7 +260,15 @@ defmodule Lyn.Test.FullApp do
     json = TestResponse.json(response)
     assert {action, 200} == {action, TestResponse.status(response)}, "#{action}: #{inspect(json)}"
     assert Contract.check(area, action |> String.split("?") |> hd(), json) == []
+    # (of the answers to one question the one that says most goes to the pages, see `answers/0`)
+    Process.put({__MODULE__, :said}, Map.update(Process.get({__MODULE__, :said}, %{}), {area, action}, json, &Enum.max_by([json, &1], fn answer -> byte_size(JSON.encode!(answer)) end)))
     json
+  end
+
+  @doc "What was answered so far, as lyn-php's scripts read it: `%{\"studio\" => %{action => answer}, \"admin\" => ...}`."
+  def answers do
+    said = Process.get({__MODULE__, :said}, %{})
+    Map.new(["studio", "admin"], fn area -> {area, for({{^area, action}, json} <- said, into: %{}, do: {action, json})} end)
   end
 
   @doc "A refusal: its status and message."

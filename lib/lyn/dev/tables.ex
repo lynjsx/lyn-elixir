@@ -6,23 +6,27 @@ defmodule Lyn.Dev.Tables do
 
   alias Lyn.Db
   alias Lyn.Db.Schema
+  alias Lyn.Dev.Mask
 
-  @doc "Every table with its columns and how many rows it has. One that can't be read says why, and the others are still there."
-  def list do
-    Enum.map(Schema.tables(), fn name ->
+  @doc """
+  Every table with its columns and how many rows it has; `nil` for a connection other than the default, whose tables may
+  have billions. One that can't be read says why, and the others are still there.
+  """
+  def list(connection \\ "default") do
+    Enum.map(Schema.tables(connection), fn name ->
       try do
-        %{"name" => name, "rows" => count(name), "columns" => columns(name)}
+        %{"name" => name, "rows" => if(connection == "default", do: count(name, connection)), "columns" => columns(name, connection)}
       rescue
-        e -> %{"name" => name, "rows" => nil, "columns" => [], "error" => Exception.message(e)}
+        e -> %{"name" => name, "rows" => nil, "columns" => [], "error" => Mask.reason(e)}
       end
     end)
   end
 
   @doc "A page of a table's rows, each an object in the order of its columns."
-  def page(name, page, per_page) do
-    total = count(name)
+  def page(name, page, per_page, connection \\ "default") do
+    total = count(name, connection)
     last = max(1, div(total + per_page - 1, per_page))
-    read = Db.read("SELECT * FROM #{quoted(name)} LIMIT #{per_page} OFFSET #{(page - 1) * per_page}", keep: per_page)
+    read = Db.read("SELECT * FROM #{quoted(name)} LIMIT #{per_page} OFFSET #{(page - 1) * per_page}", keep: per_page, connection: connection)
 
     %{
       "items" => objects(read),
@@ -31,17 +35,17 @@ defmodule Lyn.Dev.Tables do
       "perPage" => per_page,
       "lastPage" => last,
       "hasMore" => page < last,
-      "columns" => columns(name)
+      "columns" => columns(name, connection)
     }
   end
 
-  def count(name) do
-    %{rows: [[count]]} = Db.read("SELECT COUNT(*) FROM #{quoted(name)}")
+  def count(name, connection \\ "default") do
+    %{rows: [[count]]} = Db.read("SELECT COUNT(*) FROM #{quoted(name)}", connection: connection)
     count
   end
 
-  def columns(name) do
-    %{columns: names, rows: rows} = Db.read("PRAGMA table_xinfo(#{quoted(name)})", keep: 10_000)
+  def columns(name, connection \\ "default") do
+    %{columns: names, rows: rows} = Db.read("PRAGMA table_xinfo(#{quoted(name)})", keep: 10_000, connection: connection)
 
     for row <- rows, column = Map.new(Enum.zip(names, row)), column["hidden"] != 1 do
       %{

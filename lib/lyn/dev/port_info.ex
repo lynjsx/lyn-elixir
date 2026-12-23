@@ -16,15 +16,16 @@ defmodule Lyn.Dev.PortInfo do
     routes.pages routes.endpoints routes.rpc routes.services routes.playground
     graph
     auth.impersonation auth.matrix auth.global auth.builtin
-    db.tables db.sql db.migrations db.queue
+    db.tables db.sql db.migrations db.queue db.connections
+    activity.live activity.schedules activity.mail
     ui.catalog ui.remote ui.crud ui.export ui.install
     profiler
-    diagnostics
+    diagnostics diagnostics.files
   )
 
   @admin_features ~w(groups login devLogin rbac rbac.inspect docs csv.import csv.export)
 
-  @doc "Every section of Studio, as `tab.section`: this port has them all."
+  @doc "The sections of Studio this port has, as `tab.section`: all but Workflows and Traces, which need a part Lyn Elixir hasn't got."
   def studio_features, do: @studio_features
 
   @doc "Every feature of the Admin Console."
@@ -65,6 +66,17 @@ defmodule Lyn.Dev.PortInfo do
           " or name the file under <code>\"database\"</code> in lyn.json.",
       "queueEmpty" => "No active or delayed jobs in queue. Dispatch jobs with <code>Lyn.Queue.dispatch(\"job_name\", %{...})</code>.",
       "queueProgressEmpty" => "No tracked progress yet. Call <code>Lyn.Queue.Job.progress(job, percent, message)</code> inside a job handler.",
+      "liveEmpty" =>
+        "No channels. Pages may follow one after <code>Lyn.Live.channel(\"orders\", fn user -&gt; user != nil end)</code> in <code>app/boot.exs</code>.",
+      "liveEventsEmpty" => "No events yet. The app sends one with <code>Lyn.Live.publish(\"orders\", %{\"id\" =&gt; 1})</code>.",
+      "schedulesEmpty" =>
+        "No scheduled tasks. Add one with <code>Lyn.Schedule.call(fn -&gt; clean_up() end, \"clean-up\", &amp;Lyn.Schedule.Task.daily_at(&amp;1, \"03:00\"))</code>" <>
+          " in <code>app/boot.exs</code>.",
+      "schedulesNote" =>
+        "Due tasks run while <code>lynx schedule:work</code> runs, or when cron calls <code>lynx schedule:run</code> every minute." <>
+          " The dev server doesn't start them. Times are in UTC.",
+      "mailEmpty" =>
+        "No mail yet. Mail sent with <code>Lyn.Mail.Mailer.send(message)</code> shows here; queued mail does once <code>lynx queue:work</code> has sent it.",
       "crudAuthLabel" => "Protect with <code>@auth</code>",
       "bundlePlaceholder" => ~S|{"schema":"lyn-ui/v1","name":"MyCard","source":"def MyCard(title) do\n  <h2>{title}</h2>\nend"}|
     }

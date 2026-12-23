@@ -9,11 +9,11 @@ defmodule Lyn.Dev.Studio do
   code, also needs a header that only Studio's page sends. It all happens before the app's middleware and CORS.
   """
 
-  alias Lyn.{Auth, Cache, Db, Project, Queue}
+  alias Lyn.{Auth, Cache, Db, Live, Project, Queue, Schedule}
   alias Lyn.Cli.UiScaffold
   alias Lyn.Config.Env
   alias Lyn.Db.{Migrator, Schema}
-  alias Lyn.Dev.{Gate, PortInfo, Profiler, SharedPages, SqlGuard, Tables}
+  alias Lyn.Dev.{Activity, Gate, Mask, PortInfo, Profiler, RunNow, SharedPages, SqlGuard, Tables}
   alias Lyn.Http.{Attributes, JsonBody, LocalVisitor, Request, Response, SafeJson}
   alias Lyn.Runtime.{ComponentRegistry, RpcError, ServerRegistry}
   alias Lyn.Service.{Mesh, ServiceAuth}
@@ -35,6 +35,7 @@ defmodule Lyn.Dev.Studio do
     "impersonation/start" => :mutation,
     "impersonation/stop" => :mutation,
     "env/reveal" => :mutation,
+    "db/connections" => :read,
     "db/tables" => :read,
     "db/rows" => :read,
     "db/query" => :mutation,
@@ -45,6 +46,14 @@ defmodule Lyn.Dev.Studio do
     "queue/work" => :mutation,
     "queue/retry" => :mutation,
     "queue/forget" => :mutation,
+    # (what the app sent to people: Studio's page has to ask)
+    "live" => :call,
+    "live/send" => :mutation,
+    "schedules" => :read,
+    "schedules/run" => :mutation,
+    "mail" => :call,
+    "mail/message" => :call,
+    "mail/clear" => :mutation,
     "cache" => :read,
     "cache/forget" => :mutation,
     "cache/flush" => :mutation,
@@ -61,6 +70,11 @@ defmodule Lyn.Dev.Studio do
     "ui/install" => :mutation,
     "diagnostics" => :read
   }
+
+  # Those with a `connection`: a query parameter of the reads, a field of the mutations
+  @with_connection ~w(db/tables db/rows db/query migrations migrations/run migrations/rollback)
+  @default "default"
+  @max_payload 65_536
 
   defstruct [:project, :profiler, :guard, :migrations_dir, middlewares: nil, allowed_hosts: []]
 
@@ -125,7 +139,8 @@ defmodule Lyn.Dev.Studio do
     if Gate.other_origin?(req), do: refuse("Cross-origin requests to Lyn Studio are not allowed")
   end
 
-  defp refuse(message, status \\ 403, headers \\ %{}), do: json(%{"error" => message}, status, headers)
+  # (a message can repeat what was sent, or what a driver was given)
+  defp refuse(message, status \\ 403, headers \\ %{}), do: json(%{"error" => Mask.message(message)}, status, headers)
 
   # Only `true` lets a request in: a guard that gives nil or a user must not open Studio to guests
   defp refuse_visitor(%{guard: nil}, req) do
@@ -171,7 +186,8 @@ defmodule Lyn.Dev.Studio do
     end
   end
 
-  defp answer(_studio, _req, path) when path in ["", "/"] do
+  defp answer(studio, _req, path) when path in ["", "/"] do
+    Activity.renew(studio.project)
     page = SharedPages.page("studio.html", %{"__STUDIO_GRAPH_JS__" => SharedPages.file("studio-graph.js")})
 
     Response.html(page, 200, %{
@@ -192,7 +208,11 @@ defmodule Lyn.Dev.Studio do
   defp answer(_studio, _req, _path), do: Response.text("Not Found", 404)
 
   defp run(studio, req, action) do
-    case api(action, studio, req) do
+    Activity.renew(studio.project)
+    # (also where no field of the body is read)
+    if @actions[action] == :mutation, do: JsonBody.of(req)
+
+    case if(action in @with_connection, do: on_connection(action, studio, req), else: api(action, studio, req)) do
       %Response{} = response -> response
       data -> json(data)
     end
@@ -200,6 +220,28 @@ defmodule Lyn.Dev.Studio do
     e in JsonBody.Error -> refuse(e.message, e.status)
     e in RpcError -> refuse(Exception.message(e), e.status)
     e -> refuse(Exception.message(e), 500)
+  catch
+    # (a process that the action asked is gone)
+    kind, reason -> refuse(Mask.reason(kind, reason), 500)
+  end
+
+  # The connection that is asked for comes before everything else that may be wrong
+  defp on_connection(action, studio, req) do
+    asked =
+      if @actions[action] == :mutation do
+        req |> JsonBody.of() |> JsonBody.only_text("connection")
+      else
+        case req.query["connection"] do
+          name when is_binary(name) or name == nil -> name || ""
+          _ -> raise JsonBody.Error, message: "\"connection\" must be text"
+        end
+      end
+
+    cond do
+      asked in ["", @default] -> api(action, studio, req, @default)
+      List.keymember?(Db.connections(), asked, 0) -> api(action, studio, req, asked)
+      true -> refuse("No connection is called \"#{asked |> String.replace_invalid() |> String.slice(0, 100)}\"", 404)
+    end
   end
 
   # (valid JSON whatever is in it: a table's old bytes, a file's name)
@@ -220,7 +262,7 @@ defmodule Lyn.Dev.Studio do
     components = ComponentRegistry.all()
     interactive = Enum.count(components, & &1.interactive)
     entries = Profiler.entries(studio.profiler)
-    connected = Db.has_connection?()
+    tables = tables_or_none()
 
     %{
       "root" => studio.project.root,
@@ -232,10 +274,10 @@ defmodule Lyn.Dev.Studio do
       "pagesCount" => length(result.route_table.pages),
       "endpointsCount" => length(result.route_table.endpoints),
       "serverFunctionsCount" => length(server_functions()),
-      "dbConnected" => connected,
-      "dbDriver" => if(connected, do: Db.driver()),
       # (the overview is there while the database can't be opened: its own tab says why)
-      "tablesCount" => if(connected, do: length(tables_or_none()), else: 0),
+      "dbConnected" => tables != nil,
+      "dbDriver" => if(Db.has_connection?(), do: Db.driver()),
+      "tablesCount" => length(tables || []),
       "recentRequests" => length(entries),
       "recentErrors" => Enum.count(entries, &((&1["status"] || 200) >= 500 or &1["error"] not in [nil, ""])),
       "lastCompile" => Profiler.last_compile(studio.profiler),
@@ -382,60 +424,13 @@ defmodule Lyn.Dev.Studio do
 
   # --- Database ---------------------------------------------------------------------------------------------------------
 
-  defp api("db/tables", _studio, _req) do
-    if Db.has_connection?(), do: %{"connected" => true, "driver" => Db.driver(), "tables" => Tables.list()}, else: %{"connected" => false, "tables" => []}
-  end
+  defp api("db/connections", _studio, _req) do
+    connections = Db.connections()
 
-  defp api("db/rows", _studio, req) do
-    table = query(req, "table")
-
-    cond do
-      not Db.has_connection?() -> not_connected()
-      table == "" or table not in Schema.tables() -> refuse("Unknown table", 404)
-      true -> Tables.page(table, number(query(req, "page"), 1, 1_000_000_000), number(query(req, "perPage"), 25, 100))
-    end
-  end
-
-  defp api("db/query", _studio, req) do
-    body = JsonBody.of(req)
-    sql = body |> JsonBody.text("sql") |> String.trim()
-    allow_write = JsonBody.exact_flag(body, "allowWrite")
-    problem = SqlGuard.problem(sql)
-
-    cond do
-      not Db.has_connection?() ->
-        not_connected()
-
-      sql == "" ->
-        refuse("SQL query is required", 400)
-
-      problem == nil ->
-        {microseconds, read} = :timer.tc(fn -> Db.read(sql, keep: 200) end)
-        %{"type" => "select", "rows" => Tables.objects(read), "count" => read.count, "durationMs" => Float.round(microseconds / 1000, 2)}
-
-      allow_write ->
-        {microseconds, affected} = :timer.tc(fn -> Db.statement(sql) end)
-        %{"type" => "statement", "affected" => affected, "durationMs" => Float.round(microseconds / 1000, 2)}
-
-      true ->
-        refuse("Not run, because #{problem}. To run it anyway, enable \"Allow write queries\"")
-    end
-  end
-
-  defp api("migrations", studio, _req) do
-    if Db.has_connection?() do
-      %{"connected" => true, "directory" => Project.display(studio.project, studio.migrations_dir), "migrations" => Migrator.status(migrator(studio))}
-    else
-      %{"connected" => false, "migrations" => []}
-    end
-  end
-
-  defp api("migrations/run", studio, _req) do
-    connected(fn -> %{"ok" => true, "applied" => Migrator.migrate(migrator(studio)), "migrations" => Migrator.status(migrator(studio))} end)
-  end
-
-  defp api("migrations/rollback", studio, _req) do
-    connected(fn -> %{"ok" => true, "rolledBack" => Migrator.rollback(migrator(studio), 1), "migrations" => Migrator.status(migrator(studio))} end)
+    %{
+      "default" => if(List.keymember?(connections, @default, 0), do: @default),
+      "connections" => for({name, driver} <- connections, do: %{"name" => name, "driver" => driver})
+    }
   end
 
   # --- Queue ------------------------------------------------------------------------------------------------------------
@@ -448,7 +443,7 @@ defmodule Lyn.Dev.Studio do
         "stats" => Queue.stats(),
         "jobs" => Enum.map(Queue.list(nil, 50), &job/1),
         "failed" => Enum.map(Queue.failed(50), &failed_job/1),
-        "progress" => Enum.map(Queue.recent_progress(25), &Map.update!(&1, "message", fn message -> message || "" end))
+        "progress" => Enum.map(Queue.recent_progress(25), &Map.merge(&1, %{"message" => Mask.secrets(&1["message"] || ""), "error" => masked(&1["error"])}))
       }
     else
       %{"connected" => false, "initialized" => false, "stats" => nil, "jobs" => [], "failed" => [], "progress" => []}
@@ -484,6 +479,91 @@ defmodule Lyn.Dev.Studio do
     for_failed_jobs(req, fn -> %{"removed" => Queue.flush_failed()} end, fn id -> if Queue.forget(id), do: %{"removed" => 1} end)
   end
 
+  # --- Activity ---------------------------------------------------------------------------------------------------------
+
+  defp api("live", studio, _req) do
+    Project.boot(studio.project)
+    live = Live.overview()
+    Map.merge(live, %{"history" => "all", "payloads" => true, "error" => live["error"] && Mask.message(live["error"])})
+  end
+
+  defp api("live/send", studio, req) do
+    Project.boot(studio.project)
+    body = JsonBody.of(req)
+    channel = body |> JsonBody.text("channel") |> String.trim()
+    text = body |> JsonBody.only_text("payload") |> String.trim()
+
+    cond do
+      channel == "" -> refuse("A channel is required", 400)
+      Live.pattern?(channel) -> refuse("\"#{channel}\" stands for many channels: write the name of one", 422)
+      byte_size(text) > @max_payload -> refuse("\"payload\" is longer than 64 KiB", 422)
+      true -> send_event(channel, text)
+    end
+  end
+
+  defp api("schedules", studio, _req) do
+    Project.boot(studio.project)
+    known = Activity.runs(Activity.dir(studio.project))
+
+    %{
+      # (in files, which `lynx schedule:work` writes too)
+      "scope" => "shared",
+      "tasks" =>
+        for {{key, task}, i} <- Enum.with_index(Schedule.keyed()) do
+          problem = Schedule.problem(task)
+          run = if known != :unknown, do: known[Activity.task_key(key)]
+
+          %{
+            "id" => Schedule.id(task, i),
+            "name" => task.name,
+            "description" => with("" <- task.description, do: nil),
+            "expression" => to_string(task.expression),
+            "timezone" => "UTC",
+            "problem" => problem,
+            "nextRun" => with(nil <- problem, %DateTime{} = at <- Schedule.Task.next_run_date(task), do: DateTime.to_unix(at), else: (_ -> nil)),
+            "running" => if(known != :unknown, do: run != nil and run.running),
+            "lastRun" => run && run.last
+          }
+        end
+    }
+  end
+
+  defp api("schedules/run", studio, req) do
+    Project.boot(studio.project)
+
+    case req |> JsonBody.of() |> JsonBody.id() do
+      nil ->
+        refuse("An id is required", 400)
+
+      id ->
+        if Schedule.find(to_string(id)) do
+          run = RunNow.run(studio.project, to_string(id))
+          %{"ok" => run.status in [:ran, :running], "status" => to_string(run.status), "durationMs" => run.ms, "error" => run.error}
+        else
+          refuse("No task has this id", 404)
+        end
+    end
+  end
+
+  defp api("mail", studio, _req) do
+    %{
+      "scope" => "shared",
+      "messages" => for(mail <- mails(studio), do: Map.take(mail, ~w(id sentAt to recipients subject transport status error)))
+    }
+  end
+
+  defp api("mail/message", studio, req) do
+    case query(req, "id") do
+      "" -> refuse("An id is required", 400)
+      id -> Enum.find(mails(studio), &(&1["id"] == id)) || refuse("This mail is no longer kept", 404)
+    end
+  end
+
+  defp api("mail/clear", studio, _req) do
+    Activity.clear_mails(Activity.dir(studio.project))
+    %{"ok" => true}
+  end
+
   # --- Cache ------------------------------------------------------------------------------------------------------------
 
   # The keys, never the values: those may be what one visitor saw
@@ -495,7 +575,7 @@ defmodule Lyn.Dev.Studio do
       "listed" => listed != :unlisted,
       "entries" => with({:ok, entries} <- listed, do: Enum.map(entries, &%{"key" => &1.key, "bytes" => &1.bytes, "expiresAt" => &1.expires_at}), else: (_ -> [])),
       "now" => System.system_time(:second),
-      "error" => with({:error, why} <- listed, do: why, else: (_ -> nil))
+      "error" => with({:error, why} <- listed, do: Mask.reason(why), else: (_ -> nil))
     }
   end
 
@@ -520,17 +600,24 @@ defmodule Lyn.Dev.Studio do
   defp api("diagnostics", studio, _req) do
     result = Project.check(studio.project)
 
+    problems =
+      for problem <- result.problems do
+        %{
+          "message" => Mask.message(problem.message),
+          "file" => Project.display(studio.project, problem.file || ""),
+          "line" => problem.line || 0,
+          "column" => problem.column || 0,
+          "severity" => "error"
+        }
+      end
+
+    errors = Enum.frequencies_by(problems, & &1["file"])
+    files = result.checked |> Enum.map(&Project.display(studio.project, &1)) |> Enum.concat(Map.keys(errors)) |> Enum.uniq()
+
     %{
       "files" => result.files,
-      "problems" =>
-        for problem <- result.problems do
-          %{
-            "message" => problem.message,
-            "file" => Project.display(studio.project, problem.file || ""),
-            "line" => problem.line || 0,
-            "column" => problem.column || 0
-          }
-        end
+      "checked" => files |> Enum.map(&%{"file" => &1, "errors" => Map.get(errors, &1, 0), "warnings" => 0}) |> Enum.sort_by(&{-&1["errors"], &1["file"]}),
+      "problems" => problems
     }
   end
 
@@ -541,7 +628,7 @@ defmodule Lyn.Dev.Studio do
 
     Map.merge(target(studio), %{
       "catalog" => Enum.map(UiKit.catalog(), &Map.put(&1, "installed", UiKit.installed?(&1["name"], folder))),
-      "tables" => if(Db.has_connection?(), do: Enum.reject(tables_or_none(), &String.starts_with?(&1, ["_lyn_", "lyn_"])), else: []),
+      "tables" => Enum.reject(tables_or_none() || [], &String.starts_with?(&1, ["_lyn_", "lyn_"])),
       "files" => studio.project |> Project.source_files() |> Enum.map(&Project.display(studio.project, &1)) |> Enum.sort()
     })
   end
@@ -577,7 +664,7 @@ defmodule Lyn.Dev.Studio do
         name = file |> Path.basename() |> String.replace(~r/\.(lynx|lyn-ui\.json)\z/, "")
         Response.html(RemoteDemo.render(component["source"], usage["source"], name <> " Demo"), 200, RemoteDemo.headers())
       rescue
-        e -> Response.text(Exception.message(e), 500, RemoteDemo.headers())
+        e -> Response.text(Mask.secrets(Exception.message(e)), 500, RemoteDemo.headers())
       end
     end
   end
@@ -671,6 +758,79 @@ defmodule Lyn.Dev.Studio do
     end
   end
 
+  # --- The database, on the connection that was asked for ---------------------------------------------------------------
+
+  defp api("db/tables", _studio, _req, connection) do
+    if Db.has_connection?(connection),
+      do: %{"connected" => true, "driver" => Db.driver(connection), "tables" => Tables.list(connection)},
+      else: %{"connected" => false, "tables" => []}
+  end
+
+  defp api("db/rows", _studio, req, connection) do
+    # (its name as it is: a table may be called " x")
+    table = with name when not is_binary(name) <- req.query["table"], do: ""
+
+    connected(connection, fn ->
+      if table != "" and table in Schema.tables(connection),
+        do: Tables.page(table, number(query(req, "page"), 1, 1_000_000_000), number(query(req, "perPage"), 25, 100), connection),
+        else: refuse("Unknown table", 404)
+    end)
+  end
+
+  defp api("db/query", _studio, req, connection) do
+    body = JsonBody.of(req)
+    sql = body |> JsonBody.text("sql") |> String.trim()
+    allow_write = JsonBody.exact_flag(body, "allowWrite")
+
+    connected(connection, fn ->
+      problem = SqlGuard.problem(sql)
+
+      cond do
+        sql == "" ->
+          refuse("SQL query is required", 400)
+
+        problem == nil ->
+          {microseconds, read} = :timer.tc(fn -> Db.read(sql, keep: 200, connection: connection) end)
+          %{"type" => "select", "rows" => Tables.objects(read), "count" => read.count, "durationMs" => Float.round(microseconds / 1000, 2)}
+
+        allow_write ->
+          {microseconds, affected} = :timer.tc(fn -> Db.statement(sql, [], connection) end)
+          %{"type" => "statement", "affected" => affected, "durationMs" => Float.round(microseconds / 1000, 2)}
+
+        true ->
+          refuse("Not run, because #{problem}. To run it anyway, enable \"Allow write queries\"")
+      end
+    end)
+  end
+
+  defp api("migrations", studio, _req, connection) do
+    migrator = migrator(studio, connection)
+
+    if Db.has_connection?(connection) do
+      %{
+        "connected" => true,
+        "directory" => Project.display(studio.project, studio.migrations_dir),
+        "runnable" => Migrator.runnable?(migrator),
+        "migrations" => Migrator.status(migrator)
+      }
+    else
+      %{"connected" => false, "migrations" => []}
+    end
+  end
+
+  defp api("migrations/run", studio, _req, connection), do: migrated(studio, connection, "applied", &Migrator.migrate/1)
+  defp api("migrations/rollback", studio, _req, connection), do: migrated(studio, connection, "rolledBack", &Migrator.rollback(&1, 1))
+
+  defp migrated(studio, connection, name, fun) do
+    connected(connection, fn ->
+      migrator = migrator(studio, connection)
+
+      if Migrator.runnable?(migrator),
+        do: %{"ok" => true, name => fun.(migrator), "migrations" => Migrator.status(migrator)},
+        else: refuse("This app's migrations run on the default connection only", 422)
+    end)
+  end
+
   # --- Shared by several actions ----------------------------------------------------------------------------------------
 
   defp installed(studio, path) do
@@ -689,7 +849,8 @@ defmodule Lyn.Dev.Studio do
 
   defp signed_in do
     Auth.clear_cache()
-    %{"currentUser" => Auth.user(), "isImpersonating" => Auth.impersonating?(), "impersonatorId" => Auth.impersonator_id()}
+    user = Auth.user()
+    %{"currentUser" => user && (Auth.account(user) || user), "isImpersonating" => Auth.impersonating?(), "impersonatorId" => Auth.impersonator_id()}
   end
 
   # Those that the code of some page or component calls: the browser can run no others
@@ -741,17 +902,48 @@ defmodule Lyn.Dev.Studio do
         do: %{"name" => name, "usage" => usage, "description" => description}
   end
 
+  # nil when there is no database, or it can't be opened
   defp tables_or_none do
-    Schema.tables()
+    if Db.has_connection?(), do: Schema.tables()
   rescue
-    _ -> []
+    _ -> nil
   end
 
-  defp migrator(studio), do: Migrator.new(studio.migrations_dir)
+  defp migrator(studio, connection), do: Migrator.new(studio.migrations_dir, connection)
+  defp connected(connection, fun), do: if(Db.has_connection?(connection), do: fun.(), else: refuse("Database is not connected", 400))
+  defp queue_connected(fun), do: connected(Queue.connection(), fun)
 
-  defp not_connected, do: refuse("Database is not connected", 400)
-  defp connected(fun), do: if(Db.has_connection?(), do: fun.(), else: not_connected())
-  defp queue_connected(fun), do: if(Db.has_connection?(Queue.connection()), do: fun.(), else: not_connected())
+  # In production no mail is kept, and none that was kept before is shown
+  defp mails(studio), do: Activity.mails(Activity.dir(studio.project))
+
+  # Through the app's own publish, so that open pages get it like any event
+  defp send_event(channel, text) do
+    # (a name that no event can have, for example with a NUL in it)
+    if String.contains?(channel, <<0>>), do: raise(JsonBody.Error, message: "A channel's name can't have a NUL in it")
+
+    case if(text == "", do: {:ok, nil}, else: decoded(text)) do
+      :error ->
+        refuse("\"payload\" isn't valid JSON", 422)
+
+      {:ok, payload} ->
+        Live.publish(channel, payload)
+        %{"ok" => true, "registered" => Live.registered?(channel)}
+    end
+  end
+
+  # (what can be read but not sent on, like too many levels, isn't valid either)
+  defp decoded(text) do
+    with true <- String.valid?(text) and ServerRegistry.json_depth(text) <= 64, {:ok, payload} <- JSON.decode(text) do
+      _ = JSON.encode!(payload)
+      {:ok, payload}
+    else
+      _ -> :error
+    end
+  rescue
+    _ -> :error
+  end
+
+  defp masked(text), do: if(is_binary(text), do: Mask.secrets(text), else: text)
 
   # Retrying or removing a failed job, or all of them
   defp for_failed_jobs(req, all, one) do
@@ -784,12 +976,12 @@ defmodule Lyn.Dev.Studio do
       "reservedAt" => job.reserved_at,
       "reservedBy" => job.reserved_by,
       "uniqueKey" => job.unique_key,
-      "lastError" => job.last_error,
+      "lastError" => masked(job.last_error),
       "createdAt" => job.created_at
     }
   end
 
-  defp failed_job(row), do: Map.take(row, ["id", "queue", "name", "payload", "attempts", "exception_class", "error_message", "trace", "failed_at"])
+  defp failed_job(row), do: Map.take(row, ["id", "queue", "name", "payload", "attempts", "exception_class", "error_message", "trace", "failed_at"]) |> Map.merge(%{"error_message" => Mask.secrets(row["error_message"] || ""), "trace" => masked(row["trace"])})
 
   # A query parameter as text: "" when it is missing, or a list
   defp query(req, name) do

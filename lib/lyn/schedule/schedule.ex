@@ -40,20 +40,7 @@ defmodule Lyn.Schedule.CronExpression do
   def due?(expr_or_cron, at \\ nil)
 
   def due?(%__MODULE__{} = cron, %DateTime{} = at) do
-    dow_num = rem(Date.day_of_week(DateTime.to_date(at)), 7)
-
-    day_match? =
-      cond do
-        cron.dom_star and cron.dow_star -> true
-        cron.dom_star -> MapSet.member?(cron.dow, dow_num)
-        cron.dow_star -> MapSet.member?(cron.dom, at.day)
-        true -> MapSet.member?(cron.dom, at.day) or MapSet.member?(cron.dow, dow_num)
-      end
-
-    MapSet.member?(cron.min, at.minute) and
-      MapSet.member?(cron.hour, at.hour) and
-      MapSet.member?(cron.month, at.month) and
-      day_match?
+    MapSet.member?(cron.min, at.minute) and MapSet.member?(cron.hour, at.hour) and day_matches?(cron, DateTime.to_date(at))
   end
 
   def due?(expr, at) when is_binary(expr) do
@@ -61,32 +48,36 @@ defmodule Lyn.Schedule.CronExpression do
     due?(parse!(expr), dt)
   end
 
+  # The day of the month or the weekday, when both are given
+  defp day_matches?(cron, date) do
+    weekday = rem(Date.day_of_week(date), 7)
+
+    MapSet.member?(cron.month, date.month) and
+      cond do
+        cron.dom_star and cron.dow_star -> true
+        cron.dom_star -> MapSet.member?(cron.dow, weekday)
+        cron.dow_star -> MapSet.member?(cron.dom, date.day)
+        true -> MapSet.member?(cron.dom, date.day) or MapSet.member?(cron.dow, weekday)
+      end
+  end
+
+  @doc "The first minute after `from` (now) that the expression matches, in UTC, or nil when there is none within four years."
   def next_run_date(expr_or_cron, from \\ nil) do
     cron = if is_binary(expr_or_cron), do: parse!(expr_or_cron), else: expr_or_cron
-    start_dt = from || DateTime.utc_now()
-    # Advance to next whole minute strictly after `from`
-    base_unix = DateTime.to_unix(start_dt)
-    next_min_unix = (div(base_unix, 60) + 1) * 60
-    find_next(cron, next_min_unix, next_min_unix + 4 * 366 * 86_400)
+    from = from || DateTime.utc_now()
+    first = DateTime.from_unix!((Integer.floor_div(DateTime.to_unix(from), 60) + 1) * 60)
+    today = DateTime.to_date(first)
+
+    # 29 February comes back within these
+    Enum.find_value(0..(4 * 366), fn days ->
+      date = Date.add(today, days)
+      if day_matches?(cron, date), do: first_minute(cron, date, if(days == 0, do: {first.hour, first.minute}, else: {0, 0}))
+    end)
   end
 
-  defp find_next(_cron, cur, limit) when cur > limit do
-    raise RuntimeError, "No matching cron run date found within 4 years"
-  end
-
-  defp find_next(cron, cur, limit) do
-    dt = DateTime.from_unix!(cur)
-
-    cond do
-      not MapSet.member?(cron.month, dt.month) ->
-        find_next(cron, cur + 86_400, limit)
-
-      due?(cron, dt) ->
-        dt
-
-      true ->
-        find_next(cron, cur + 60, limit)
-    end
+  defp first_minute(cron, date, from) do
+    times = for hour <- Enum.sort(cron.hour), minute <- Enum.sort(cron.min), {hour, minute} >= from, do: {hour, minute}
+    with [{hour, minute} | _] <- times, do: DateTime.new!(date, Time.new!(hour, minute, 0)), else: (_ -> nil)
   end
 
   defp parse_field!(field, min_v, max_v, is_dow) do
@@ -115,15 +106,11 @@ defmodule Lyn.Schedule.CronExpression do
           {min_v, max_v}
 
         String.contains?(range_s, "-") ->
-          case String.split(range_s, "-", parts: 2) do
-            [a, b] ->
-              {ai, ""} = Integer.parse(a)
-              {bi, ""} = Integer.parse(b)
-              if ai < min_v or bi > max_v or ai > bi, do: raise(ArgumentError, "Cron range out of bounds: #{part}")
-              {ai, bi}
-
-            _ ->
-              raise ArgumentError, "Invalid cron range: #{part}"
+          with [a, b] <- String.split(range_s, "-", parts: 2), {ai, ""} <- Integer.parse(a), {bi, ""} <- Integer.parse(b) do
+            if ai < min_v or bi > max_v or ai > bi, do: raise(ArgumentError, "Cron range out of bounds: #{part}")
+            {ai, bi}
+          else
+            _ -> raise ArgumentError, "Invalid cron range: #{part}"
           end
 
         true ->
@@ -158,7 +145,7 @@ defmodule Lyn.Schedule.Task do
             overlap_ttl: 600
 
   def new(name, callback) when is_function(callback, 0) do
-    %__MODULE__{name: to_string(name), callback: callback}
+    %__MODULE__{name: text(name), callback: callback}
   end
 
   def cron(%__MODULE__{} = t, expr) do
@@ -196,8 +183,8 @@ defmodule Lyn.Schedule.Task do
 
   def weekdays(%__MODULE__{expression: expr} = t), do: splice_dow(t, expr, "1-5")
   def weekends(%__MODULE__{expression: expr} = t), do: splice_dow(t, expr, "0,6")
-  def name(%__MODULE__{} = t, n), do: %{t | name: to_string(n)}
-  def description(%__MODULE__{} = t, d), do: %{t | description: to_string(d)}
+  def name(%__MODULE__{} = t, n), do: %{t | name: text(n)}
+  def description(%__MODULE__{} = t, d), do: %{t | description: text(d)}
   def when_cond(%__MODULE__{} = t, fun) when is_function(fun, 0), do: %{t | when_conds: t.when_conds ++ [fun]}
   def skip(%__MODULE__{} = t, fun) when is_function(fun, 0), do: %{t | skip_conds: t.skip_conds ++ [fun]}
   def without_overlapping(%__MODULE__{} = t, ttl \\ 600), do: %{t | prevent_overlap: true, overlap_ttl: ttl}
@@ -212,6 +199,9 @@ defmodule Lyn.Schedule.Task do
 
   def next_run_date(%__MODULE__{expression: expr}, from \\ nil), do: CronExpression.next_run_date(expr, from)
   def execute(%__MODULE__{callback: cb}), do: cb.()
+
+  # (Studio sends a task's name to its page and gets it back)
+  defp text(value), do: value |> to_string() |> String.replace_invalid()
 
   defp splice_dow(t, expr, dow) do
     parts = String.split(CronExpression.parse!(expr).expression, " ")
@@ -236,21 +226,23 @@ defmodule Lyn.Schedule.Task do
 end
 
 defmodule Lyn.Schedule do
-  @moduledoc "Cron scheduler registry & overlap-locked due-task runner."
+  @moduledoc """
+  The app's scheduled tasks, and what runs those that are due, one after the other.
 
+  Each runs in a process of its own: one that crashes, or is killed by something it started, ends neither the others nor the
+  loop of `lynx schedule:work`. A task whose condition or lock fails is reported as failed, and the others get their turn.
+  """
+
+  alias Lyn.Dev.{Activity, Mask}
   alias Lyn.Queue
-  alias Lyn.Schedule.Task
+  alias Lyn.Schedule.{CronExpression, Task}
   alias Lyn.State
 
   @ns :schedule
 
   def call(callback, name \\ nil, configure_fn \\ nil) when is_function(callback, 0) do
-    tasks = all()
-    tname = name || "task-#{length(tasks) + 1}"
-    task = Task.new(tname, callback)
-    task = if is_function(configure_fn, 1), do: configure_fn.(task), else: task
-    State.put_global(@ns, :tasks, tasks ++ [task])
-    task
+    task = Task.new(name || "task-#{length(all()) + 1}", callback)
+    register(if(is_function(configure_fn, 1), do: configure_fn.(task), else: task))
   end
 
   def job(handler, payload \\ %{}, opts \\ [], configure_fn \\ nil) do
@@ -268,66 +260,177 @@ defmodule Lyn.Schedule do
   def all, do: State.get_global(@ns, :tasks, [])
   def due(at \\ nil), do: Enum.filter(all(), &Task.due?(&1, at))
 
+  @doc """
+  Runs the tasks that are due, and says how each went: `%{"name", "expression", "status", "durationMs", "error"}`, with the
+  status `ran`, `failed` or `skipped_lock` (it is still running).
+  """
   def run_due(at \\ nil, lock_dir \\ nil) do
-    dir = lock_dir || State.get_global(@ns, :lock_dir) || Path.join(System.tmp_dir!(), "lyn-schedule-locks")
+    at = at || DateTime.utc_now()
 
-    Enum.map(due(at), fn task ->
-      t0 = System.monotonic_time(:microsecond)
-
-      if task.prevent_overlap do
-        run_with_lock(task, dir, t0)
-      else
-        execute_task(task, t0)
+    Enum.flat_map(keyed(), fn {key, task} ->
+      case due_now(task, at) do
+        true -> [run(task, key, lock_dir)]
+        false -> []
+        {:error, why} -> [result(task, "failed", 0.0, why)]
       end
     end)
   end
 
-  defp run_with_lock(task, dir, t0) do
-    File.mkdir_p!(dir)
-    _ = File.chmod(dir, 0o700)
-    hash = :crypto.hash(:sha, task.name) |> Base.encode16(case: :lower)
-    lock_file = Path.join(dir, "#{hash}.lock")
-    now = System.system_time(:second)
+  defp due_now(task, at) do
+    Task.due?(task, at)
+  rescue
+    e -> {:error, Mask.reason(e)}
+  catch
+    kind, reason -> {:error, Mask.reason(kind, reason)}
+  end
 
-    stale? =
-      case File.stat(lock_file) do
-        {:ok, %{mtime: mtime}} ->
-          age = now - (:calendar.datetime_to_gregorian_seconds(mtime) - 62_167_219_200)
-          age > task.overlap_ttl
+  # --- For Lyn Studio ---------------------------------------------------------------------------------------------------
 
-        _ ->
-          false
+  @doc "The tasks as registered, each with a text that names it: `{key, task}`. Names may be there twice."
+  def keyed do
+    {tasks, _} =
+      Enum.map_reduce(all(), %{}, fn task, seen ->
+        name = to_string(task.name)
+        n = Map.get(seen, name, 0)
+        {{if(n == 0, do: name, else: name <> <<0>> <> to_string(n)), task}, Map.put(seen, name, n + 1)}
+      end)
+
+    tasks
+  end
+
+  @doc "The task with this id (`0:clean-up`, its place and its name) and its key, or nil: also when another task is there by now."
+  def find(id) do
+    keyed() |> Enum.with_index() |> Enum.find_value(fn {{key, task}, i} -> if id(task, i) == id, do: {key, task} end)
+  end
+
+  @doc "What finds a task again: its place among the registered ones, and its name."
+  def id(task, position), do: "#{position}:#{task.name}"
+
+  @doc "Why the scheduler can't run a task: its expression can't be read. Otherwise nil."
+  def problem(%Task{expression: expression}) do
+    CronExpression.parse!(expression)
+    nil
+  rescue
+    e in ArgumentError -> Mask.reason(e)
+    _ -> "Its expression isn't a text"
+  end
+
+  @doc """
+  One task now, whatever its time and conditions. It takes the same lock against overlapping as the scheduler; `locked` is
+  called with it before the task starts, for `release/1`, when this process may not get there.
+  """
+  def run_now({key, %Task{} = task}, locked \\ fn _ -> :ok end), do: run(task, key, nil, locked)
+
+  @doc "Gives back a lock that a run took, unless it has another owner by now."
+  def release(%{"file" => file, "token" => token}) do
+    with {:ok, held} <- File.read(file), true <- held |> String.split(" ") |> List.first() == token, do: File.rm(file)
+    :ok
+  end
+
+  # --- Running one ------------------------------------------------------------------------------------------------------
+
+  defp run(task, key, lock_dir, locked \\ fn _ -> :ok end) do
+    case if(task.prevent_overlap, do: lock(task, lock_dir), else: :none) do
+      :none ->
+        execute(task, key)
+
+      :held ->
+        result(task, "skipped_lock", 0.0, nil)
+
+      {:error, reason} ->
+        result(task, "failed", 0.0, "Not run: its lock can't be made (#{reason})")
+
+      lock ->
+        try do
+          _ = locked.(lock)
+          execute(task, key)
+        after
+          release(lock)
+        end
+    end
+  end
+
+  # A file that isn't there yet. Its first word says whose it is: a run that took longer than its lock mustn't give back the
+  # lock of the next one
+  defp lock(task, lock_dir) do
+    dir = lock_dir || State.get_global(@ns, :lock_dir) || Path.join(System.tmp_dir!(), "lyn-schedule-locks")
+    file = Path.join(dir, Activity.task_key(to_string(task.name)) <> ".lock")
+    token = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+    content = "#{token} #{System.pid()} #{DateTime.utc_now() |> DateTime.to_iso8601()} #{task.name}\n"
+
+    with :ok <- File.mkdir_p(dir) do
+      _ = File.chmod(dir, 0o700)
+      take(file, token, content, task.overlap_ttl, 3)
+    end
+  end
+
+  defp take(file, token, content, ttl, tries) do
+    with {:error, :eexist} <- File.write(file, content, [:exclusive]),
+         true <- tries > 1 and out_of_date?(file, ttl),
+         {:ok, old} <- File.read(file),
+         true <- out_of_date?(file, ttl) do
+      # Of two that find it so, one moves it away. Was it a new one by then, it is put back
+      aside = "#{file}.#{token}"
+
+      with :ok <- File.rename(file, aside) do
+        if File.read(aside) != {:ok, old}, do: File.ln(aside, file)
+        File.rm(aside)
       end
 
-    if stale?, do: _ = File.rm(lock_file)
-
-    case File.open(lock_file, [:write, :exclusive]) do
-      {:ok, fd} ->
-        IO.write(fd, "#{System.pid()} #{DateTime.utc_now() |> DateTime.to_iso8601()} #{task.name}\n")
-        File.close(fd)
-
-        try do
-          execute_task(task, t0)
-        after
-          _ = File.rm(lock_file)
-        end
-
-      {:error, :eexist} ->
-        %{"name" => task.name, "expression" => task.expression, "status" => "skipped_lock", "durationMs" => 0.0, "error" => nil}
+      take(file, token, content, ttl, tries - 1)
+    else
+      :ok -> %{"file" => file, "token" => token}
+      {:error, reason} when reason not in [:eexist, :enoent] -> {:error, reason}
+      _ -> :held
     end
   end
 
-  defp execute_task(task, t0) do
-    try do
-      Task.execute(task)
-      dur = Float.round((System.monotonic_time(:microsecond) - t0) / 1000.0, 2)
-      %{"name" => task.name, "expression" => task.expression, "status" => "ran", "durationMs" => dur, "error" => nil}
-    rescue
-      e ->
-        dur = Float.round((System.monotonic_time(:microsecond) - t0) / 1000.0, 2)
-        %{"name" => task.name, "expression" => task.expression, "status" => "failed", "durationMs" => dur, "error" => Exception.message(e)}
+  defp out_of_date?(file, ttl) do
+    case File.stat(file, time: :posix) do
+      {:ok, %{mtime: at}} -> System.system_time(:second) - at > ttl
+      _ -> false
     end
   end
+
+  defp execute(task, key) do
+    mark = Activity.run_started(Activity.task_key(key))
+    from = System.monotonic_time(:microsecond)
+
+    {pid, monitor} =
+      spawn_monitor(fn ->
+        exit(
+          {__MODULE__,
+           try do
+             Task.execute(task)
+             :ran
+           rescue
+             e -> {:failed, Mask.reason(e)}
+           catch
+             kind, reason -> {:failed, Mask.reason(kind, reason)}
+           end}
+        )
+      end)
+
+    ended =
+      receive do
+        {:DOWN, ^monitor, :process, ^pid, {__MODULE__, ended}} -> ended
+        {:DOWN, ^monitor, :process, ^pid, reason} -> {:failed, Mask.reason(:exit, reason)}
+      end
+
+    ms = Float.round((System.monotonic_time(:microsecond) - from) / 1000, 2)
+
+    {status, error} =
+      case ended do
+        :ran -> {"ran", nil}
+        {:failed, ""} -> {"failed", "The task failed"}
+        {:failed, why} -> {"failed", why}
+      end
+
+    Activity.run_ended(mark, {status, ms, error}, for({key, _} <- keyed(), do: Activity.task_key(key)))
+    result(task, status, ms, error)
+  end
+
+  defp result(task, status, ms, error), do: %{"name" => task.name, "expression" => task.expression, "status" => status, "durationMs" => ms, "error" => error}
 
   def reset do
     State.clear_global(@ns)

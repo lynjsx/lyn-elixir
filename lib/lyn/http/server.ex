@@ -8,6 +8,7 @@ defmodule Lyn.Http.Server do
   - Never sends `X-Powered-By` or version banners (H-04).
   """
 
+  alias Lyn.Dev.Activity
   alias Lyn.Http.{App, Request, Response}
   alias Lyn.Routing.Endpoints
 
@@ -22,6 +23,7 @@ defmodule Lyn.Http.Server do
 
     with {:ok, listen_sock} <- :gen_tcp.listen(port, options) do
       {:ok, actual_port} = :inet.port(listen_sock)
+      if match?(%App{studio: %{}}, app_or_handler), do: Activity.start(app_or_handler.project)
 
       pid =
         spawn_link(fn ->

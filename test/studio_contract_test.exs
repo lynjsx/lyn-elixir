@@ -8,8 +8,9 @@ defmodule Lyn.StudioContractTest do
   import Lyn.Test.FullApp
 
   alias Lyn.{Cache, Db, Queue}
-  alias Lyn.Dev.{PortInfo, Profiler, Studio}
+  alias Lyn.Dev.{Activity, PortInfo, Profiler, Studio}
   alias Lyn.Http.App
+  alias Lyn.Mail.{Mailer, Message}
   alias Lyn.Test.{Contract, DevApp}
   alias Lyn.Testing.{AppTester, TestResponse}
 
@@ -19,7 +20,7 @@ defmodule Lyn.StudioContractTest do
   end
 
   describe "an app with something in every tab" do
-    test "answers every action in the shape of the contract", %{client: client, dir: dir} do
+    test "answers every action in the shape of the contract", %{client: client, dir: dir, app: app} do
       # Before anything is there: no table, job or cached value
       assert %{"connected" => true, "initialized" => false, "jobs" => []} = studio(client, "queue")
       assert %{"entries" => [], "listed" => true} = studio(client, "cache")
@@ -82,7 +83,9 @@ defmodule Lyn.StudioContractTest do
       assert %{"kind" => "page", "route" => "/"} = Enum.find(graph["components"], &(&1["id"] == "Contract.Ui.Pages.Index"))
       assert Enum.map(graph["contexts"], & &1["id"]) |> Enum.sort() == ["client:cart", "server:viewer"]
       assert [%{"file" => "ui/lib/broken.lynx"}] = graph["problems"]
-      assert %{"files" => 6, "problems" => [%{"file" => "ui/lib/broken.lynx", "line" => line}]} = studio(client, "diagnostics")
+      assert %{"files" => 6, "checked" => checked, "problems" => [%{"file" => "ui/lib/broken.lynx", "line" => line}]} = studio(client, "diagnostics")
+      assert [%{"file" => "ui/lib/broken.lynx", "errors" => 1, "warnings" => 0}, %{"file" => "ui/api/notes.lynx", "errors" => 0} | _] = checked
+      assert length(checked) == 6
       assert line > 0
 
       services = studio(client, "services")
@@ -120,6 +123,48 @@ defmodule Lyn.StudioContractTest do
       File.rm!(Path.join(dir, "ui/lib/broken.lynx"))
       AppTester.get(client, "/")
       assert %{"route" => %{"kind" => "page", "pattern" => "/"}, "response" => %{"status" => 200}, "error" => nil} = hd(studio(client, "profiler")["entries"])
+
+      # What the app does by itself: events, tasks and mail
+      assert %{"default" => "default", "connections" => [%{"name" => "default", "driver" => "sqlite"}, %{"name" => "reports"}]} = studio(client, "db/connections")
+      # (the queue publishes how its jobs get on)
+      assert %{"transport" => "database", "scope" => "shared", "events" => [%{"channel" => "job:" <> _, "event" => "progress"} | _]} = studio(client, "live")
+      assert %{"registered" => true} = studio(client, "live/send", %{"channel" => "orders:7", "payload" => ~s({"b":1,"a":"é"})})
+      assert %{"registered" => false} = studio(client, "live/send", %{"channel" => "elsewhere", "payload" => ""})
+      live = studio(client, "live")
+      assert [%{"channel" => "elsewhere", "payload" => "null"}, %{"channel" => "orders:7", "event" => "change", "payload" => ~s({"a":"é","b":1})} | _] = live["events"]
+      assert [%{"name" => "orders:{id}", "pattern" => true, "subscribers" => 0}, %{"name" => "news", "pattern" => false} | others] = live["channels"]
+      assert ["elsewhere", "orders:7", "job:" <> _ | _] = Enum.map(others, & &1["name"])
+
+      Activity.for_test(true)
+      Activity.keep_in(app.project)
+      Activity.renew(app.project)
+      schedules = studio(client, "schedules")
+      assert %{"scope" => "shared", "tasks" => [clean, print, never]} = schedules
+      assert %{"name" => "clean-up", "expression" => "0 3 * * *", "timezone" => "UTC", "problem" => nil, "running" => false, "lastRun" => nil} = clean
+      assert %{"nextRun" => nil, "problem" => "" <> _} = never
+      assert %{"ok" => true, "status" => "ran", "durationMs" => ms, "error" => nil} = studio(client, "schedules/run", %{"id" => clean["id"]})
+      assert is_number(ms)
+      assert %{"ok" => false, "status" => "failed", "error" => "No ink"} = studio(client, "schedules/run", %{"id" => print["id"]})
+      assert [%{"status" => "ran", "error" => nil}, %{"status" => "failed", "error" => "No ink", "durationMs" => _}, nil] = Enum.map(studio(client, "schedules")["tasks"], & &1["lastRun"])
+
+      Mailer.use_log(Path.join(dir, "mail.log"))
+      message = Message.make() |> Message.from("shop@example.com", "Shop") |> Message.reply_to("help@example.com") |> Message.to("ada@example.com") |> Message.cc("bob@example.com")
+
+      message
+      |> Message.bcc("cy@example.com")
+      |> Message.subject("Hello")
+      |> Message.text("Hi")
+      |> Message.html("<p>Hi</p>")
+      |> Message.header("X-Shop", "1")
+      |> Message.attach_data("a,b", "a.csv", "text/csv")
+      |> Mailer.send()
+
+      Mailer.use_smtp(host: "127.0.0.1", port: 1, encryption: :none)
+      assert catch_error(message |> Message.subject("Not sent") |> Message.text("x") |> Mailer.send())
+      assert %{"scope" => "shared", "messages" => [%{"status" => "failed", "error" => "" <> _}, %{"status" => "logged", "recipients" => 3, "id" => mail}]} = studio(client, "mail")
+      assert %{"text" => "Hi", "html" => "<p>Hi</p>", "attachments" => [%{"name" => "a.csv", "type" => "text/csv", "bytes" => 3}]} = studio(client, "mail/message?id=" <> mail)
+      assert %{"ok" => true} = studio(client, "mail/clear", %{})
+      assert %{"messages" => []} = studio(client, "mail")
 
       # The kit
       catalog = studio(client, "ui/catalog")
@@ -304,8 +349,7 @@ defmodule Lyn.StudioContractTest do
     test "that aren't an object are refused by every action, and an empty one is an object", %{client: client} do
       studio(client, "migrations/run", %{})
 
-      # (those that take nothing don't look at it)
-      for action <- @posts -- ["impersonation/stop", "migrations/run", "migrations/rollback", "cache/flush", "profiler/clear"] do
+      for action <- @posts do
         for body <- ["[1]", "\"x\"", "7", "null", "{", "{\"a\":}", <<255, 254>>, "{\"id\": 1} x", "[" <> String.duplicate("[", 5000)] do
           assert {action, body, {400, "Send a JSON object"}} == {action, body, refused(client, :studio, action, body)}
         end

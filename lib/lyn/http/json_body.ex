@@ -42,6 +42,15 @@ defmodule Lyn.Http.JsonBody do
     end
   end
 
+  @doc "Text alone, no number: \"\" when it is missing or null."
+  def only_text(%__MODULE__{fields: fields}, key) do
+    case Map.get(fields, key) do
+      nil -> ""
+      value when is_binary(value) -> value
+      _ -> wrong!(key, "text")
+    end
+  end
+
   @doc "An id as it was sent, a number or text: \"7\" and 7 can be different ids. nil when it is missing, null or \"\"."
   def id(%__MODULE__{fields: fields}, key \\ "id") do
     case Map.get(fields, key) do

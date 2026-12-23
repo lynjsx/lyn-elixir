@@ -72,10 +72,12 @@ async function click(page, label, within = '#studio-main', says = '') {
     ['routes', 'playground', 'Invoke'], ['graph', null, 'BuyButton'],
     ['auth', 'impersonation', 'bob@example.com'], ['auth', 'matrix', '/staff/{id}'], ['auth', 'global', 'Contract.Mw'], ['auth', 'builtin', 'Cors'],
     ['db', 'tables', 'notes'], ['db', 'table:notes', '</script>'], ['db', 'sql', 'SQL'], ['db', 'migrations', 'create_notes_table'], ['db', 'queue', 'No paper'],
+    ['activity', 'live', 'orders:{id}'], ['activity', 'schedules', 'every night'], ['activity', 'mail', 'Hi </script>'],
     ['ui', 'catalog', 'DataTable'], ['ui', 'remote', 'StatusBadge'], ['ui', 'crud', 'notes'], ['ui', 'export', 'ui/components/shop.lynx'], ['ui', 'install', 'lyn-ui/v1'],
     ['profiler', 'all', '/api/boom'], ['profiler', 'errors', '/api/boom'], ['profiler', 'sql', ''], ['profiler', 'rpc', ''], ['diagnostics', null, 'ui/lib/broken.lynx'],
+    ['diagnostics', 'files', 'ui/api/notes.lynx'],
   ]) await view(page, main, tab, sub, says);
-  assert.equal(page.all('.top-nav').filter(b => page.visible(b)).length, 8, 'every tab is there');
+  assert.equal(page.all('.top-nav').filter(b => page.visible(b)).length, 9, 'every tab is there');
 
   // A component of the graph, with its place in the code
   await view(page, main, 'graph', null);
@@ -121,6 +123,26 @@ async function click(page, label, within = '#studio-main', says = '') {
   await view(page, main, 'db', 'queue', 'No paper');
   await click(page, 'Flush Failed');
   assert.deepEqual(JSON.parse((await ask('/_lyn/studio/api/queue')).body).failed, []);
+
+  // Events, tasks and mail
+  await view(page, main, 'activity', 'live');
+  await page.type('#live-channel', 'orders:7');
+  await page.type('#live-payload', '{"title": "<b>7</b>"}');
+  await page.click(page.all(`${main} button`).find(b => /^Send/.test(b.textContent.trim())));
+  await view(page, main, 'activity', 'live', '<b>7</b>');
+  await view(page, main, 'activity', 'schedules');
+  await page.click(page.all(`${main} tr`).find(r => r.textContent.includes('print')).querySelector('button'));
+  assert.ok(page.text(main).includes('No ink'), page.text(main).slice(0, 600));
+  await view(page, main, 'activity', 'mail');
+  await page.click(page.all(`${main} [data-id]`)[0]);
+  assert.ok(page.text(main).includes('Paid'), page.text(main).slice(0, 600));
+  // Another connection
+  await view(page, main, 'db', 'tables');
+  page.run('chooseConnection(1)');
+  await page.idle();
+  assert.ok(!page.text(main).includes('notes'), page.text(main).slice(0, 600));
+  page.run('chooseConnection(0)');
+  await page.idle();
 
   // Being somebody else, and oneself again
   await view(page, main, 'auth', 'impersonation');

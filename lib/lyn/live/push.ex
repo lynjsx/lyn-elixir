@@ -139,12 +139,16 @@ defmodule Lyn.Live.Push do
   @doc "How many answers are open."
   def count, do: GenServer.call(__MODULE__, :count)
 
+  @doc "The channels of each answer that is open. (For Lyn Studio)"
+  def channels, do: GenServer.call(__MODULE__, :channels)
+
   # open: pid => {monitor, channels, who}; looking: the process that reads events now; again: look once more after it
   @impl true
   def init(_), do: {:ok, %{open: %{}, cursor: 0, timer: nil, looking: nil, again: false}}
 
   @impl true
   def handle_call(:count, _, s), do: {:reply, map_size(s.open), s}
+  def handle_call(:channels, _, s), do: {:reply, for({_, {_, channels, _}} <- s.open, do: channels), s}
   def handle_call({:room?, who, opts}, _, s), do: {:reply, place?(s.open, who, opts), s}
 
   def handle_call({:open, channels, latest, who, opts}, {pid, _}, s) do
