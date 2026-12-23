@@ -14,6 +14,7 @@ defmodule Lyn.Db.SqlitePort do
   @op_query 3
   @op_close 4
   @op_read 5
+  @op_typed 6
 
   # Milliseconds that a statement waits for the transaction of another process
   @max_wait 30_000
@@ -39,6 +40,12 @@ defmodule Lyn.Db.SqlitePort do
   and counts them all in `count`. Stopped after `ms` milliseconds.
   """
   def read(pid, sql, keep, ms), do: call(pid, {:read, sql, keep, ms})
+
+  @doc """
+  SQL that somebody typed. Stopped after `ms` milliseconds; a transaction that it leaves open is rolled back, and the
+  answer is the error -4: what the app writes next would be part of it otherwise.
+  """
+  def typed(pid, sql, ms), do: call(pid, {:typed, sql, ms})
 
   @doc "Starts a transaction with `sql` (`BEGIN`) and keeps other processes out until `finish/2`."
   def begin(pid, sql), do: call(pid, {:begin, sql})
@@ -176,6 +183,11 @@ defmodule Lyn.Db.SqlitePort do
     {await(port, ms + 5_000, &decode_read/1), state}
   end
 
+  defp run({:typed, sql, ms}, _who, state) do
+    tell(state.port, <<@op_typed, ms::big-unsigned-32, byte_size(sql)::big-unsigned-32, sql::binary>>)
+    {await(state.port, ms + 5_000, &decode_response/1), state}
+  end
+
   defp run({:begin, _sql}, _who, %{owner: {_, _}} = state) do
     {{:error, {1, "cannot start a transaction here: this task already runs inside the transaction of the process that started it"}}, state}
   end
@@ -216,7 +228,8 @@ defmodule Lyn.Db.SqlitePort do
 
   defp send_and_recv(port, frame) do
     tell(port, frame)
-    await(port, 30_000, &decode_response/1)
+    # (a statement has 30 seconds, which its program counts: see STATEMENT_MS)
+    await(port, 35_000, &decode_response/1)
   end
 
   # (a port that is gone has left a message, which `await/3` finds)

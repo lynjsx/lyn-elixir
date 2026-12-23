@@ -790,8 +790,7 @@ defmodule Lyn.Dev.Studio do
           %{"type" => "select", "rows" => Tables.objects(read), "count" => read.count, "durationMs" => Float.round(microseconds / 1000, 2)}
 
         allow_write ->
-          {microseconds, affected} = :timer.tc(fn -> Db.statement(sql, [], connection) end)
-          %{"type" => "statement", "affected" => affected, "durationMs" => Float.round(microseconds / 1000, 2)}
+          typed(sql, connection)
 
         true ->
           refuse("Not run, because #{problem}. To run it anyway, enable \"Allow write queries\"")
@@ -906,6 +905,14 @@ defmodule Lyn.Dev.Studio do
   end
 
   defp migrator(studio, connection), do: Migrator.new(studio.migrations_dir, connection)
+
+  defp typed(sql, connection) do
+    {microseconds, affected} = :timer.tc(fn -> Db.typed(sql, connection: connection) end)
+    %{"type" => "statement", "affected" => affected, "durationMs" => Float.round(microseconds / 1000, 2)}
+  rescue
+    e in Db.Error -> if e.code == Db.left_open(), do: refuse(e.message, 422), else: reraise(e, __STACKTRACE__)
+  end
+
   defp connected(connection, fun), do: if(Db.has_connection?(connection), do: fun.(), else: refuse("Database is not connected", 400))
   defp queue_connected(fun), do: connected(Queue.connection(), fun)
 

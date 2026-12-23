@@ -120,6 +120,43 @@ defmodule Lyn.StudioConnectionsTest do
     assert [_] = Db.select("SELECT * FROM people")
   end
 
+  test "a write that is stopped, fails or begins a transaction leaves none open for the app" do
+    %{client: client, dir: dir} = app()
+    # Another connection to the same file, as another process has it
+    {:ok, other} = Lyn.Db.SqlitePort.start_link(path: Path.join(dir, "app.sqlite"))
+    seen = fn id -> elem(Lyn.Db.SqlitePort.query(other, "SELECT name FROM people WHERE id = ?", [id]), 1).rows end
+    typed = fn sql -> refused(client, :studio, "db/query", %{"sql" => sql, "allowWrite" => true}) end
+
+    cases = [
+      {"BEGIN", 422, "it was rolled back"},
+      {"BEGIN; INSERT INTO people VALUES (50, 'lost')", 422, "it was rolled back"},
+      {"SAVEPOINT s; INSERT INTO people VALUES (50, 'lost')", 422, "it was rolled back"},
+      {"BEGIN; INSERT INTO people VALUES (50, 'lost'); INSERT INTO people VALUES (1, 'twice')", 500, "UNIQUE"},
+      {"INSERT INTO people VALUES (1, 'twice')", 500, "UNIQUE"}
+    ]
+
+    for {{sql, status, why}, number} <- Enum.with_index(cases, 100) do
+      assert {^status, said} = typed.(sql)
+      assert said =~ why, sql
+      Db.statement("INSERT INTO people VALUES (?, 'after')", [number])
+      assert seen.(number) == [%{"name" => "after"}], sql
+    end
+
+    endless = "INSERT INTO people WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT i, 'x' FROM n WHERE i < 0"
+
+    for {sql, number} <- [{endless, 200}, {"BEGIN; " <> endless, 201}] do
+      assert_raise Db.Error, "Stopped: it ran longer than 0.2 second(s)", fn -> Db.typed(sql, timeout: 200) end
+      Db.statement("INSERT INTO people VALUES (?, 'after')", [number])
+      assert seen.(number) == [%{"name" => "after"}], sql
+    end
+
+    # Several statements with their COMMIT are kept, and in a transaction of the app's own nothing is taken back
+    assert %{"affected" => 1} = studio(client, "db/query", %{"sql" => "BEGIN; INSERT INTO people VALUES (300, 'kept'); COMMIT", "allowWrite" => true})
+    Db.transaction(fn -> assert Db.typed("INSERT INTO people VALUES (301, 'kept')") == 1 end)
+    assert {seen.(300), seen.(301), seen.(50)} == {[%{"name" => "kept"}], [%{"name" => "kept"}], []}
+    Lyn.Db.SqlitePort.close(other)
+  end
+
   test "migrations in SQL run where they are asked for, and the other database stays as it is" do
     %{client: client} = app(@sql)
     on = %{"connection" => "reports"}

@@ -213,6 +213,28 @@ defmodule Lyn.Db do
     end
   end
 
+  @doc """
+  SQL that somebody typed, for Studio's SQL Runner: how many rows it changed. It is stopped after `:timeout` milliseconds
+  (30 000). A transaction that it leaves open is rolled back, which is an error with the code `left_open/0`.
+  """
+  def typed(sql, opts \\ []) when is_binary(sql) do
+    check_no_nul!(sql, "SQL")
+    conn_name = opts |> Keyword.get(:connection, "default") |> to_string()
+    t0 = System.monotonic_time(:microsecond)
+
+    case ask(conn_name, &SqlitePort.typed(&1, sql, Keyword.get(opts, :timeout, 30_000))) do
+      {:ok, res} ->
+        record_query_log(conn_name, sql, [], t0, res.changes)
+        res.changes
+
+      {:error, {code, msg}} ->
+        raise Error, message: msg, code: code
+    end
+  end
+
+  @doc false
+  def left_open, do: -4
+
   defp execute_query(sql, bindings, connection) when is_binary(sql) and is_list(bindings) do
     check_no_nul!(sql, "SQL")
     clean_bindings = check_bindings!(bindings)

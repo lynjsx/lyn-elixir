@@ -22,6 +22,7 @@
 #define OP_QUERY    3
 #define OP_CLOSE    4
 #define OP_READ     5
+#define OP_TYPED    6
 
 /* The most bytes of rows that a read keeps */
 #define MAX_READ_BYTES (32u * 1024 * 1024)
@@ -278,36 +279,13 @@ static void handle_open(sqlite3 **db_ptr, const uint8_t *req, size_t len) {
     send_empty_ok(*db_ptr, sqlite3_total_changes(*db_ptr));
 }
 
-static void handle_exec_raw(sqlite3 *db, const uint8_t *req, size_t len) {
-    if (!db) { send_error(SQLITE_MISUSE, "Database not open"); return; }
-    if (len < 4) { send_error(SQLITE_MISUSE, "Invalid EXEC_RAW frame"); return; }
-    uint32_t slen = rd_u32(req);
-    if (4 + (size_t)slen > len) { send_error(SQLITE_MISUSE, "Truncated SQL"); return; }
-    if (memchr(req + 4, 0, slen) != NULL) {
-        send_error(SQLITE_MISUSE, "SQL contains NUL byte");
-        return;
-    }
-    char *sql = (char *)malloc(slen + 1);
-    if (!sql) exit(1);
-    memcpy(sql, req + 4, slen);
-    sql[slen] = '\0';
-
-    char *errmsg = NULL;
-    int before = sqlite3_total_changes(db);
-    int rc = sqlite3_exec(db, sql, NULL, NULL, &errmsg);
-    free(sql);
-    if (rc != SQLITE_OK) {
-        send_error(rc, errmsg ? errmsg : sqlite3_errmsg(db));
-        if (errmsg) sqlite3_free(errmsg);
-        return;
-    }
-    send_empty_ok(db, before);
-}
-
 /*
  * A limit on how long a statement may run. It is kept here, where the statement runs: a caller that only stopped
- * waiting would leave it running, and get its late answer for the next statement.
+ * waiting would leave it running, with the database locked, and get its late answer for the next statement. The app's own
+ * statements have STATEMENT_MS.
  */
+#define STATEMENT_MS 30000
+
 static double deadline = 0;
 static int timed_out = 0;
 
@@ -342,6 +320,73 @@ static void send_db_error(sqlite3 *db, int rc, uint32_t ms) {
     } else {
         send_error(rc, sqlite3_errmsg(db));
     }
+}
+
+static void handle_exec_raw(sqlite3 *db, const uint8_t *req, size_t len) {
+    if (!db) { send_error(SQLITE_MISUSE, "Database not open"); return; }
+    if (len < 4) { send_error(SQLITE_MISUSE, "Invalid EXEC_RAW frame"); return; }
+    uint32_t slen = rd_u32(req);
+    if (4 + (size_t)slen > len) { send_error(SQLITE_MISUSE, "Truncated SQL"); return; }
+    if (memchr(req + 4, 0, slen) != NULL) {
+        send_error(SQLITE_MISUSE, "SQL contains NUL byte");
+        return;
+    }
+    char *sql = (char *)malloc(slen + 1);
+    if (!sql) exit(1);
+    memcpy(sql, req + 4, slen);
+    sql[slen] = '\0';
+
+    char *errmsg = NULL;
+    int before = sqlite3_total_changes(db);
+    limit_time(db, STATEMENT_MS);
+    int rc = sqlite3_exec(db, sql, NULL, NULL, &errmsg);
+    lift_limit(db);
+    free(sql);
+    if (rc != SQLITE_OK) {
+        if (timed_out) send_db_error(db, rc, STATEMENT_MS);
+        else send_error(rc, errmsg ? errmsg : sqlite3_errmsg(db));
+        if (errmsg) sqlite3_free(errmsg);
+        return;
+    }
+    send_empty_ok(db, before);
+}
+
+/*
+ * SQL that somebody typed in Studio's SQL Runner: stopped after `ms`, and a transaction that it leaves open is rolled back,
+ * all in one step. What the app writes next would be part of it otherwise, and never be stored.
+ */
+#define LEFT_OPEN (-4)
+
+static void handle_typed(sqlite3 *db, const uint8_t *req, size_t len) {
+    if (!db) { send_error(SQLITE_MISUSE, "Database not open"); return; }
+    if (len < 8) { send_error(SQLITE_MISUSE, "Invalid TYPED frame"); return; }
+    uint32_t ms = rd_u32(req), slen = rd_u32(req + 4);
+    if (8 + (size_t)slen > len) { send_error(SQLITE_MISUSE, "Truncated SQL"); return; }
+    if (memchr(req + 8, 0, slen) != NULL) { send_error(SQLITE_MISUSE, "SQL contains NUL byte"); return; }
+    char *sql = (char *)malloc((size_t)slen + 1);
+    if (!sql) exit(1);
+    memcpy(sql, req + 8, slen);
+    sql[slen] = '\0';
+
+    int was_open = !sqlite3_get_autocommit(db); /* the app's, which ends it itself */
+    int before = sqlite3_total_changes(db);
+    char *errmsg = NULL;
+    limit_time(db, ms);
+    int rc = sqlite3_exec(db, sql, NULL, NULL, &errmsg);
+    lift_limit(db);
+    free(sql);
+    int left_open = !was_open && !sqlite3_get_autocommit(db);
+    if (left_open) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    if (rc != SQLITE_OK && timed_out) {
+        send_db_error(db, rc, ms);
+    } else if (rc != SQLITE_OK) {
+        send_error(rc, errmsg ? errmsg : sqlite3_errmsg(db));
+    } else if (left_open) {
+        send_error(LEFT_OPEN, "Nothing was kept: this began a transaction and didn't end it, so it was rolled back");
+    } else {
+        send_empty_ok(db, before);
+    }
+    if (errmsg) sqlite3_free(errmsg);
 }
 
 static int only_blanks_after(sqlite3 *db, const char *sql, const char *end) {
@@ -464,14 +509,16 @@ static void handle_query(sqlite3 *db, const uint8_t *req, size_t len) {
 
     int before = sqlite3_total_changes(db);
 
+    limit_time(db, STATEMENT_MS);
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         row_count++;
         buf_row(&rows, stmt, col_count);
     }
+    lift_limit(db);
 
     if (rc != SQLITE_DONE) {
         buf_free(&rows);
-        send_error(rc, sqlite3_errmsg(db));
+        send_db_error(db, rc, STATEMENT_MS);
         sqlite3_finalize(stmt);
         return;
     }
@@ -809,6 +856,8 @@ int main(int argc, char **argv) {
             if (still_there(&db)) handle_query(db, req + 1, len - 1);
         } else if (op == OP_READ) {
             if (still_there(&db)) handle_read(db, req + 1, len - 1);
+        } else if (op == OP_TYPED) {
+            if (still_there(&db)) handle_typed(db, req + 1, len - 1);
         } else if (op == OP_CLOSE) {
             if (db) {
                 sqlite3_close(db);
