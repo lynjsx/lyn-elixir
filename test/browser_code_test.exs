@@ -100,6 +100,7 @@ defmodule Lyn.BrowserCodeTest do
           {"<p a=\"1\" a=\"2\">a</p>", "Duplicate attribute 'a' on <p>"},
           {"<p !a>b</p>", "Unexpected character \"!\" in <p>"},
           {"<p a={}>b</p>", "Empty expression in attribute 'a'"},
+          {"<p a={# it's nothing\n}>b</p>", "Empty expression in attribute 'a'"},
           {"<p a={/* nothing */}>b</p>", "Empty expression in attribute 'a'"},
           {"<p a=b>c</p>", "must be quoted or wrapped in {...}"},
           {"<p a=\"b>c</p>", "Unterminated string literal in attribute 'a'"},
@@ -135,7 +136,12 @@ defmodule Lyn.BrowserCodeTest do
       up = ~w<a b>
       _ = {quote_, c, re, up}
       <main data-a='single "x"' hidden>
-        {/* gone */}
+        {/* gone, and "it's {fine */}
+        {# gone, and it's fine
+        }
+        {# gone
+          # as well
+        }
         <style>{"p"} &lbrace; &gt; .a &rbrace; </style>
         <Tag text="&lt;1&gt; &amp;" flag />
         <Tag key={n} text={"}{"} flag={false}><b>{%{"a" => "}"}["a"]}</b> text &copy; x</Tag>

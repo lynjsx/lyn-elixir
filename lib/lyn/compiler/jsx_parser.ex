@@ -348,9 +348,8 @@ defmodule Lyn.Compiler.JsxParser do
         end
 
         {expr_code, next_pos, nested_map, st2} = parse_brace_expr(pos, st)
-        trimmed = strip_jsx_comments(expr_code) |> String.trim()
 
-        if trimmed == "" do
+        if only_comments?(expr_code) do
           raise CompileError.at(src, pos, "Empty expression in attribute '#{name}' on <#{tag}>", file)
         end
 
@@ -361,6 +360,9 @@ defmodule Lyn.Compiler.JsxParser do
         raise CompileError.at(src, pos, "Attribute '#{name}' value on <#{tag}> must be quoted or wrapped in {...}", file)
     end
   end
+
+  # Whether braces hold no code: nothing, `/* … */`, or lines that are all comments
+  defp only_comments?(code), do: not (code |> strip_jsx_comments() |> String.match?(~r/^\s*[^#\s]/m))
 
   defp parse_children(pos, closing_tag, st) do
     parse_children_loop(pos, closing_tag, [], st)
@@ -399,10 +401,9 @@ defmodule Lyn.Compiler.JsxParser do
       # Expression child {expr}
       :binary.at(src, pos) == ?{ ->
         {expr_code, next_pos, nested_map, st2} = parse_brace_expr(pos, st)
-        trimmed = strip_jsx_comments(expr_code) |> String.trim()
 
         acc2 =
-          if trimmed == "" do
+          if only_comments?(expr_code) do
             acc
           else
             [%Expr{code: expr_code, offset: pos + 1, nested_jsx: nested_map} | acc]

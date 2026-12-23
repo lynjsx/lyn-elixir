@@ -92,6 +92,8 @@ def Menu(items) do
 end
 ```
 
+A comment is `{/* … */}`, or braces with nothing but Elixir comments (`# …`, the `}` on the next line).
+
 `{...}` holds one Elixir expression:
 
 | Value | Shows |
