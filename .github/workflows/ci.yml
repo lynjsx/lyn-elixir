@@ -46,10 +46,8 @@ jobs:
         run: cc -O2 -Wall -Wextra -Werror -o /dev/null c_src/lyn_sqlite_port.c -lsqlite3
       - name: Compile
         run: mix compile --warnings-as-errors
-      - name: Run Elixir test suite, with the line coverage of lib/ (at least the threshold in mix.exs)
+      - name: Run Elixir test suite, which clicks through pages in Node too, with the line coverage of lib/ (at least the threshold in mix.exs)
         run: mix test --cover
-      - name: Click through the pages with conditions
-        run: node test/js/test_conditions.mjs
 
   # What macOS does in its own way: its sandbox for Studio's demos, file locks, and programs of their own for tasks
   macos:

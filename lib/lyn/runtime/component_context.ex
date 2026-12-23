@@ -15,7 +15,6 @@ defmodule Lyn.Runtime.ComponentContext do
             interactive: false,
             state: %{},
             captured: %{},
-            read_paths: nil,
             calls: %{},
             live: %{},
             ref: nil
@@ -47,11 +46,6 @@ defmodule Lyn.Runtime.ComponentContext do
 
   def mark_interactive(ref) do
     update(ref, &%{&1 | interactive: true})
-    :ok
-  end
-
-  def send_only(ref, paths) when is_list(paths) do
-    update(ref, &%{&1 | read_paths: paths})
     :ok
   end
 
@@ -187,7 +181,7 @@ defmodule Lyn.Runtime.ComponentContext do
 
     update(ref, fn ctx ->
       captured = Map.new(props, fn {k, {spec, v}} -> {k, v |> only(spec) |> browser_form()} end)
-      %{ctx | captured: Map.merge(ctx.captured, captured), read_paths: nil}
+      %{ctx | captured: Map.merge(ctx.captured, captured)}
     end)
 
     :ok
@@ -306,14 +300,13 @@ defmodule Lyn.Runtime.ComponentContext do
         wrap_plain(ctx, html)
 
       true ->
-        projected_props = project_captured(ctx.captured, ctx.read_paths)
-        assert_browser_safe!(projected_props, "captured props")
+        assert_browser_safe!(ctx.captured, "captured props")
 
         payload =
           %{
             "component" => ctx.component_name,
             "state" => ctx.state,
-            "props" => projected_props
+            "props" => ctx.captured
           }
           |> then(fn p -> if map_size(ctx.calls) > 0, do: Map.put(p, "calls", ctx.calls), else: p end)
           |> then(fn p -> if map_size(ctx.live) > 0, do: Map.put(p, "live", ctx.live), else: p end)
@@ -410,74 +403,6 @@ defmodule Lyn.Runtime.ComponentContext do
         raise ArgumentError, "#{label} contains non-JSON-serializable value: #{inspect(val)}"
     end
   end
-
-  # H-24: Project captured server props down to only the keys browser expressions actually read.
-  # nil = no projection configured (legacy/manual usage); [] = compiler proved 0 props are read -> send %{}.
-  defp project_captured(captured, nil), do: captured
-  defp project_captured(_captured, []), do: %{}
-
-  defp project_captured(captured, read_paths) do
-    grouped =
-      Enum.reduce(read_paths, %{}, fn path, acc ->
-        case String.split(path, ".", parts: 2) do
-          [var] -> Map.put(acc, var, :all)
-          [var, sub] ->
-            Map.update(acc, var, [sub], fn
-              :all -> :all
-              list -> [sub | list]
-            end)
-        end
-      end)
-
-    Enum.reduce(captured, %{}, fn {k, v}, acc ->
-      case Map.get(grouped, k) do
-        nil -> acc
-        :all -> Map.put(acc, k, v)
-        subs -> Map.put(acc, k, project_value(v, subs))
-      end
-    end)
-  end
-
-  defp project_value(val, _subs) when not is_map(val) and not is_list(val), do: val
-
-  defp project_value(list, subs) when is_list(list) do
-    # If sub-paths start with "*", project each element
-    star_subs =
-      subs
-      |> Enum.filter(&String.starts_with?(&1, "*."))
-      |> Enum.map(&String.replace_prefix(&1, "*.", ""))
-
-    if star_subs != [] do
-      Enum.map(list, &project_value(&1, star_subs))
-    else
-      list
-    end
-  end
-
-  defp project_value(map, subs) when is_map(map) and not is_struct(map) do
-    nested =
-      Enum.reduce(subs, %{}, fn path, acc ->
-        case String.split(path, ".", parts: 2) do
-          [k] -> Map.put(acc, k, :all)
-          [k, rest] ->
-            Map.update(acc, k, [rest], fn
-              :all -> :all
-              l -> [rest | l]
-            end)
-        end
-      end)
-
-    Enum.reduce(nested, %{}, fn {k, spec}, acc ->
-      if Map.has_key?(map, k) do
-        v = Map.get(map, k)
-        Map.put(acc, k, if(spec == :all, do: v, else: project_value(v, spec)))
-      else
-        acc
-      end
-    end)
-  end
-
-  defp project_value(val, _subs), do: val
 
   defp inject_root_attributes(html, attrs) do
     trimmed = String.trim(html)

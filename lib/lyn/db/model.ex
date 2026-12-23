@@ -311,14 +311,18 @@ defmodule Lyn.Db.ModelQuery do
 
     if meta.soft_deletes do
       case trashed do
-        :without -> Query.where_null(q, meta.deleted_at_column)
-        :only -> Query.where_not_null(q, meta.deleted_at_column)
+        :without -> q |> together() |> Query.where_null(meta.deleted_at_column)
+        :only -> q |> together() |> Query.where_not_null(meta.deleted_at_column)
         :with -> q
       end
     else
       q
     end
   end
+
+  # The app's own conditions in brackets: "a OR b AND deleted_at IS NULL" also finds deleted rows with a
+  defp together(%Query{has_or: true} = q), do: %{q | wheres: [{:nested, "AND", %{q | joins: [], orders: []}}]}
+  defp together(q), do: q
 
   defp apply_eager_loads(models, _model_mod, []), do: models
   defp apply_eager_loads([], _model_mod, _eager), do: []

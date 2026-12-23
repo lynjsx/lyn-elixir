@@ -176,12 +176,38 @@
       if (Array.isArray(n)) return n.some((p) => str.endsWith(php.strval(p)));
       return str.endsWith(php.strval(n));
     },
-    string_split(s, sep) {
+    string_split(s, sep, opts) {
       const str = php.strval(s);
       if (sep === undefined || sep === null) return str.trim() === '' ? [] : str.trim().split(/\s+/);
-      const d = php.strval(sep);
-      if (d === '') return Array.from(str);
-      return str.split(d);
+      const { trim, parts } = opts || {};
+      const keep = (x) => !trim || x !== '';
+      const seps = (Array.isArray(sep) ? sep : [sep]).map((x) => php.strval(x));
+      if (seps.includes('')) return ['', ...Array.from(str), ''].filter(keep);
+      const out = [];
+      let rest = str;
+      for (;;) {
+        let at = -1;
+        let len = 0;
+        for (const d of seps) {
+          const i = rest.indexOf(d);
+          if (i >= 0 && (at < 0 || i < at || (i === at && d.length > len))) { at = i; len = d.length; }
+        }
+        if (at < 0 || (parts && out.length >= parts - 1)) break;
+        if (keep(rest.slice(0, at))) out.push(rest.slice(0, at));
+        rest = rest.slice(at + len);
+      }
+      if (keep(rest)) out.push(rest);
+      return out;
+    },
+    uri_encode_www_form(s) {
+      const hex = (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase();
+      return encodeURIComponent(php.to_string(s)).replace(/[!'()*]/g, hex).replace(/%20/g, '+');
+    },
+    string_slice_range(s, from, to) { return php.enum_slice_range(Array.from(php.strval(s)), from, to).join(''); },
+    enum_slice_range(col, from, to) {
+      const list = toList(col);
+      const first = from < 0 ? list.length + from : from;
+      return first < 0 ? [] : list.slice(first, (to < 0 ? list.length + to : to) + 1);
     },
     string_replace(s, pat, repl) {
       const str = php.strval(s);

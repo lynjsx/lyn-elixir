@@ -484,7 +484,7 @@ defmodule Lyn.Compiler.FileCompiler do
 
   defp compile_function(decl, jsx_nodes, comp_map, mod_name) do
     body_code = emit_server_ast(decl.body, jsx_nodes, comp_map, nil)
-    clean_head = strip_param_types(decl.head_ast) |> Macro.to_string()
+    clean_head = strip_param_types(decl.head_ast) |> written()
 
     elixir_fn = """
       lyn_at_line(#{decl.line}, #{decl.visibility} #{clean_head} do
@@ -830,7 +830,7 @@ defmodule Lyn.Compiler.FileCompiler do
             "children = Map.get(lyn_props, \"children\", lyn_children)"
 
           p.optional ->
-            "#{p.name} = Map.get(lyn_props, #{JSON.encode!(p.name)}, #{Macro.to_string(p.default_ast)})"
+            "#{p.name} = Map.get(lyn_props, #{JSON.encode!(p.name)}, #{written(p.default_ast)})"
 
           true ->
             "#{p.name} = Map.get(lyn_props, #{JSON.encode!(p.name)})"
@@ -1247,7 +1247,7 @@ defmodule Lyn.Compiler.FileCompiler do
   # --- Server-side Elixir AST -> Elixir Code Emitter ---
 
   defp emit_server_ast(ast, jsx_nodes, comp_map, block_mode) do
-    code = ast |> with_lines(nil) |> Macro.to_string()
+    code = ast |> with_lines(nil) |> written()
 
     Regex.replace(~r/\b__LYN_JSX_(\d+)__\b/, code, fn _, id_str ->
       id = String.to_integer(id_str)
@@ -1255,6 +1255,29 @@ defmodule Lyn.Compiler.FileCompiler do
       emit_static_server_jsx(node, jsx_nodes, comp_map, block_mode)
     end)
   end
+
+  # Macro.to_string, which loses the backslashes in the text of a string with an interpolation: "C:\\new \#{n}" got a
+  # line break, and the \\#{x} of a text ran as code
+  defp written(ast) do
+    ast
+    |> Macro.prewalk(fn
+      {:<<>>, m, parts} = text -> if m[:lyn_raw] || not interpolated?(parts), do: text, else: {:<<>>, m, Enum.map(parts, &escaped/1)}
+      # (sigils are kept as they were written, and names like :"a\#{n}" are right already)
+      {f, m, [{:<<>>, tm, parts} | more]} = node when is_atom(f) -> if sigil?(f), do: {f, m, [{:<<>>, [lyn_raw: true] ++ tm, parts} | more]}, else: node
+      {{:., _, [:erlang, _]} = f, m, [{:<<>>, tm, parts} | more]} -> {f, m, [{:<<>>, [lyn_raw: true] ++ tm, parts} | more]}
+      other -> other
+    end)
+    |> Macro.to_string()
+  end
+
+  defp sigil?(name), do: name |> Atom.to_string() |> String.starts_with?("sigil_")
+
+  defp interpolated?(parts) do
+    Enum.any?(parts, &is_tuple/1) and Enum.all?(parts, &(is_binary(&1) or match?({:"::", _, [{{:., _, [Kernel, :to_string]}, _, [_]}, {:binary, _, _}]}, &1)))
+  end
+
+  defp escaped(part) when is_binary(part), do: part |> String.replace("\\", "\\\\") |> String.replace("\#{", "\\\#{")
+  defp escaped(part), do: part
 
   # The code the server runs is written out again from what was parsed, so its lines aren't those of the .lynx file.
   # lyn_at_line(12, code) (Lyn.Runtime.Helpers) gives them back to Elixir, for its errors and stack traces: around
@@ -1395,8 +1418,8 @@ defmodule Lyn.Compiler.FileCompiler do
   defp emit_elixir_module(mod_name, _ns, file, preambles, components, functions, calls) do
     preamble_code =
       Enum.map_join(preambles, "\n  ", fn
-        {f, m, _} = ast when f != :alias and is_list(m) -> "lyn_at_line(#{m[:line] || 1}, #{Macro.to_string(ast)})"
-        ast -> Macro.to_string(ast)
+        {f, m, _} = ast when f != :alias and is_list(m) -> "lyn_at_line(#{m[:line] || 1}, #{written(ast)})"
+        ast -> written(ast)
       end)
     comp_fns_code = Enum.map_join(components, "\n", & &1.elixir_fn)
     serv_fns_code = Enum.map_join(functions, "\n", & &1.elixir_fn)

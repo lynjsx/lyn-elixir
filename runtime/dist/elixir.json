@@ -48,7 +48,10 @@
   "string_contains": "string_contains:(s,a)=>php.strval(s).includes(php.strval(a))",
   "string_starts_with": "string_starts_with(t,r){const s=php.strval(t);return Array.isArray(r)?r.some(t=>s.startsWith(php.strval(t))):s.startsWith(php.strval(r))}",
   "string_ends_with": "string_ends_with(r,s){const t=php.strval(r);return Array.isArray(s)?s.some(r=>t.endsWith(php.strval(r))):t.endsWith(php.strval(s))}",
-  "string_split": "string_split(r,t){const s=php.strval(r);if(null==t)return\"\"===s.trim()?[]:s.trim().split(/\\s+/);const i=php.strval(t);return\"\"===i?Array.from(s):s.split(i)}",
+  "string_split": "string_split(r,t,s){const i=php.strval(r);if(null==t)return\"\"===i.trim()?[]:i.trim().split(/\\s+/);const{trim:l,parts:e}=s||{},n=r=>!l||\"\"!==r,o=(Array.isArray(t)?t:[t]).map(r=>php.strval(r));if(o.includes(\"\"))return[\"\",...Array.from(i),\"\"].filter(n);const p=[];let a=i;for(;;){let r=-1,t=0;for(const s of o){const i=a.indexOf(s);i>=0&&(r<0||i<r||i===r&&s.length>t)&&(r=i,t=s.length)}if(r<0||e&&p.length>=e-1)break;n(a.slice(0,r))&&p.push(a.slice(0,r)),a=a.slice(r+t)}return n(a)&&p.push(a),p}",
+  "uri_encode_www_form": "uri_encode_www_form:e=>encodeURIComponent(php.to_string(e)).replace(/[!'()*]/g,e=>\"%\"+e.charCodeAt(0).toString(16).toUpperCase()).replace(/%20/g,\"+\")",
+  "string_slice_range": "string_slice_range:(r,a,e)=>php.enum_slice_range(Array.from(php.strval(r)),a,e).join(\"\")",
+  "enum_slice_range": "enum_slice_range(e,n,t){const l=toList(e),r=n<0?l.length+n:n;return r<0?[]:l.slice(r,(t<0?l.length+t:t)+1)}",
   "string_replace": "string_replace(p,r,t){const s=php.strval(p),a=php.strval(r);return\"\"===a?s:s.split(a).join(php.strval(t))}",
   "string_slice": "string_slice(r,t,n){const a=Array.from(php.strval(r));let e=Math.trunc(Number(t)||0);if(e<0&&(e=Math.max(0,a.length+e)),null==n)return a.slice(e).join(\"\");const l=Math.max(0,Math.trunc(Number(n)||0));return a.slice(e,e+l).join(\"\")}",
   "string_pad_leading": "string_pad_leading:(a,t,r)=>php.strval(a).padStart(Math.max(0,Math.trunc(Number(t)||0)),void 0===r?\" \":php.strval(r))",
@@ -187,6 +190,15 @@
   "string_starts_with": [],
   "string_ends_with": [],
   "string_split": [],
+  "uri_encode_www_form": [
+   "to_string"
+  ],
+  "string_slice_range": [
+   "enum_slice_range"
+  ],
+  "enum_slice_range": [
+   "toList"
+  ],
   "string_replace": [],
   "string_slice": [],
   "string_pad_leading": [],
