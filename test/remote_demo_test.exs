@@ -5,6 +5,7 @@ defmodule Lyn.RemoteDemoTest do
   """
   use ExUnit.Case, async: false
 
+  alias Lyn.Project.RealPath
   alias Lyn.Ui.RemoteDemo
 
   @badge """
@@ -25,19 +26,10 @@ defmodule Lyn.RemoteDemoTest do
 
   # In this process: quicker, and nothing of it runs when it is refused
   defp refused(code, more \\ "") do
-    ExUnit.CaptureIO.capture_io(:stderr, fn ->
-      result =
-        try do
-          RemoteDemo.document(@badge, more <> demo(code), "T")
-          nil
-        rescue
-          e -> Exception.message(e)
-        end
-
-      send(self(), {:refused, result})
-    end)
-
-    receive do: ({:refused, result} -> result)
+    RemoteDemo.document(@badge, more <> demo(code), "T")
+    nil
+  rescue
+    e -> Exception.message(e)
   end
 
   describe "a demo" do
@@ -87,12 +79,27 @@ defmodule Lyn.RemoteDemoTest do
     test "gets nothing of the app's environment" do
       System.put_env("DEMO_TEST_SECRET", "abc")
       on_exit(fn -> System.delete_env("DEMO_TEST_SECRET") end)
-      env = Map.new(RemoteDemo.environment("/tmp/x"))
-      assert env[~c"DEMO_TEST_SECRET"] == false
-      assert env[~c"HOME"] == ~c"/tmp/x" and env[~c"TMPDIR"] == ~c"/tmp/x"
-      kept = for {name, value} <- env, value != false, do: to_string(name)
-      assert Enum.sort(kept) == ~w(ERL_CRASH_DUMP_BYTES HOME LYN_PACKAGE_ROOT PATH TMPDIR)
-      for {name, _} <- System.get_env(), name not in kept, do: assert(env[to_charlist(name)] == false or name in ~w(LANG LC_ALL LC_CTYPE TZ LD_LIBRARY_PATH SYSTEMROOT), name)
+      env = Map.new(RemoteDemo.environment("/tmp/x", "the mark"))
+      assert env["DEMO_TEST_SECRET"] == false
+      assert env["HOME"] == "/tmp/x" and env["TMPDIR"] == "/tmp/x" and env["LYN_DEMO_MARK"] == "the mark"
+      kept = for {name, value} <- env, value != false, do: name
+      assert Enum.sort(kept) == ~w(BINDIR EMU ERL_CRASH_DUMP_BYTES HOME LYN_DEMO_MARK LYN_PACKAGE_ROOT PATH PROGNAME ROOTDIR TMPDIR)
+      for {name, _} <- System.get_env(), name not in kept, do: assert(env[name] == false or name in ~w(LANG LC_ALL LC_CTYPE TZ LD_LIBRARY_PATH SYSTEMROOT), name)
+    end
+
+    test "starts with this Erlang's own settings for a second one left out" do
+      for name <- ~w(ERL_FLAGS ERL_AFLAGS ERL_ZFLAGS ELIXIR_ERL_OPTIONS), do: System.put_env(name, "-sname nobody@here -eval halt(3)")
+      on_exit(fn -> for name <- ~w(ERL_FLAGS ERL_AFLAGS ERL_ZFLAGS ELIXIR_ERL_OPTIONS), do: System.delete_env(name) end)
+      assert render(demo("<p>here</p>")) =~ "<p>here</p>"
+    end
+
+    test "answers through the pipe: what it prints is left out, and no text of its own passes for the page" do
+      # (an :io_lib text is all it can make; the mark is new each time)
+      page = render(demo("<p>{\"LYN_DEMO_MARKp\" <> <<0::64>>}</p>"))
+      assert page =~ "LYN_DEMO_MARKp"
+      assert {?p, "<!doctype html>" <> _} = RemoteDemo.made(@badge, demo("<p>x</p>"), "T")
+      assert {?e, "demo.lynx:2: undefined variable \"nope\"" <> _} = RemoteDemo.made(@badge, demo("nope"), "T")
+      assert {?e, "** (throw) :tea"} = RemoteDemo.made(@badge, demo("throw(:tea)"), "T")
     end
 
     test "is stopped when it takes too long, or makes too much" do
@@ -100,7 +107,7 @@ defmodule Lyn.RemoteDemoTest do
       assert said(demo("Enum.each(Stream.cycle([1]), fn _ -> 1 end)"), %{time: 2_000}) == "The demo was stopped: it took longer than 2.0 seconds"
       assert System.monotonic_time(:millisecond) - from < 8_000
       assert said(demo("<p>{String.duplicate(\"x\", 50_000)}</p>"), %{output: 40_000}) == "The demo was stopped: it made more than 40000 bytes"
-      assert said(demo("<p>{String.duplicate(\"x\", 900_000_000) <> String.duplicate(\"y\", 900_000_000)}</p>")) =~ "The demo "
+      assert said(demo("list = Enum.to_list(1..100_000_000)\n  <p>{length(list)}</p>")) == "The demo doesn't work: it needs too much memory"
     end
 
     test "runs once at a time for one demo, and another beside it" do
@@ -115,34 +122,57 @@ defmodule Lyn.RemoteDemoTest do
       assert Task.await(mine, 40_000) =~ "one"
     end
 
-    if :os.type() == {:unix, :darwin} do
-      test "is in macOS's sandbox: no network, no programs, only its own folder" do
-        dir = Path.join(System.tmp_dir!(), "lyn demo \"test\" #{System.unique_integer([:positive])}")
-        File.mkdir_p!(dir)
-        outside = dir <> "-outside"
-        File.write!(outside, "secret")
-        on_exit(fn -> File.rm_rf!(dir); File.rm(outside) end)
-        {:ok, listener} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
-        {:ok, port} = :inet.port(listener)
+    # What the sandbox itself refuses, for a program that isn't checked before: the shell
+    defp shell(script, dir, env) do
+      case :os.type() do
+        {:unix, :darwin} ->
+          # (on macOS /bin/sh starts the shell that this link names)
+          profile = RemoteDemo.profile(["/bin/sh", "/bin/bash", "/private/var/select/sh"], [dir, "/private/var/select"], dir)
+          System.cmd("/usr/bin/sandbox-exec", ["-p", profile, "/bin/sh", "-c", script], stderr_to_stdout: true, cd: dir, env: env)
 
-        [program | start] = RemoteDemo.sandbox(dir)
-        run = fn script -> System.cmd(program, start ++ ["/bin/sh", "-c", script], stderr_to_stdout: true, env: [{"OUT", outside}, {"DIR", Lyn.Project.RealPath.of(dir)}]) end
-
-        assert {"hello\n", 0} = run.(~S(echo hello > "$DIR/a"; while read l; do echo "$l"; done < "$DIR/a"))
-        assert {text, status} = run.(~S(while read l || [ -n "$l" ]; do echo "$l"; done < "$OUT"))
-        assert status != 0 or not (text =~ "secret")
-        assert {_, status} = run.(~S(echo x > "$OUT"))
-        assert status != 0 and File.read!(outside) == "secret"
-        assert {_, status} = run.("/bin/ls /")
-        assert status != 0
-        assert {_, status} = run.("echo x > /dev/tcp/127.0.0.1/#{port}")
-        assert status != 0
-        assert {:error, :timeout} = :gen_tcp.accept(listener, 100)
+        _ ->
+          bash = System.find_executable("bash") |> RealPath.of()
+          {_, ["-c", _, port, "--confined" | _]} = RemoteDemo.command(:os.type(), dir, 10_000)
+          files = [dir, dir] ++ ~w(/lib /lib64 /usr/lib /usr/lib64 /etc/ld.so.cache) ++ ["-x", bash, "--", bash, "-c", script]
+          System.cmd(port, ["--confined" | files], stderr_to_stdout: true, cd: dir, env: env)
       end
     end
 
-    test "is started without one where the system has none" do
-      assert RemoteDemo.sandbox("/tmp", "/nowhere/sandbox-exec") == []
+    test "is in the system's sandbox: no network, no other program, nothing written, no file but its own" do
+      dir = Path.join(System.tmp_dir!(), "lyn demo \"test\" #{System.unique_integer([:positive])}")
+      File.mkdir_p!(dir)
+      File.write!(Path.join(dir, "a"), "hello\n")
+      outside = dir <> "-outside"
+      File.write!(outside, "secret")
+      on_exit(fn -> File.rm_rf!(dir); File.rm(outside) end)
+      {:ok, listener} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
+      {:ok, port} = :inet.port(listener)
+      run = &shell(&1, dir, [{"OUT", outside}, {"DIR", RealPath.of(dir)}])
+
+      assert {"hello\n", 0} = run.(~S(while read l; do echo "$l"; done < "$DIR/a"))
+      assert {text, _} = run.(~S(while read l || [ -n "$l" ]; do echo "$l"; done < "$OUT"))
+      refute text =~ "secret"
+      assert {_, status} = run.(~S(echo x > "$OUT"))
+      assert status != 0 and File.read!(outside) == "secret"
+      assert {_, status} = run.(~S(echo x > "$DIR/b"))
+      assert status != 0 and File.ls!(dir) == ["a"]
+      assert {_, status} = run.("/bin/ls /")
+      assert status != 0
+      assert {_, status} = run.("echo x > /dev/tcp/127.0.0.1/#{port}")
+      assert status != 0
+      assert {:error, :timeout} = :gen_tcp.accept(listener, 100)
+    end
+
+    test "isn't started where the system has no sandbox" do
+      assert_raise RuntimeError, ~r/macOS and Linux only/, fn -> RemoteDemo.command({:win32, :nt}, "/tmp", 1000) end
+      assert_raise RuntimeError, ~r/isn't built/, fn -> RemoteDemo.command({:unix, :linux}, "/tmp", 1000, nil) end
+      # (always there on macOS)
+      assert {"/bin/sh", ["-c", limits, "/usr/bin/sandbox-exec", "-p", "(version 1)\n(deny default)\n" <> _ | _]} = RemoteDemo.command({:unix, :darwin}, "/tmp", 1000, nil)
+      assert limits =~ "ulimit -f 0"
+      assert {"/bin/sh", ["-c", _, "/x/port", "--confined" | rest]} = RemoteDemo.command({:unix, :linux}, "/tmp/d", 1000, "/x/port")
+      assert "/tmp/d" in rest and "-x" in rest
+      # Erlang gets no node name, and its own files only
+      assert not Enum.any?(rest, &(&1 in ~w(-sname -name -setcookie -remsh)))
     end
   end
 
@@ -160,7 +190,20 @@ defmodule Lyn.RemoteDemoTest do
             {~S|Enum.map(["/"], &File.ls/1)|, "File.ls/1"},
             {~S|Process.list()|, ":erlang.processes/0"},
             {~S|:erlang.binary_to_term(<<131>>)|, ":erlang.binary_to_term/1"},
-            {~S|apply(String, :upcase, ["a"])|, ":erlang.apply/3"}
+            {~S|apply(String, :upcase, ["a"])|, ":erlang.apply/3"},
+            {~S|Code.eval_string("1")|, "Code.eval_string/1"},
+            {~S|:erl_eval.exprs([], [])|, ":erl_eval.exprs/2"},
+            {~S|:code.load_binary(:x, ~c"x", "")|, ":code.load_binary/3"},
+            {~S|:erlang.load_nif(~c"/tmp/x", 0)|, ":erlang.load_nif/2"},
+            {~S|:erlang.open_port({:spawn, ~c"id"}, [])|, ":erlang.open_port/2"},
+            {~S|Port.open({:spawn, "id"}, [])|, ":erlang.open_port/2"},
+            {~S|Node.connect(:"a@b")|, "Node.connect/1"},
+            {~S|:persistent_term.put(:a, 1)|, ":persistent_term.put/2"},
+            {~S|:ets.new(:a, [])|, ":ets.new/2"},
+            {~S|Task.async(fn -> 1 end)|, "Task.async/1"},
+            {~S|System.halt(0)|, "System.halt/1"},
+            {~S|IO.puts("x")|, "IO.puts/1"},
+            {~S|Lyn.Http.Outbound.request(:get, "http://127.0.0.1/_lyn/studio/api/overview")|, "Lyn.Http.Outbound.request/2"}
           ],
           do: assert(refused(code) =~ "The demo calls " <> name, code)
     end
@@ -192,11 +235,39 @@ defmodule Lyn.RemoteDemoTest do
             {"import File\n", "import"},
             {"defmodule X do\nend\n", "defmodule"},
             {"defmacro x(), do: 1\n", "defmacro"},
+            {"@on_load :go\n", "@on_load"},
+            {"@before_compile Enum\n", "@before_compile"},
+            {"@after_compile Enum\n", "@after_compile"},
+            {"@after_verify Enum\n", "@after_verify"},
+            {"@on_definition Enum\n", "@on_definition"},
+            {"@nifs [go: 0]\n", "@nifs"},
+            {"@compile {:parse_transform, :x}\n", "@compile"},
+            {"@external_resource \"/etc/hosts\"\n", "@external_resource"},
+            {"@derive Enumerable\n", "@derive"},
+            {"@doc File.read!(\"/etc/hosts\")\n", "@doc"},
+            {"@auth \"a\#{System.halt(1)}\"\n", "@auth"},
+            {"import Kernel, except: [to_string: 1]\n", "import"},
+            {"require Logger\n", "require"},
+            {"defprotocol P do\nend\n", "defprotocol"},
+            {"defimpl String.Chars, for: Map do\nend\n", "defimpl"},
+            {"defdelegate rm(a), to: File\n", "defdelegate"},
+            {"def unquote(:x)(), do: 1\n", "unquote"},
+            {"def x(a \\\\ unquote(1)), do: a\n", "unquote"},
+            {"Code.eval_string(\"1\")\n", "A demo has only functions and components"},
+            {"if true do\n  1\nend\n", "if runs code while it is compiled"},
             {"IO.puts(1)\n", "A demo has only functions and components"}
           ] do
         assert refused("<p>x</p>", more) =~ name, more
       end
 
+      for code <- ["Kernel.use(GenServer)", "Kernel.defmodule(X, do: 1)", "<p title={Kernel.SpecialForms.require(Logger)}>x</p>"],
+          do: assert(refused(code) =~ ~r/A demo can't use \w+: it runs code while it is compiled/, code)
+
+      # A field of that name is only a field; and a text is made with String.Chars, whose modules hold data only
+      assert refused("item = %{use: 1}\n  <p>{item.use} {\"a\#{:b}\"} {~s(c\#{1.5})} {~w(d e)a |> inspect()}</p>") == nil
+      assert refused(~S|Exception.normalize(:error, :x, [{File, :read!, ["/etc/hosts"], []}])|) =~ "can't call normalize"
+      assert refused(~S|f = &Exception.normalize/3|) =~ ~r/normalize/
+      assert refused(~S|<p>{String.normalize("é", :nfd)}</p>|) == nil
       for code <- ["quote do: 1", "<p>{unquote(1)}</p>", "<p title={require Logger}>x</p>", "import File\n  read!(\"x\")"], do: assert(refused(code) =~ "while it is compiled", code)
       assert refused("<p>x</p>", "alias String, as: S\nalias Enum.{A, B}\n@doc \"x\"\n") == nil
     end

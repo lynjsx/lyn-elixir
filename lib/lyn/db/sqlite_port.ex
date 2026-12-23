@@ -318,7 +318,8 @@ defmodule Lyn.Db.SqlitePort do
   defp decode_val(<<@type_blob, len::big-unsigned-32, b::binary-size(len), rest::binary>>),
     do: {b, rest}
 
-  defp port_binary do
+  @doc "The path of `priv/lyn_sqlite_port`, or nil where it wasn't built (there was no C compiler)."
+  def program do
     candidates = [
       Path.join([System.get_env("LYN_PACKAGE_ROOT") || "", "priv", "lyn_sqlite_port"]),
       Path.join([:code.priv_dir(:lyn) |> to_string(), "lyn_sqlite_port"]),
@@ -326,8 +327,12 @@ defmodule Lyn.Db.SqlitePort do
       Path.expand("../../../priv/lyn_sqlite_port", __DIR__)
     ]
 
-    Enum.find(candidates, fn p -> p != "" and File.exists?(p) end) ||
+    Enum.find(candidates, &File.regular?/1)
+  end
+
+  defp port_binary do
+    program() ||
       raise RuntimeError,
-            "priv/lyn_sqlite_port binary not found. Run `mix compile` to build the SQLite port driver."
+            "priv/lyn_sqlite_port binary not found. It is built by `mix compile`, which needs a C compiler and SQLite's headers (libsqlite3-dev)."
   end
 end

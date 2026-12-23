@@ -3,31 +3,45 @@ defmodule Lyn.Ui.RemoteDemo do
   Compiles and renders a component from a GitHub repository together with its demo, for Studio's Online Explorer.
 
   That is somebody else's code, so it never runs in the dev server, which holds the app's secrets, its database and its
-  code. It runs in an Erlang of its own (`erl`, started for this one page) that gets:
+  code. It runs in an Erlang of its own (`Lyn.Dev.Child`, started for this one page) that gets:
 
-    * a folder of its own, removed afterwards, as its home, its temporary and its current folder;
+    * no code that runs while it is compiled (macros, `unquote`, `use`, computed attributes; `check_source/3` looks at the
+      source before anything is expanded), and no functions but those that compute and those that build a page
+      (`check_calls/1`, on the compiled code). What may be called is a list; the rest is refused before any of it runs: files,
+      programs, connections, Erlang's distribution, native code, processes, messages, and every call whose module or function
+      is a name that the code makes up while it runs. This holds on every system;
+    * the system's sandbox on top of it: macOS's (`profile/3`), or on Linux Landlock and a filter of system calls
+      (`c_src/lyn_sqlite_port.c`). No network, no program but Erlang itself, no file but Erlang's, Elixir's, Lyn's, the
+      system's libraries and the demo's own source, and nothing written. On a system without one no demo runs;
+    * a folder of its own, removed afterwards, as its home, its temporary and its current folder. It can only read there, and
+      a file it wrote anywhere would have no room for a byte (`ulimit -f 0`): no library to load, nothing left behind. The page
+      comes back through a pipe, after a mark that only this Erlang and the other one's own code know, never from a file;
     * only the environment variables in `@environment`: nothing from .env, no keys, no tokens;
-    * no code that runs while it is compiled (macros, `unquote`, `use`, computed attributes), and no functions but those
-      that compute and those that build a page: a demo that would call `System.cmd/2`, read a file, open a connection,
-      start a process, call a module by a name it made up, or make a struct of another module is refused before it runs;
-    * on macOS, the system's sandbox as well: no network, no programs, nothing written outside its folder, and nothing
-      read but that folder, Erlang, Elixir and the system's own files;
     * a limit on its time, output and memory; the whole process group is killed when it goes over one;
     * one run at a time per demo.
 
-  This isn't a container: the program runs as the same user, and the list of functions is one layer, not a wall. So
-  Studio asks before it runs code from a repository other than the default one, and the browser gets the page in a
-  sandboxed frame (`headers/0`, and `<iframe sandbox="allow-scripts">`) with no access to Studio or the app.
+  This isn't a container: the program runs as the same user, on the same system. So Studio asks before it runs code from a
+  repository other than the default one, and the browser gets the page in a sandboxed frame (`headers/0`, and
+  `<iframe sandbox="allow-scripts">`) with no access to Studio or the app.
   """
 
   alias Lyn.Compiler.{CompileError, FileCompiler}
   alias Lyn.Compiler.JsxAst.{Attribute, Element, Expr}
+  alias Lyn.Db.SqlitePort
+  alias Lyn.Dev.Child
   alias Lyn.Project.RealPath
   alias Lyn.Runtime.{BrowserFunctions, PageRenderer}
 
   # Milliseconds, and bytes of output
   @limits %{time: 10_000, output: 5_000_000}
   @environment ~w(LANG LC_ALL LC_CTYPE TZ LD_LIBRARY_PATH SYSTEMROOT)
+  @mark "LYN_DEMO_MARK"
+  @mac_sandbox "/usr/bin/sandbox-exec"
+  # What Erlang's own programs read on Linux: libraries (also those of Nix and Guix), the time zone, the processors
+  @linux_files ~w(/lib /lib64 /usr/lib /usr/lib64 /usr/local/lib /nix/store /gnu/store /etc/ld.so.cache /etc/ssl/openssl.cnf /etc/localtime
+                  /usr/share/zoneinfo /dev/urandom /dev/random /proc/cpuinfo /sys/devices/system/cpu)
+  # The exit code of `lyn_sqlite_port --confined` when the system has no sandbox
+  @cant_confine 77
 
   @doc "For whatever a demo answers: an origin of its own, also when the address is opened by itself."
   def headers do
@@ -58,8 +72,10 @@ defmodule Lyn.Ui.RemoteDemo do
         File.write!(Path.join(dir, "component.lynx"), component)
         File.write!(Path.join(dir, "demo.lynx"), demo)
         File.write!(Path.join(dir, "title.txt"), String.replace_invalid(title))
+        File.chmod!(dir, 0o500)
         run(dir, limits)
       after
+        _ = File.chmod(dir, 0o700)
         File.rm_rf(dir)
       end
     after
@@ -76,29 +92,16 @@ defmodule Lyn.Ui.RemoteDemo do
   end
 
   defp run(dir, limits) do
-    # (the shell sets what Erlang can't: processor time, the size of a file it writes, no core dump)
-    script = "ulimit -t #{div(limits.time, 1000) + 5}; ulimit -f 40000; ulimit -c 0; exec \"$0\" \"$@\""
-
-    port =
-      Port.open({:spawn_executable, ~c"/bin/sh"}, [
-        :binary,
-        :exit_status,
-        :stderr_to_stdout,
-        :in,
-        :use_stdio,
-        :hide,
-        args: ["-c", script | sandbox(dir) ++ [erl() | arguments()]],
-        cd: dir,
-        env: environment(dir)
-      ])
-
+    mark = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+    {program, arguments} = command(:os.type(), dir, limits.time)
+    options = [:binary, :exit_status, :stderr_to_stdout, :in, :use_stdio, :hide, args: arguments, cd: dir, env: Child.for_port(environment(dir, mark))]
+    port = Port.open({:spawn_executable, program}, options)
     pid = with {:os_pid, pid} <- Port.info(port, :os_pid), do: pid
 
     try do
-      case wait(port, System.monotonic_time(:millisecond) + limits.time, limits, "") do
-        0 -> page(dir, limits)
+      case wait(port, System.monotonic_time(:millisecond) + limits.time, limits, []) do
         {:over, what} -> raise "The demo was stopped: it #{what}"
-        {status, said} -> raise "The demo doesn't work: #{why(dir, status, said)}"
+        {status, said} -> page(answer(said, mark, limits.output), status, said, dir, limits)
       end
     after
       # The program leads a process group of its own (Erlang starts it that way). What it left running goes too
@@ -108,33 +111,40 @@ defmodule Lyn.Ui.RemoteDemo do
     end
   end
 
-  defp why(dir, status, said) do
-    text =
-      case File.read(Path.join(dir, "error.txt")) do
-        {:ok, text} when text != "" -> text
-        _ -> if String.trim(said) == "", do: "its program ended with code #{status}", else: said
-      end
+  defp page({:page, html}, _, _, _, _), do: html
+  defp page({:error, why}, _, _, dir, _), do: raise("The demo doesn't work: #{tidy(why, dir)}")
+  defp page(:too_long, _, _, _, limits), do: raise("The demo was stopped: it #{printed(limits)}")
+  defp page(nil, @cant_confine, said, dir, _), do: raise(tidy(said, dir))
 
-    # (a message that names the temporary folder says nothing to who reads it)
-    text |> String.replace_invalid() |> String.replace([dir <> "/", "/private" <> dir <> "/"], "") |> String.trim()
+  # (Erlang itself ended: out of memory, killed by a limit)
+  defp page(nil, status, said, dir, _) do
+    why = with "" <- said |> binary_part(0, min(4000, byte_size(said))) |> tidy(dir), do: "its program ended with code #{status}"
+    raise "The demo doesn't work: #{why}"
   end
 
-  defp page(dir, limits) do
-    file = Path.join(dir, "page.html")
+  # (a message that names the temporary folder says nothing to who reads it)
+  defp tidy(text, dir), do: text |> String.replace_invalid() |> String.replace([dir <> "/", "/private" <> dir <> "/"], "") |> String.trim()
 
-    case File.lstat(file) do
-      {:ok, %File.Stat{type: :regular, size: size}} when size <= limits.output -> File.read!(file)
-      {:ok, %File.Stat{type: :regular}} -> raise "The demo was stopped: it #{printed(limits)}"
-      _ -> raise "The demo doesn't work: its program ended without a page"
+  # What came out of the pipe, after the mark: is it a page or a message, how long, and the text. What was printed before it is
+  # left out
+  defp answer(said, mark, most) do
+    case :binary.split(said, mark) do
+      [_, <<kind, size::64, _::binary>>] when size > most and kind in [?p, ?e] -> :too_long
+      [_, <<?p, size::64, html::binary-size(size)>>] -> {:page, html}
+      [_, <<?e, size::64, why::binary-size(size)>>] -> {:error, why}
+      _ -> nil
     end
   end
 
   defp wait(port, until, limits, said) do
     receive do
-      {^port, {:data, data}} when byte_size(said) + byte_size(data) > limits.output -> {:over, printed(limits)}
-      {^port, {:data, data}} -> wait(port, until, limits, said <> data)
-      {^port, {:exit_status, 0}} -> 0
-      {^port, {:exit_status, status}} -> {status, binary_part(said, 0, min(4000, byte_size(said)))}
+      {^port, {:data, data}} ->
+        said = [said | data]
+        # (the mark and what is after it aren't the demo's)
+        if IO.iodata_length(said) > limits.output + 1000, do: {:over, printed(limits)}, else: wait(port, until, limits, said)
+
+      {^port, {:exit_status, status}} ->
+        {status, IO.iodata_to_binary(said)}
     after
       max(0, until - System.monotonic_time(:millisecond)) -> {:over, "took longer than #{Float.round(limits.time / 1000, 1)} seconds"}
     end
@@ -150,90 +160,139 @@ defmodule Lyn.Ui.RemoteDemo do
     end
   end
 
-  defp erl do
-    root = to_string(:code.root_dir())
-
-    [Path.join([root, "bin", "erl"]), Path.join([root, "erts-#{:erlang.system_info(:version)}", "bin", "erl"]), System.find_executable("erl")]
-    |> Enum.find(&(is_binary(&1) and File.regular?(&1))) || raise("The demo needs the erl program, and this Erlang has none")
-  end
-
   # No .erlang file, no distribution, one scheduler; at most 512 MB for all its memory and 128 MB for one process.
   # (+JMsingle: on Linux, Erlang's compiler to machine code keeps its code in a file in memory, larger than `ulimit -f`
   # allows; not with this)
   defp arguments do
     if(:erlang.system_info(:emu_flavor) == :jit, do: ["+JMsingle", "true"], else: []) ++
       ~w(+S 1:1 +SDio 1 +hmax 16777216 +MMscs 512 -boot no_dot_erlang -noshell -noinput) ++
-      Enum.flat_map([:elixir, :logger, :lyn], &["-pa", &1 |> :code.lib_dir() |> to_string() |> Path.join("ebin")]) ++
-      ["-run", inspect(__MODULE__) |> then(&"Elixir.#{&1}"), "child"]
+      Enum.flat_map(code_folders(), &["-pa", &1]) ++ ["-s", Atom.to_string(__MODULE__), "child"]
   end
 
-  @mac_sandbox "/usr/bin/sandbox-exec"
+  defp code_folders, do: for(app <- [:elixir, :logger, :lyn], do: app |> :code.lib_dir() |> to_string() |> Path.join("ebin") |> Path.expand())
+
+  # The browser's scripts, which are put into the page
+  defp runtime, do: "elixir.json" |> BrowserFunctions.file!() |> Path.dirname() |> Path.expand()
 
   @doc false
-  # The start of the command that puts it in macOS's sandbox; elsewhere nothing
-  def sandbox(dir, program \\ @mac_sandbox) do
-    if :os.type() == {:unix, :darwin} and File.exists?(program) do
-      # (the paths behind links: /var is /private/var, and Homebrew's folders are links)
-      own = RealPath.of(dir)
-      erlang = to_string(:code.root_dir())
-      code = for app <- [:elixir, :logger, :lyn], do: app |> :code.lib_dir() |> to_string() |> Path.join("ebin")
-      runtime = "elixir.json" |> BrowserFunctions.file!() |> Path.dirname()
-      read = Enum.uniq(for path <- [erlang, Path.dirname(erl()), runtime | code], folder <- [path, RealPath.of(path)], do: folder)
-      # `erl` is a script of the shell; it starts these programs, and they no others
-      run = for folder <- [erlang, RealPath.of(erlang)], do: "(subpath #{quoted(folder)})"
+  # The program to start and its arguments. (The shell sets what Erlang can't: processor time, no file that has anything in
+  # it, no core dump.) Always in a sandbox: there is no way around it for a system without one
+  def command(system, dir, time, confined \\ SqlitePort.program())
+  def command({:win32, _}, _, _, _), do: raise("Demos run on macOS and Linux only: this system has no sandbox for them")
 
-      rules = """
-      (version 1)
-      (allow default)
-      (deny network*)
-      (deny process-exec*)
-      (allow process-exec* (literal "/bin/sh") (literal "/bin/bash") (literal "/usr/bin/dirname") #{Enum.join(run, " ")})
-      (deny file-write*)
-      (allow file-write* (literal "/dev/null") (literal "/dev/tty") (subpath #{quoted(own)}))
-      (deny file-read-data)
-      (allow file-read-data (literal "/") (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/dev") (subpath "/Library/Apple")
-        (subpath "/opt/homebrew/opt") (subpath "/opt/homebrew/Cellar") (subpath "/private/var/db/timezone") (literal "/private/etc/localtime") (literal "/private/var/select/sh")
-        #{Enum.map_join(read, " ", &"(subpath #{quoted(&1)})")} (subpath #{quoted(own)}))
-      (deny file-map-executable (subpath #{quoted(own)}))
-      """
+  def command(system, dir, time, confined) do
+    script = "ulimit -t #{div(time, 1000) + 5}; ulimit -f 0; ulimit -c 0; exec \"$0\" \"$@\""
+    erlang = [Child.program() | arguments()]
+    folders = [dir, runtime(), :lyn |> :code.priv_dir() |> to_string() |> Path.expand() | code_folders()]
 
-      [program, "-p", rules]
-    else
-      []
-    end
+    start =
+      case system do
+        # (always there on macOS: without it, no demo runs)
+        {:unix, :darwin} ->
+          [@mac_sandbox, "-p", profile(Child.programs(), folders, Child.root())]
+
+        _ ->
+          confined || raise("No demo runs here: its sandbox is part of priv/lyn_sqlite_port, which isn't built (it needs a C compiler and SQLite's headers, then `mix compile`)")
+          libraries = "LD_LIBRARY_PATH" |> System.get_env("") |> String.split(":", trim: true)
+          [Path.expand(confined), "--confined", Child.root() | folders] ++ @linux_files ++ libraries ++ ["-x" | Child.programs()] ++ ["--"]
+      end
+
+    {"/bin/sh", ["-c", script | start ++ erlang]}
+  end
+
+  @doc false
+  # What macOS lets the other Erlang do: a list, everything else is refused. No network at all, so neither Studio's own API nor
+  # another Erlang node; no Mach services; nothing is written
+  def profile(programs, folders, root) do
+    # (Homebrew's, MacPorts' and the system's libraries: the crypto module needs OpenSSL)
+    libraries = ~w(/opt/homebrew/opt /opt/homebrew/lib /opt/homebrew/Cellar /usr/local/opt /usr/local/lib /usr/local/Cellar /opt/local/lib
+                   /usr/lib /System /private/var/db/dyld /usr/share/zoneinfo /private/var/db/timezone)
+    # (the sandbox goes by the paths behind links: /var is /private/var)
+    real = fn paths -> paths |> Enum.flat_map(&[&1, RealPath.of(&1) || &1]) |> Enum.uniq() end
+    folders = real.([root | folders])
+    above = (folders ++ libraries ++ programs) |> Enum.flat_map(&above/1) |> Enum.concat(~w(/etc /tmp /var)) |> Enum.uniq() |> Enum.sort()
+    list = fn kind, paths -> Enum.map_join(paths, "", &" (#{kind} #{quoted(&1)})") end
+
+    """
+    (version 1)
+    (deny default)
+    (allow process-exec*#{list.("literal", real.(programs))})
+    (allow process-fork)
+    (allow signal (target same-sandbox))
+    (allow sysctl-read)
+    (allow file-read-metadata#{list.("literal", above)})
+    (allow file-read*#{list.("literal", ~w(/ /dev/null /dev/urandom /dev/random /private/etc/localtime))}#{list.("subpath", folders ++ libraries)})
+    (allow file-write-data (literal "/dev/null"))
+    """
   end
 
   defp quoted(path), do: "\"" <> String.replace(path, ~r/["\\]/, "\\\\\\0") <> "\""
 
-  defp package_root, do: [System.get_env("LYN_PACKAGE_ROOT"), Path.dirname(to_string(:code.priv_dir(:lyn)))] |> Enum.find(&(is_binary(&1) and &1 != ""))
+  defp above(path) do
+    case Path.dirname(path) do
+      ^path -> []
+      up -> [up | above(up)]
+    end
+  end
 
   @doc false
-  def environment(dir) do
-    own = %{"HOME" => dir, "TMPDIR" => dir, "PATH" => "/usr/bin:/bin", "ERL_CRASH_DUMP_BYTES" => "0", "LYN_PACKAGE_ROOT" => package_root()}
+  def environment(dir, mark) do
+    own =
+      Child.environment()
+      |> Map.new()
+      |> Map.merge(%{"HOME" => dir, "TMPDIR" => dir, "PATH" => "/usr/bin:/bin", "ERL_CRASH_DUMP_BYTES" => "0"})
+      |> Map.merge(%{"LYN_PACKAGE_ROOT" => runtime() |> Path.dirname() |> Path.dirname(), @mark => mark})
+
     # (Erlang gives a program all its own variables, except those that are said to be unset)
-    unset = for {name, _} <- System.get_env(), String.upcase(name) not in @environment, not is_map_key(own, name), do: {to_charlist(name), false}
-    unset ++ for({name, value} <- own, do: {to_charlist(name), to_charlist(value)})
+    unset = for {name, _} <- System.get_env(), String.upcase(name) not in @environment, not is_map_key(own, name), do: {name, false}
+    unset ++ Map.to_list(own)
   end
 
   # --- In the other Erlang ----------------------------------------------------------------------------------------------
 
   @doc false
   def child do
+    mark = System.get_env(@mark)
+    System.delete_env(@mark)
+    # What the compiler and the demo print goes nowhere: only what is after the mark is read
+    if Process.whereis(:standard_error), do: Process.unregister(:standard_error)
+    Process.register(Child.printer(nil), :standard_error)
     {:ok, _} = Application.ensure_all_started(:elixir)
+    [component, demo, title] = Enum.map(["component.lynx", "demo.lynx", "title.txt"], &File.read!/1)
+    {kind, text} = made(component, demo, title)
+    port = Port.open({:fd, 1, 1}, [:out, :binary])
+    Port.command(port, [mark, kind, <<byte_size(text)::64>>, text])
+    # (waits until all of it is out)
+    :erlang.halt(0, flush: true)
+  end
 
-    {status, file, text} =
-      try do
-        [component, demo, title] = Enum.map(["component.lynx", "demo.lynx", "title.txt"], &File.read!/1)
-        {0, "page.html", document(component, demo, title)}
-      rescue
-        e in CompileError -> {1, "error.txt", "#{e.file}:#{e.line}: #{e.message}"}
-        e -> {1, "error.txt", Exception.message(e)}
-      catch
-        kind, reason -> {1, "error.txt", Exception.format_banner(kind, reason)}
-      end
+  @doc false
+  # The page (`?p`) or why there is none (`?e`)
+  def made(component, demo, title) do
+    nowhere = Child.printer(nil)
 
-    File.write!(file, text)
-    :erlang.halt(status, flush: false)
+    {pid, monitor} =
+      spawn_monitor(fn ->
+        Process.group_leader(self(), nowhere)
+
+        exit(
+          {:made,
+           try do
+             {?p, document(component, demo, title)}
+           rescue
+             e in CompileError -> {?e, "#{e.file}:#{e.line}: #{e.message}"}
+             e -> {?e, Exception.message(e)}
+           catch
+             kind, reason -> {?e, "** (#{kind}) #{inspect(reason, limit: 30, printable_limit: 1000)}"}
+           end}
+        )
+      end)
+
+    receive do
+      {:DOWN, ^monitor, :process, ^pid, {:made, made}} -> made
+      {:DOWN, ^monitor, :process, ^pid, :killed} -> {?e, "it needs too much memory"}
+      {:DOWN, ^monitor, :process, ^pid, why} -> {?e, inspect(why, limit: 30, printable_limit: 1000)}
+    end
   end
 
   @doc false
@@ -258,8 +317,26 @@ defmodule Lyn.Ui.RemoteDemo do
   defp compile(source, file) do
     if not String.valid?(source), do: raise(ArgumentError, "#{file} isn't UTF-8 text")
     unit = FileCompiler.compile_source(source, file: file, namespace: "Lyn.Studio.Demo", inspect: &check_source(&1, &2, file))
-    {unit, Code.compile_string(unit.elixir_code, file)}
+
+    # (the compiler writes what is wrong to standard error, and raises only that something was)
+    {made, said} =
+      Code.with_diagnostics(fn ->
+        try do
+          {:ok, Code.compile_string(unit.elixir_code, file)}
+        rescue
+          e -> {:error, e}
+        end
+      end)
+
+    case {made, Enum.find(said, &(&1.severity == :error))} do
+      {{:ok, modules}, _} -> {unit, modules}
+      {{:error, _}, %{message: message, position: at}} -> raise CompileError, message: message, file: file, line: line(at), column: 1
+      {{:error, e}, _} -> raise e
+    end
   end
+
+  defp line({line, _}), do: line
+  defp line(line), do: line
 
   # --- What a demo may do while it is compiled: nothing -----------------------------------------------------------------
 
@@ -296,8 +373,19 @@ defmodule Lyn.Ui.RemoteDemo do
 
     for code <- [ast | code_in(Map.values(jsx_nodes))] do
       Macro.prewalk(code, fn
-        {name, meta, args} when name in @at_compile_time and is_list(args) -> refuse.(meta, "A demo can't use #{name}: it runs code while it is compiled")
-        node -> node
+        {name, meta, args} when name in @at_compile_time and is_list(args) ->
+          refuse.(meta, "A demo can't use #{name}: it runs code while it is compiled")
+
+        # (Kernel.use(...); not the field of `item.use`)
+        {{:., _, [_, name]}, meta, args} = node when name in @at_compile_time ->
+          if args == [] and meta[:no_parens], do: node, else: refuse.(meta, "A demo can't use #{name}: it runs code while it is compiled")
+
+        # Exception.normalize/3 calls what the stack it is given names. (`rescue` uses it too, with the real one)
+        {{:., _, [_, :normalize]}, meta, args} = node ->
+          if List.last(args) in [:nfc, :nfd, :nfkc, :nfkd], do: node, else: refuse.(meta, "A demo can't call normalize, except String.normalize(text, :nfc)")
+
+        node ->
+          node
       end)
     end
 
