@@ -55,6 +55,37 @@ defmodule Lyn.CrudTest do
                [{"title", "string", true}, {"views", "int", true}, {"rate", "float", true}, {"live", "bool", true}, {"mail", "email", true}, {"body", "text", false}, {"oddtype", "string", true}]
     end
 
+    test "keeps its secrets and rights out of the page, its answers and what it saves", %{project: project, dir: dir} do
+      sql("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT, password_hash TEXT NOT NULL, remember_token TEXT, otp_code TEXT, role TEXT NOT NULL DEFAULT 'member', is_admin BOOLEAN NOT NULL DEFAULT 0, permissions TEXT)")
+      sql("INSERT INTO users VALUES (1, 'Ann', 'ann@x.example', 'HASH-1', 'TOKEN-1', 'OTP-1', 'owner', 1, 'all.of.it')")
+      result = make(project, "User")
+      assert names(result) == ["name", "email"]
+      source = File.read!(result["path"])
+      assert source =~ "# Left out, as they hold secrets or rights: password_hash (can't be empty), remember_token, otp_code, role, is_admin, permissions.\n  # A new row needs"
+      app = project |> Lyn.Http.App.new() |> AppTester.new()
+      clean = fn response ->
+        assert TestResponse.status(response) == 200
+        text = TestResponse.body(response)
+        assert text =~ "Ann"
+        for hidden <- ["HASH-1", "TOKEN-1", "OTP-1", "owner", "all.of.it"], do: refute(text =~ hidden)
+      end
+
+      clean.(AppTester.get(app, "/users"))
+      clean.(AppTester.rpc(app, "Crud.Ui.Pages.list_users", []))
+      clean.(AppTester.rpc(app, "Crud.Ui.Pages.list_users", ["", "password_hash", "ASC", 1]))
+      assert {200, %{"total" => 0}} = call(app, "list_users", ["HASH"])
+      assert {200, true} = call(app, "save_user", [%{"id" => 1, "name" => "Ann B", "role" => "admin", "is_admin" => 0, "password_hash" => "mine", "permissions" => "x"}])
+      assert %{"name" => "Ann B", "role" => "owner", "is_admin" => 1, "password_hash" => "HASH-1", "permissions" => "all.of.it"} = Db.table("users") |> Query.find(1)
+
+      # What the developer names is taken
+      result = make(project, "User", fields: "name:string, role:string", force: true)
+      assert names(result) == ["name", "role"]
+      refute File.read!(result["path"]) =~ "Left out"
+      sql("CREATE TABLE vaults (id INTEGER PRIMARY KEY, secret TEXT, salt TEXT)")
+      assert_raise ArgumentError, ~r/hold secrets or rights by their names \(secret, salt\)/, fn -> make(project, "Vault") end
+      refute File.exists?(Path.join(dir, "ui/pages/vaults.lynx"))
+    end
+
     test "that a page can't be written for says why, and writes nothing", %{project: project, dir: dir} do
       sql(~s|CREATE TABLE "order-items" (id INTEGER PRIMARY KEY); CREATE TABLE "a""b" (id INTEGER PRIMARY KEY); CREATE TABLE no_id (code TEXT)|)
 

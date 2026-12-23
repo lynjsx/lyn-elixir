@@ -51,7 +51,12 @@ defmodule Lyn.Cli.UiScaffold do
     if length(given) > @max_fields, do: raise(ArgumentError, "A page for #{length(given)} fields: #{@max_fields} is the most")
 
     {singular, plural, table, columns} = names(String.trim(model))
-    fields = fields(model, given, columns)
+    {fields, kept} = fields(model, given, columns)
+
+    if fields == [] do
+      raise ArgumentError, "The columns of '#{table}' hold secrets or rights by their names (#{Enum.map_join(kept, ", ", &elem(&1, 0))}): name the ones the page shows with --fields"
+    end
+
     {folder, namespace} = Project.pages_target(project)
     path = SourceFile.target(folder, Macro.underscore(plural), project.extension)
     force = Keyword.get(opts, :force, false)
@@ -66,6 +71,7 @@ defmodule Lyn.Cli.UiScaffold do
         title: words(plural),
         table: table,
         fields: fields,
+        kept: kept,
         # A table whose ids don't count up by themselves gets new ones from here
         text_id: columns != nil and not counts_up?(columns),
         virtual: virtual,
@@ -151,23 +157,45 @@ defmodule Lyn.Cli.UiScaffold do
     ArgumentError -> nil
   end
 
-  defp fields(_model, [_ | _] = given, _columns), do: given
+  # The page's fields, and the columns it leaves out as {name, whether a new row needs it}
+  defp fields(_model, [_ | _] = given, _columns), do: {given, []}
 
   defp fields(model, [], columns) do
     meta = with module when module != nil <- model_module(String.trim(model)), do: module.__lyn_model_meta__(), else: (_ -> %{fillable: [], hidden: [], casts: %{}})
-    fillable = for name <- meta.fillable, name not in meta.hidden, plain?(name), do: field(name, cast_type(meta.casts[name]), true)
+    fillable = for name <- meta.fillable, name not in meta.hidden, plain?(name), not kept_off?(name), do: field(name, cast_type(meta.casts[name]), true)
+
+    kept =
+      for column <- columns || [], not column["pk"], kept_off?(column["name"]),
+          do: {column["name"], not column["nullable"] and column["default"] == nil}
 
     from_table =
       for column <- columns || [],
           name = column["name"],
-          name not in ["id", "created_at", "updated_at", "deleted_at" | meta.hidden] and not column["pk"] and plain?(name),
+          name not in ["id", "created_at", "updated_at", "deleted_at" | meta.hidden] and not column["pk"] and plain?(name) and not kept_off?(name),
           do: field(name, column_type(column["type"]), not column["nullable"] and column["default"] == nil)
 
     cond do
-      fillable != [] -> fillable
-      from_table != [] -> from_table
-      true -> [field("name", "string", true), field("status", "string", false)]
+      fillable != [] -> {fillable, kept}
+      from_table != [] or kept != [] -> {from_table, kept}
+      true -> {[field("name", "string", true), field("status", "string", false)], []}
     end
+  end
+
+  # Whether a page made from a table or model leaves this column out: it holds a secret by its name (a password's hash, a
+  # token; the names Studio masks), or decides who may do what, which a form mustn't change. --fields can name it.
+  defp kept_off?(name) do
+    Lyn.Dev.Redact.sensitive?(name) or
+      name =~ ~r/(?:\A|_)(?:salt|otp)(?:_|\z)|\Aroles?\z|\Ais_(?:admin|staff|superuser)\z|\Aadmin\z|permissions?\z/i
+  end
+
+  # A comment that names them. (A name can hold anything, so only what is safe in a comment is written)
+  defp left_out(%{kept: []}), do: ""
+
+  defp left_out(p) do
+    names = Enum.map_join(p.kept, ", ", fn {name, needed} -> String.replace(name, ~r/[^A-Za-z0-9_ ]+/, "_") <> if(needed, do: " (can't be empty)", else: "") end)
+
+    "  # Left out, as they hold secrets or rights: #{names}.\n" <>
+      if(Enum.any?(p.kept, &elem(&1, 1)), do: "  # A new row needs a value for what can't be empty: set it in save_#{p.one}.\n", else: "")
   end
 
   defp field(name, type, required), do: %{"name" => name, "type" => type, "label" => words(name), "required" => required}
@@ -272,7 +300,8 @@ defmodule Lyn.Cli.UiScaffold do
           Query.where(query, fn q -> Enum.reduce(columns, q, &Query.or_where(&2, &1, "LIKE", "%" <> needle <> "%")) end)
         end
 
-      query |> Query.order_by(sort_by, sort_dir) |> Query.paginate(#{per_page}, page)
+      # (only what the page shows goes to the browser)
+      query |> Query.select(["id" | columns]) |> Query.order_by(sort_by, sort_dir) |> Query.paginate(#{per_page}, page)
     end
 
     #{p.auth}@rate_limit max: 60, decay: 60
@@ -301,7 +330,7 @@ defmodule Lyn.Cli.UiScaffold do
     #{p.auth}def #{p.component}() do
       Page.title("#{p.title}")
 
-      columns = [
+    #{left_out(p)}  columns = [
     #{Enum.map_join(p.fields, ",\n", &"    %{\"key\" => #{inspect(&1["name"])}, \"label\" => #{inspect(&1["label"])}, \"type\" => #{inspect(input_type(&1))}}")}
       ]
 

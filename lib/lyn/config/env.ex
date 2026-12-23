@@ -6,8 +6,12 @@ defmodule Lyn.Config.Env do
 
   alias Lyn.State
 
+  require Logger
+
   @ns :env
   @min_secret_bytes 32
+  # Names of an environment where somebody develops or tests
+  @development ["development", "dev", "local", "test", "testing"]
   @secret_patterns [
     "SECRET",
     "KEY",
@@ -298,24 +302,50 @@ defmodule Lyn.Config.Env do
   def reset do
     State.clear_global(@ns)
     State.clear_global(:env_unreadable)
+    State.clear_global(:env_said)
   end
 
   @doc """
   H-02: Explicit production detection.
-  Checks `LYN_ENV` first, then `APP_ENV`; returns true if the first non-empty
-  value is `"production"` or `"prod"` (case-insensitive). When neither is set and a `.env` file couldn't be read, it is
-  production too.
+  Checks `LYN_ENV` first, then `APP_ENV`. A name that isn't one of `development`, `dev`, `local`, `test` and `testing` counts
+  as production (`staging`, or a misspelled `prodution`), and the log says so once. When neither is set and a `.env` file
+  couldn't be read, it is production too.
   """
   def is_production? do
-    val =
-      case non_empty_raw("LYN_ENV") do
-        nil -> non_empty_raw("APP_ENV")
-        v -> v
-      end
+    case stage() do
+      nil ->
+        State.get_global(:env_unreadable, :file) != nil
 
-    case val do
-      nil -> State.get_global(:env_unreadable, :file) != nil
-      s -> String.downcase(String.trim(s)) in ["production", "prod"]
+      {_, name} ->
+        if String.downcase(name) in @development do
+          false
+        else
+          say_unknown()
+          true
+        end
+    end
+  end
+
+  @doc "What to tell a developer when this is production only because the environment's name isn't known, or nil."
+  def unknown_stage do
+    with {key, name} <- stage(), false <- String.downcase(name) in ["production", "prod" | @development] do
+      name = name |> String.replace_invalid() |> String.replace(~r/[^\x20-\x7e]+/, "?") |> String.slice(0, 60)
+      "#{key}=#{name} counts as production. Where you develop, write local, development or test"
+    else
+      _ -> nil
+    end
+  end
+
+  defp stage do
+    Enum.find_value(["LYN_ENV", "APP_ENV"], fn key -> with(name when name != nil <- non_empty_raw(key), do: {key, String.trim(name)}) end)
+  end
+
+  defp say_unknown do
+    note = unknown_stage()
+
+    if note != nil and State.get_global(:env_said, :note) != note do
+      State.put_global(:env_said, :note, note)
+      Logger.warning("[lyn] #{note}")
     end
   end
 

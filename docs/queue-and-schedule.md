@@ -142,7 +142,7 @@ end
 | `status` | `"pending"`, `"running"`, `"completed"` or `"failed"` |
 | `progress`, `message` | From `Job.progress(job, percent, message)` |
 | `result` | What the handler returned, or `nil` when JSON can't write it |
-| `error` | The last exception's message. Think before you show it |
+| `error` | `The job failed`, or `nil`. The exception is in Studio, `Queue.failed/2` and the log. To tell people more, write it with `Job.progress` |
 
 It doesn't check who asks, so check in your own function, as `export_state` does.
 

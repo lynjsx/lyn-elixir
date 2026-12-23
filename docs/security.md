@@ -87,7 +87,7 @@ With `LYN_ENV=production`:
 - `App.hot` and `App.studio` raise.
 - `lynx start` refuses to run without an `APP_KEY`, with a file that doesn't compile, or with a middleware it can't find.
 
-`APP_ENV` is read when `LYN_ENV` isn't set. Any other value, such as `staging`, means development, with none of this.
+`APP_ENV` is read when `LYN_ENV` isn't set. A name that Lyn doesn't know, such as `staging`, means production too, and the log says so. Names for development, with none of this, are `development`, `dev`, `local`, `test` and `testing`.
 
 ## Report a problem
 

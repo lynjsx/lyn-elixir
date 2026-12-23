@@ -158,6 +158,11 @@ These commands and pages changed with the layout:
 
 These rules became stricter. An app that relied on the old ones has to change something:
 
+- A name in `LYN_ENV` or `APP_ENV` that Lyn doesn't know, such as `staging` or a misspelled `prodution`, counts as production, and the log
+  says so once. It counted as development. If you develop with a name of your own, write `local`.
+- `job_progress` and a job's live events say `The job failed`, while developing too. Studio, `Queue.failed/2` and the log have the reason.
+- A page that `lynx make:crud` wrote before sends every column of its table to the browser, also those it doesn't show. If the table has
+  passwords, tokens or roles, make the page again with `--force`, or add `Query.select(["id" | columns])` to the query of its list function.
 - `require_login: false` in production needs a `guard` or an `ability`. With only `LYN_ADMIN_PASSWORD_HASH` or
   `authenticate`, nobody was asked for the password and everyone could come in: the console now answers everyone with
   403. Remove `require_login: false` to have people sign in.

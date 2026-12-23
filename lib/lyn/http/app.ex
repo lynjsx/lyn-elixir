@@ -487,7 +487,7 @@ defmodule Lyn.Http.App do
 
   def refuse_in_production!(what) do
     if Env.is_production?() do
-      raise RuntimeError, "#{what} is refused in production (LYN_ENV/APP_ENV=production)"
+      raise RuntimeError, "#{what} is refused in production (#{Env.unknown_stage() || "LYN_ENV/APP_ENV=production"})"
     end
   end
 end

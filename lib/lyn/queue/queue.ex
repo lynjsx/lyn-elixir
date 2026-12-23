@@ -78,6 +78,8 @@ defmodule Lyn.Queue do
   @failed_table "_lyn_failed_jobs"
   @progress_table "_lyn_job_progress"
   @max_payload_bytes 1_048_576
+  # What pages read of a job that failed
+  @failed "The job failed"
 
   # Jobs of Lyn's own, which every worker knows. An app may register another handler for them.
   @builtin_handlers %{"_lyn_mail_send" => &Lyn.Mail.Mailer.deliver_queued/2}
@@ -323,8 +325,8 @@ defmodule Lyn.Queue do
 
     case Db.transaction(fn -> claim(queue, conn, worker_id, now, stale_before) end, connection: conn) do
       # (one that ended its worker each time: it would never be done, and nothing behind it either)
-      {:used_up, job, error} ->
-        publish_state(job, %{"status" => "failed", "error" => error})
+      {:used_up, job, _error} ->
+        publish_state(job, %{"status" => "failed", "error" => @failed})
         reserve(queue, opts)
 
       job ->
@@ -578,10 +580,10 @@ defmodule Lyn.Queue do
       })
 
       noted("the failure of job #{job.id}", fn -> note_progress(job, %{"status" => "pending", "error" => err_msg, "updated_at" => now}) end)
-      publish_state(job, %{"status" => "pending", "error" => err_msg})
+      publish_state(job, %{"status" => "pending", "error" => @failed})
     else
       Db.transaction(fn -> move_to_failed(job, job.attempts, err_class, err_msg, trace, now) end, connection: job.connection)
-      publish_state(job, %{"status" => "failed", "error" => err_msg})
+      publish_state(job, %{"status" => "failed", "error" => @failed})
     end
   end
 
@@ -629,6 +631,10 @@ defmodule Lyn.Queue do
     Live.publish_for_write("job:#{job_id}", %{"status" => "running", "progress" => pct, "message" => message}, "progress", c)
   end
 
+  @doc """
+  How far a job is, for pages. `"error"` says only that it failed, while developing too: who asks isn't known here, and an
+  exception may name hosts, paths and values. It is in Studio, `failed/2` and the log.
+  """
   def progress(job_id, connection \\ nil) do
     c = connection || default_connection()
 
@@ -650,7 +656,7 @@ defmodule Lyn.Queue do
                 "progress" => 0,
                 "message" => nil,
                 "result" => nil,
-                "error" => j["last_error"],
+                "error" => j["last_error"] && @failed,
                 "updatedAt" => j["reserved_at"] || j["created_at"]
               }
           end
@@ -664,7 +670,7 @@ defmodule Lyn.Queue do
             "progress" => row["progress"],
             "message" => row["message"],
             "result" => row["result"] && (case JSON.decode(row["result"]) do {:ok, v} -> v; _ -> row["result"] end),
-            "error" => row["error"],
+            "error" => row["error"] && @failed,
             "updatedAt" => row["updated_at"]
           }
       end

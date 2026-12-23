@@ -79,6 +79,35 @@ defmodule Lyn.ConfigValidationZIndexTest do
       System.delete_env("LYN_TEST_PROCESS_ONLY")
     end
 
+    test "H-02: a name that isn't known is production, and the log says so once" do
+      is = fn name ->
+        Env.set("APP_ENV", name)
+        Env.is_production?()
+      end
+
+      for name <- ["development", "dev", "local", "test", "testing", " Local ", "DEV", " "] do
+        refute is.(name)
+        assert Env.unknown_stage() == nil
+      end
+
+      for name <- ["production", "prod", "PROD "] do
+        assert is.(name)
+        assert Env.unknown_stage() == nil
+      end
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          for name <- ["staging", "prodution", "x\n[lyn] y\e"], _ <- 1..2 do
+            assert is.(name)
+            assert Env.unknown_stage() =~ ~r/\AAPP_ENV=[\x20-\x7e]+ counts as production\. Where you develop, write local/
+          end
+        end)
+
+      assert length(String.split(log, "counts as production")) == 4
+      Env.set("APP_ENV", "prodution")
+      assert_raise RuntimeError, ~r/APP_ENV=prodution counts as production/, fn -> Lyn.Http.App.refuse_in_production!("App.studio") end
+    end
+
     test "H-02: detects production mode and rejects weak or placeholder secrets" do
       Env.set("LYN_ENV", "production")
       assert Env.is_production?()

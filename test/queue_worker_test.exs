@@ -64,7 +64,9 @@ defmodule Lyn.QueueWorkerTest do
     assert Queue.work_next("default", now: now + 300) == :processed
     assert_received :fine
     assert [%{"name" => "ends the worker", "attempts" => 2, "error_message" => "The worker ended each time it ran this job", "payload" => ~s({"a":1})}] = Queue.failed()
-    assert %{"status" => "failed", "error" => "The worker ended" <> _} = Queue.progress(id)
+    # Pages read only that it failed, while developing too; Studio reads why
+    assert %{"status" => "failed", "error" => "The job failed"} = Queue.progress(id)
+    assert [%{"error" => "The worker ended" <> _}] = Queue.recent_progress()
     assert [%{"payload" => %{"status" => "failed"}}] = Live.since(["job:#{id}"], 0)["events"]
     # (its key is free)
     assert Queue.dispatch("ends the worker", %{}, unique_key: "one") != id

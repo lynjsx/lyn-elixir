@@ -152,7 +152,7 @@ They go to the folders that `lyn.json` names: `components`, `pages` and `migrati
 
 A folder at the end names another app: `lynx make:model Note ../shop`.
 
-`make:crud` takes a table that is there as it is, with its columns, and the name may be singular or plural (`Person` finds the table `person` or `persons`). For a new one it writes a migration by `--fields`, and you run `lynx migrate`. The table needs a column `id`. The page validates what is typed by the types of the columns; change it as you like, it is your file.
+`make:crud` takes a table that is there as it is, with its columns, and the name may be singular or plural (`Person` finds the table `person` or `persons`). For a new one it writes a migration by `--fields`, and you run `lynx migrate`. The table needs a column `id`. The page validates what is typed by the types of the columns; change it as you like, it is your file. Columns that hold secrets by their names (`password_hash`, `remember_token`) or decide who may do what (`role`, `is_admin`, `permissions`) are left out, and a comment in the page names them; `--fields` can name them.
 
 | Option of `make:crud` | |
 | --- | --- |

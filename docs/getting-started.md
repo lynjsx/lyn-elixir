@@ -266,7 +266,7 @@ These variables mean something to Lyn:
 
 | Variable | Meaning |
 | --- | --- |
-| `LYN_ENV`, `APP_ENV` | `production` (or `prod`) turns on production rules. `LYN_ENV` is read first |
+| `LYN_ENV`, `APP_ENV` | `production` (or `prod`) turns on production rules, and so does a name that Lyn doesn't know. `development`, `dev`, `local`, `test` and `testing` don't. `LYN_ENV` is read first |
 | `APP_KEY` | Signs tokens, temporary file URLs and the OAuth cookie. At least 32 bytes in production |
 | `SESSION_STORE` | `memory`, `database` or `redis`: where [sessions](auth-and-middleware.md#keep-sessions-after-a-restart) are kept |
 | `CACHE_STORE`, `CACHE_PATH`, `CACHE_PREFIX` | Where the [cache](cache.md#where-values-are-kept) is |
