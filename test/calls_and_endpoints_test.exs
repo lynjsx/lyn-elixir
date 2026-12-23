@@ -222,6 +222,10 @@ defmodule Lyn.CallsAndEndpointsTest do
       assert call(client, "kinds", [2, "s", true, %{"x" => 1}, %{}, nil]) ==
                {200, %{"ok" => true, "result" => %{"f" => 2.0, "s" => "s", "b" => true, "l" => %{"x" => 1}, "m" => %{}, "n" => nil, "kind" => "done"}}}
 
+      # (2 == 2.0, but not to a guard like is_float/1)
+      assert {200, %{"result" => %{"f" => f}}} = call(client, "kinds", [2, "s", true, [], %{}])
+      assert is_float(f)
+
       good = [1.5, "s", true, [1], %{}]
 
       for {at, bad, message} <- [
