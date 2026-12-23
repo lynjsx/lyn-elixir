@@ -109,6 +109,11 @@ defmodule Lyn.MaskTest do
     assert Mask.reason(:error, %RuntimeError{message: "locked"}) == "locked"
     assert Mask.reason(:exit, :killed) == "** (exit) :killed"
     assert Mask.reason(:throw, "app:S3cr/et@1@host") == "** (throw) #{@m}@host"
+    # The arguments of a call that failed, also of one within another
+    assert Mask.reason(:exit, {:noproc, {GenServer, :call, [:db, {:sign_in, "S3cret"}, 5000]}}) == "** (exit) {:noproc, {GenServer, :call, 3}}"
+    assert Mask.reason(:exit, {{:noproc, {:gen, :call, ["S3cret"]}}, {GenServer, :call, ["S3cret"]}}) == "** (exit) {{:noproc, {:gen, :call, 1}}, {GenServer, :call, 1}}"
+    refute Mask.reason(:exit, {:badarith, [{:erlang, :+, ["S3cret", 1], []}]}) =~ "S3cret"
+    assert Mask.reason(:exit, {:shutdown, [1, 2]}) == "** (exit) {:shutdown, [1, 2]}"
     text = Mask.reason({:failed, %{url: "redis://a:S3cr/et@1@h"}})
     assert text =~ "#{@m}@h" and not (text =~ "S3cr")
     # A term of many megabytes isn't written out whole

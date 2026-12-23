@@ -199,7 +199,9 @@ lynx schedule:list
   30 7 * * 1-5     daily-report [no-overlap]  next=2026-12-18T07:30:00Z
 ```
 
-A task runs inside the scheduler, so a slow one holds up the rest. `Schedule.job` only puts a job in the queue, and a worker does it.
+The tasks of a minute run one after the other, so a slow one holds up the rest. `Schedule.job` only puts a job in the queue, and a worker does it. A task that fails or crashes is reported, and the others run.
+
+[Studio](studio.md#activity-what-the-app-does-when-nobody-looks) shows when each task runs next and how its last run went, and runs one at once.
 
 ## Common mistakes
 

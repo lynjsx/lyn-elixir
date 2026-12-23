@@ -270,11 +270,16 @@ defmodule Lyn.RemoteDemoTest do
       assert refused(~S|<p>{String.normalize("é", :nfd)}</p>|) == nil
       for code <- ["quote do: 1", "<p>{unquote(1)}</p>", "<p title={require Logger}>x</p>", "import File\n  read!(\"x\")"], do: assert(refused(code) =~ "while it is compiled", code)
       assert refused("<p>x</p>", "alias String, as: S\nalias Enum.{A, B}\n@doc \"x\"\n") == nil
+      assert refused("<p>x</p>", "@doc since: \"1.0\", tags: %{a: {1, Enum}, b: [2.5, nil]}\n") == nil
+      for value <- [~S|tags: %{a: {1, File.cwd!()}}|, ~S|tags: [1, node()]|, ~S|tags: {node(), 1}|], do: assert(refused("<p>x</p>", "@doc #{value}\n") =~ "@doc", value)
     end
 
     test "but a server function that no component calls isn't run, so it may be anything" do
       assert refused("<p>x</p>", "def save(name :: string), do: File.write!(\"x\", name)\n") == nil
       assert refused("<p>{save(\"a\")}</p>", "def save(name :: string), do: File.write!(\"x\", name)\n") =~ "File.write!/2"
+      # Neither may what a component calls by way of others, or gives away as a function
+      assert refused("<p>{Enum.map([\"a\"], &one/1)}</p>", "def one(a), do: two(a)\ndef two(a), do: File.rm(a)\n") =~ "File.rm/1"
+      assert refused("<p>{Enum.map([\"a\"], &one/1)}</p>", "def one(a), do: two(a)\ndef two(a), do: String.upcase(a)\n") == nil
     end
   end
 

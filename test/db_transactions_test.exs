@@ -121,4 +121,37 @@ defmodule Lyn.DbTransactionsTest do
 
     assert values() == ["a", "b"]
   end
+
+  describe "when the program that has the database is gone" do
+    # (out of memory, or stopped by somebody)
+    defp program do
+      %{port: port} = :sys.get_state(State.get_global(:db, {:conn, "default"}).pid)
+      {:os_pid, id} = Port.info(port, :os_pid)
+      id
+    end
+
+    test "that statement fails and the next one gets another" do
+      add("before")
+      id = program()
+      System.cmd("kill", ["-9", to_string(id)])
+      # (whether the end was known before the statement or came in its place)
+      results = for n <- 1..3, do: (try do add("#{n}") rescue Db.Error -> :failed catch :exit, _ -> :exited end)
+      assert List.last(results) == 1, inspect(results)
+      assert program() != id
+      assert "before" in values()
+    end
+
+    test "those who wait for a transaction are told, and nothing waits for ever" do
+      pid = holding(fn -> receive do: (:go -> add("more")) end)
+      waiting = for n <- 1..3, do: Task.async(fn -> (try do add("#{n}") rescue e in Db.Error -> Exception.message(e) end) end)
+      Process.sleep(100)
+      System.cmd("kill", ["-9", to_string(program())])
+      send(pid, :go)
+      assert_receive {:DOWN, _, _, ^pid, _}, 5000
+      for answer <- Task.await_many(waiting, 5000), do: assert(answer == 1 or answer =~ ~r/closed|exited/, inspect(answer))
+      assert add("after") == 1
+      refute "held" in values()
+      refute Db.in_transaction?()
+    end
+  end
 end

@@ -96,6 +96,17 @@ defmodule Lyn.ProjectConfigTest do
     assert {%{pages_dir: nil, problems: []}, ""} = read(dir, %{"pages" => false})
   end
 
+  test "a key that looks like a misspelled one is named, others are left alone", %{dir: dir} do
+    {%{problems: []}, said} = read(dir, %{"migration" => "db", "Database" => "x.sqlite", "$schema" => "x", "team" => 1, "description" => "a"})
+    assert Enum.sort(String.split(said, "\n", trim: true)) == [
+             ~s(#{dir}/lyn.json: "Database" does nothing: did you mean "database"?),
+             ~s(#{dir}/lyn.json: "migration" does nothing: did you mean "migrations"?)
+           ]
+
+    # (it may be meant for something else when the right one is there too)
+    assert {_, ""} = read(dir, %{"migration" => "db", "migrations" => "db"})
+  end
+
   test "the port under its older name, and under both", %{dir: dir} do
     assert {%{port: 9001}, said} = read(dir, %{"server" => %{"port" => 9001}})
     assert said =~ ~s("server.port" is now "port"\n)

@@ -127,6 +127,13 @@ defmodule Lyn.StudioLiveTest do
       end
     end
 
+    test "more channels than can be listed", %{client: client} do
+      redis = FakeRedis.start()
+      Live.use_redis(redis.url)
+      for n <- 1..1001, do: Lyn.Redis.command(redis.url, ["SET", "lyn:live:ch:c#{n}", "x"])
+      assert %{"events" => nil, "error" => "More than 1000 channels: too many to list"} = studio(client, "live")
+    end
+
     test "queue and cache messages say no password either", %{client: client} do
       Cache.use_redis("redis://app:S3cr/et@1@127.0.0.1:1/0")
       assert %{"error" => "" <> error, "entries" => []} = studio(client, "cache")

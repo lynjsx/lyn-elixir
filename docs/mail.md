@@ -40,7 +40,7 @@ Mailer.use_smtp(
 | `Mailer.use_mailgun(api_key, "mg.example.com")` | Mailgun. `base_url: "https://api.eu.mailgun.net/v3"` for Europe |
 | `Mailer.use_log("storage/mail.log")` | Nothing: it writes messages to a file, readable by you only |
 
-Without any of them, a message goes nowhere in development, and in production sending raises `No mail transport configured in production`.
+Without any of them, a message goes nowhere in development. [Studio](studio.md#activity-what-the-app-does-when-nobody-looks) shows it under Activity, Sent Mail, like those that were sent. And in production sending raises `No mail transport configured in production`.
 
 | SMTP option | Default | |
 | --- | --- | --- |
@@ -99,8 +99,7 @@ Mail programs run no JavaScript, so keep state and handlers out, write styles in
 
 Addresses are checked, and a line break in a name or a subject raises: text from a visitor can't add headers of its own.
 
-> **The HTTP services get less.** Resend gets no attachments and no extra headers. Postmark and Mailgun get neither these nor `cc`, `bcc` and `reply_to`. Lyn leaves them out without
-> an error. Use SMTP, which these services offer too, when you need them.
+`header(m, "Cc", ...)`, `Bcc`, `To`, `Reply-To`, `From` and `Subject` do the same as the functions of that name: `header(m, "Bcc", "ada@example.com")` sends it to Ada, and nobody else sees that.
 
 ## In the background
 

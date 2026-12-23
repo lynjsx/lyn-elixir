@@ -77,9 +77,16 @@ defmodule Lyn.Mail.Message do
   defp addresses(text) do
     for [one] <- Regex.scan(~r/(?:"(?:[^"\\]|\\.)*"|[^,"])+/, text), one = String.trim(one), one != "" do
       case Regex.run(~r/\A(.*)<([^<>]*)>\z/s, one) do
-        [_, name, email] -> {email, name |> String.trim() |> String.trim("\"") |> String.replace(~r/\\(.)/, "\\1")}
+        [_, name, email] -> {email, name |> String.trim() |> unquoted()}
         nil -> {one, nil}
       end
+    end
+  end
+
+  defp unquoted(name) do
+    case Regex.run(~r/\A"(.*)"\z/s, name) do
+      [_, inside] -> String.replace(inside, ~r/\\(.)/s, "\\1")
+      nil -> name
     end
   end
 

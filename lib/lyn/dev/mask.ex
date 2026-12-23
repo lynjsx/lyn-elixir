@@ -31,7 +31,12 @@ defmodule Lyn.Dev.Mask do
 
   @doc "...with what kind of end it was before it: `** (exit) :killed`."
   def reason(:error, e) when is_exception(e), do: reason(e)
-  def reason(kind, reason), do: cut("** (#{kind}) " <> reason(reason), @message_chars)
+  def reason(kind, reason), do: cut("** (#{kind}) " <> (reason |> without_arguments() |> reason()), @message_chars)
+
+  @doc "What a process ended with, without the arguments of the call it failed in: `{:noproc, {GenServer, :call, 3}}`."
+  def without_arguments({why, {module, name, arguments}}) when is_atom(module) and is_atom(name) and is_list(arguments), do: {without_arguments(why), {module, name, length(arguments)}}
+  def without_arguments({why, [entry | _] = stack}) when is_tuple(entry) and tuple_size(entry) in 3..4, do: {why, stack(stack)}
+  def without_arguments(why), do: why
 
   @doc """
   The stack of something that failed, for a log: a stack holds the arguments of the call that failed, and a password may be

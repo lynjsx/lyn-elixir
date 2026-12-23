@@ -55,7 +55,7 @@ change. Paths are relative to the folder lyn.json is in (absolute paths work too
 A key with a wrong value is named once on the command line (or in the server's log) and its default is used:
 the other keys still count. `lynx check` and `lynx cache` fail until it is right. Only a wrong `sources` or
 `bootstrap` stops the app: without its bootstrap it would run without its sign-in and access rules. Keys Lyn
-doesn't know are ignored.
+doesn't know are ignored, and one that looks like a misspelled one is named.
 
 | Key | Meaning | Default |
 | --- | --- | --- |
@@ -150,3 +150,8 @@ These rules became stricter. An app that relied on the old ones has to change so
 - A role or group that doesn't exist can't be given any more: `Permissions.create_user_group`, `set_group_roles`,
   `assign_role_to_user` and the others raise an `ArgumentError` such as `Role #9 not found.`
 - The server answers 400 to a request with two `Content-Length` or `Transfer-Encoding` headers, as it did for two `Host` headers.
+- `Response.redirect` refuses an address of another site, as `Page.redirect` did: it raises an `ArgumentError`. Where you mean
+  one, say so: `Response.redirect("https://checkout.example/pay", external: true)`.
+- `CronExpression.next_run_date` gives `nil` for an expression that no day fits, such as `0 0 30 2 *`. It raised.
+- `Message.header(m, "Bcc", ...)` and the other fields of a message do what `bcc/3` and the like do. Postmark, Mailgun and
+  Resend get the whole message now, with its attachments, headers, `cc`, `bcc` and `reply_to`.

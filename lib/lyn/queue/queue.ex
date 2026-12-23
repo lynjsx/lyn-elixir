@@ -469,7 +469,7 @@ defmodule Lyn.Queue do
     {err_class, err_msg} =
       case Exception.normalize(kind, reason, stacktrace) do
         exception when is_exception(exception) -> {inspect(exception.__struct__), Exception.message(exception)}
-        reason -> {"#{kind}", inspect(reason, limit: 50, printable_limit: 1000)}
+        reason -> {"#{kind}", reason |> Lyn.Dev.Mask.without_arguments() |> inspect(limit: 50, printable_limit: 1000)}
       end
 
     # (a stack holds the arguments of the call that failed, passwords too)

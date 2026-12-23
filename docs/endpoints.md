@@ -77,7 +77,7 @@ In a JSON body, types are strict: `"5"` is not an `integer`. In a query string e
 | `Response.json(data, 201)` | JSON with another status |
 | `Response.text("ok")`, `Response.html("<p>hi</p>")` | Text or HTML |
 | `Response.make(bytes, "application/pdf")` | Anything, with the content type you give |
-| `Response.redirect("/login")` | Status 302 |
+| `Response.redirect("/login")` | Status 302. Another site raises an error, as in [pages](pages.md), unless you say `external: true` |
 
 Headers go in a map at the end, or are added later:
 

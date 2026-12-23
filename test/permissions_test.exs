@@ -41,6 +41,34 @@ defmodule Lyn.PermissionsTest do
     assert {rows("lyn_group_roles"), rows("lyn_user_group_members"), rows("lyn_user_roles"), rows("lyn_role_permissions")} == {1, 2, 0, 1}
   end
 
+  test "what is left of a role or a group that is gone gives nobody anything" do
+    role = Permissions.create_role("Writers", permissions: ["notes.write"])
+    group = Permissions.create_user_group("Desk", role_ids: [role["id"]], member_ids: [1])
+    Permissions.assign_role_to_user(2, role["id"])
+
+    may = fn id ->
+      Permissions.clear_cache()
+      "notes.write" in Permissions.effective_permissions(%{"id" => id})
+    end
+
+    assert may.(1) and may.(2)
+    # (deleted with SQL, or by an older version)
+    Db.statement("DELETE FROM lyn_user_groups WHERE id = ?", [group["id"]])
+    assert not may.(1) and may.(2)
+    Db.statement("DELETE FROM lyn_roles WHERE id = ?", [role["id"]])
+    refute may.(2)
+  end
+
+  test "a list that can't be read is an error, not an empty one; and nobody is let in meanwhile" do
+    path = Path.join(System.tmp_dir!(), "lyn_no_database_#{System.unique_integer([:positive])}.sqlite")
+    File.write!(path, String.duplicate("not a database ", 300))
+    on_exit(fn -> File.rm(path) end)
+    Db.register("sqlite:" <> path)
+    for list <- [&Permissions.list_roles/0, &Permissions.list_user_groups/0], do: assert_raise(Db.Error, "file is not a database", list)
+    refute Permissions.has_tables?()
+    assert Permissions.effective_permissions(%{"id" => 1, "role" => "writers"}) == []
+  end
+
   test "through the console it is a refusal with that reason, for groups made and changed" do
     {_dir, _app, client} = FullApp.make()
     FullApp.studio(client, "migrations/run", %{})

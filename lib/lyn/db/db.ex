@@ -605,7 +605,6 @@ defmodule Lyn.Db do
   end
 
   defp open_problem({%{__exception__: true} = e, _}), do: Exception.message(e)
-  defp open_problem(why) when is_binary(why), do: why
   defp open_problem({_code, why}) when is_binary(why), do: why
   defp open_problem(why), do: inspect(why)
 

@@ -71,6 +71,8 @@ Lyn.Live.channel("inbox:{user_id}", fn user, user_id -> user != nil and to_strin
 
 `{user_id}` matches one part of a name, up to the next `:` or `/`. Parts arrive as text.
 
+[Studio](studio.md#activity-what-the-app-does-when-nobody-looks) lists the channels and the newest events, and sends one by hand.
+
 The channel's name can be worked out on the server:
 
 ```elixir

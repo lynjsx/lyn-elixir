@@ -19,7 +19,7 @@ Lyn.Db.Migrator.new(Path.join(root, "database/migrations")) |> Lyn.Db.Migrator.m
 | --- | --- |
 | `wal: true` | Write-ahead logging: readers don't wait for a writer. Use it for every app that serves visitors |
 | `sqlite::memory:` | A database in memory, for tests |
-| `name: "reports"` | A second connection. Functions take its name as their last argument: `Db.table("sales", "reports")` |
+| `name: "reports"` | A second connection. Functions take its name as their last argument: `Db.table("sales", "reports")`. [Studio](studio.md#things-to-do-with-it) shows it too |
 | `Db.register(dsn)` | Like `connect`, but opens the file at the first query |
 
 The folder of the file is created when it isn't there. Foreign keys are on, and a statement waits five seconds for a lock.

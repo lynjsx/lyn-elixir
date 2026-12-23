@@ -9,6 +9,7 @@ Studio is a page about your app, for you while you build it. `lynx serve` puts i
 | Components | The component graph: which component renders which, with what props, and who reads or writes each context |
 | Auth & Middleware | Which routes are guarded and which are open, the middleware every request goes through, and those that come with Lyn. Sign in as another user |
 | Database | Tables with their columns and rows, a box for SQL, migrations to run and undo, and the job queue |
+| Activity | Live channels and their events, scheduled tasks, and the mails that were sent: [below](#activity-what-the-app-does-when-nobody-looks) |
 | UI Kit | Ready-made components to look at and install, components of others, a generator for a page over a table, and bundles to export and install |
 | Profiler | The last 80 requests: how long they took, their queries, what was sent and answered, and errors |
 | Diagnostics | Files that don't compile, and what is wrong in `lyn.json` |
@@ -31,7 +32,9 @@ Lyn.Auth.configure(impersonatable_accounts: fn limit -> MyApp.Accounts.sample(li
 
 **Try SQL.** The box runs one `SELECT`, `WITH`, `PRAGMA` that reads, `EXPLAIN` or `VALUES`, and shows up to 200 rows as a table, one column per field (`NULL` marked, JSON values shown inline); **JSON** shows the raw response. SQLite itself refuses to write then. **Allow write queries** switches that off for one statement.
 
-**Empty the queue by hand.** Database, Queue & Jobs shows waiting and failed jobs, runs those that are due, and puts failed ones back, one or all.
+**Look into another database.** An app with [several connections](database.md#connect) has a select above the sidebar. Tables, rows, SQL and migrations are then those of the one you choose; its rows aren't counted, and the jobs are always those of the queue's own connection. Migrations run there only when all of them are `.sql` files: one in Elixir calls `Lyn.Db` itself, which is the default connection. A connection that is closed or can't be read says so. The default one never stands in for it.
+
+**Empty the queue by hand. Database, Queue & Jobs shows waiting and failed jobs, runs those that are due, and puts failed ones back, one or all.
 
 **Make a page for a table.** UI Kit, CRUD Generator writes a page to search, add, edit and delete the rows of a table, as [`lynx make:crud`](cli.md#make) does. A table that is there is used as it is; for a new one it writes a migration too.
 
@@ -42,8 +45,42 @@ Lyn.Auth.configure(impersonatable_accounts: fn limit -> MyApp.Accounts.sample(li
 - What you look at is what you install: the branch is looked up once, and everything is read at that commit.
 - Each install is written down in `lyn-ui.lock.json` next to `lyn.json`, with the commit and the hashes of the file. Commit it with your code. Installing again at a commit that is in there must give the same file, or nothing is written.
 - A component that needs others of its repository says which ones are missing. A file that is there stays, unless you ask to replace it.
-- **A demo runs code from that repository on your computer.** For another repository than Lyn's own, Studio asks first. The demo runs in a process of its own, without your `.env` and the environment's secrets, in a new empty folder, for 10 seconds at most, and shows in a frame that can't reach Studio. Code that calls more than what builds a page (files, processes, the network) isn't run, and macOS keeps the process from them as well. That is no container: only try what you would also install.
+- **A demo runs code from that repository on your computer.** For another repository than Lyn's own, Studio asks first. [What holds it back](#live-demos-of-components-from-github) depends on your system.
+- `lynjsx/elixir-components` has no components yet. The tab says so, and works with any other repository that has a `registry.json`.
 - Without a connection, or when GitHub's limit for anonymous requests is reached (60 an hour), the tab says so. The rest of Studio works.
+
+### Live demos of components from GitHub
+
+A demo doesn't run in the dev server. An Erlang of its own compiles and renders it:
+
+- only code that computes or builds a page. What it may call is a list, and everything else is refused before any of it runs: files, programs, connections, native code, processes, messages, and calls whose module or function is made up while the code runs. So is code that would run while it is compiled, such as macros and `use`
+- without the variables of your environment and `.env`, in a new folder that is removed afterwards
+- for 10 seconds, with 5 MB of page and 512 MB of memory at most
+- in the system's own sandbox. The browser shows the page in a sandboxed frame
+
+| System | What its sandbox holds back |
+| --- | --- |
+| macOS | `sandbox-exec`: no network, no other program, nothing written, and no file read but Erlang's, Elixir's, Lyn's, the system's libraries and the demo's own |
+| Linux 5.13 or newer, on x86-64 or ARM64 | Landlock and a filter of system calls: the same. `priv/lyn_sqlite_port` sets them up, the C program that `mix compile` also builds for the database |
+| An older Linux, one without Landlock (some containers), another processor | It has no sandbox: **no demo runs**, and Studio says why. Source, docs and installing work |
+| Windows, or no C compiler when Lyn was compiled on Linux | The same: no demo runs |
+
+That is no container and no other user. The program can read the files on its list and sees how many processors there are, and on Linux it can see the names and sizes of files that it can't open. Only try what you would also install.
+
+## Activity: what the app does when nobody looks
+
+- **Live Hub** lists the channels that `Lyn.Live.channel` names (`orders:{id}` stands for many) and those that somebody follows, and the newest 50 events with their payload. **Send** publishes one as `Lyn.Live.publish` does, and says so when no rule allows its channel.
+- **Schedules** lists each task with its times (UTC), what is wrong with an expression that can't be read, when it is due next, and how its last run went, whether `lynx schedule:work`, `lynx schedule:run` or this page ran it. **Run now** runs one, due or not, in an Erlang of its own that starts the app with its `bootstrap`: nobody is signed in there, and a task that stops its program or takes all memory leaves the server alone. A task that still runs isn't started twice. After 30 seconds Studio stops waiting and the task goes on; its result is in the list later. What it prints is in the server's log.
+- **Sent Mail** lists the mails that were sent, that failed, and those that went nowhere because no mail server is set up, with their headers, text and HTML. In the picture of a mail no script runs, no link works and nothing is loaded from the web.
+
+### What is kept for these pages
+
+The last 50 mails (8 MB, 24 hours, 256 KiB of each text) and the last run of each task, in `.lyn-cache/studio`, which only you can read. Mails hold sign-in links and people's addresses, so nothing is kept
+
+- in production
+- in tests, and by `Mailer.fake()`
+- by a program that is neither the dev server nor `lynx queue:work`, `schedule:work` or `schedule:run`
+- when nobody has opened Studio for 24 hours, or on another computer than the one the server was started on. In containers, a server and a worker need the same host name
 
 ## The component graph
 
@@ -129,6 +166,7 @@ To use Studio on another machine, bring its port to yours with `ssh -L 8080:127.
 
 - Studio's API is the same in every port, and it answers JSON at `/_lyn/studio/api/...`. A `GET` needs no header, so `curl http://localhost:8080/_lyn/studio/api/overview` works.
 - Values in `.env` are secret when their name contains `SECRET`, `KEY`, `PASSWORD`, `PASS`, `TOKEN`, `AUTH`, `PRIVATE`, `CREDENTIAL`, `DSN`, `WEBHOOK` or `REDIS`. Studio shows a secret with its middle hidden (`sk_l••••••••3f9a`; values under 8 characters are hidden whole). **Unmask** shows the full value and **Copy** copies it; both fetch it then from `POST /_lyn/studio/api/env/reveal`, which only Studio's own page can call and which only gives values loaded from `.env` files, not the process environment.
+- Passwords and tokens are taken out of what Studio shows: errors of the database, Redis, a job, a task or a mail server, addresses with a password (`redis://app:...@host`), and the arguments in an error's stack.
 - The Profiler keeps its list in `.lyn-cache/`, readable by you only. Passwords, tokens and the like are taken out: in headers, addresses, bodies, the arguments of server functions, and the values of queries.
 - Of uploaded files, and of anything else that isn't text, it keeps the name and the size only.
 - Without hot reloading there is no Studio: `lynx serve --no-hot` has neither.

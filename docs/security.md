@@ -30,7 +30,7 @@ end
 | Too many fields | Models take only the columns you allow. `validate!` returns only the keys you named |
 | Guessing passwords | 600,000 rounds of PBKDF2. The same time for unknown names. `@rate_limit` for your sign-in |
 | Stolen or fixed sessions | Random ids that change at sign-in, and are stored as hashes. Signing out ends a session on the server. Cookies are `HttpOnly`, `SameSite=Lax`, and `Secure` in production |
-| Open redirects | `Page.redirect` refuses other sites unless you say `external: true` |
+| Open redirects | `Page.redirect` and `Response.redirect` refuse other sites, however the address is written, unless you say `external: true` |
 | Line breaks in headers and mails | Refused |
 | Paths such as `../../etc/passwd` | Refused in `public/` and in storage, through links too. Files that begin with a dot aren't served |
 | Uploads that pretend | The type comes from the content. Stored files get a random name and a harmless ending |
