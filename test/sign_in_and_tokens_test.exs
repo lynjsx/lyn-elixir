@@ -2,6 +2,8 @@ defmodule Lyn.SignInAndTokensTest do
   @moduledoc "Passwords that are hashed again, access tokens and their end, sign-in with other sites, and the signatures between services."
   use ExUnit.Case, async: false
 
+  import ExUnit.CaptureLog
+
   alias Lyn.{Auth, Db, Live}
   alias Lyn.Auth.{FileTokenRevocations, OAuth}
   alias Lyn.Config.Env
@@ -104,6 +106,37 @@ defmodule Lyn.SignInAndTokensTest do
         # ...and the one of the next sign-in
         assert Auth.verify_token(Auth.issue_token(%{"sub" => 7, "iatu" => System.system_time(:microsecond) + 1}))
       end
+    end
+
+    test "a token that was taken back is refused, too, when its file can't be read" do
+      dir = folder()
+      store = FileTokenRevocations.new(dir)
+      Auth.use_revocation_store(store)
+      [one, all] = for sub <- [7, 8], do: Auth.issue_token(%{"sub" => sub})
+      claims = Auth.verify_token(one)
+      Auth.revoke_token(claims["jti"], claims["exp"])
+      Auth.revoke_user_tokens(8)
+      files = for f <- File.ls!(dir), do: Path.join(dir, f)
+      refused = fn -> {Auth.verify_token(one), Auth.verify_token(all)} end
+
+      log =
+        capture_log(fn ->
+          for damage <- ["", "{", "[]", ~s({"v": "x", "until": 9999999999}), ~s({"v": 1})] do
+            for f <- files, do: File.write!(f, damage)
+            assert refused.() == {nil, nil}
+            FileTokenRevocations.prune(store)
+          end
+
+          # (whoever runs as root can read everything)
+          for f <- files, do: File.chmod!(f, 0o000)
+          assert refused.() == {nil, nil}
+        end)
+
+      assert log =~ "can't be read"
+      assert Auth.verify_token(Auth.issue_token(%{"sub" => 9})), "of whom nothing was taken back"
+      # Taken back anew, the file is whole again
+      Auth.revoke_user_tokens(8)
+      assert Auth.verify_token(Auth.issue_token(%{"sub" => 8, "iatu" => System.system_time(:microsecond) + 1}))
     end
 
     test "the list in files forgets what has run out, and nobody else can read it" do

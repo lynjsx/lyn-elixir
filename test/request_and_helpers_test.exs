@@ -136,8 +136,6 @@ defmodule Lyn.RequestAndHelpersTest do
     FileTokenRevocations.prune(store)
     assert Enum.sort(["other", Base.encode16(:crypto.hash(:sha256, "a"), case: :lower)]) == Enum.sort(File.ls!(dir))
     assert Bitwise.band(File.stat!(dir).mode, 0o777) == 0o700
-    for f <- File.ls!(dir), do: File.write!(Path.join(dir, f), "broken")
-    assert FileTokenRevocations.get(store, "a") == nil
     File.rm_rf!(dir)
     assert FileTokenRevocations.prune(store) == :ok
   end

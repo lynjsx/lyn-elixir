@@ -1,8 +1,11 @@
 defmodule Lyn.Auth.FileTokenRevocations do
   @moduledoc """
   File-backed token revocation store with `0700` directory permissions, atomic writes,
-  expiry tracking, and probabilistic pruning (H-30).
+  expiry tracking, and probabilistic pruning (H-30). An entry that is there and can't be read counts: the token, or all
+  of that person, is refused until the file can be read again, is written anew or is deleted.
   """
+
+  require Logger
 
   defstruct [:dir]
 
@@ -35,7 +38,7 @@ defmodule Lyn.Auth.FileTokenRevocations do
     case File.read(path) do
       {:ok, raw} ->
         case JSON.decode(raw) do
-          {:ok, %{"v" => v, "until" => until_ts}} ->
+          {:ok, %{"v" => v, "until" => until_ts}} when is_integer(v) and is_integer(until_ts) ->
             if until_ts < System.system_time(:second) do
               _ = File.rm(path)
               nil
@@ -44,12 +47,21 @@ defmodule Lyn.Auth.FileTokenRevocations do
             end
 
           _ ->
-            nil
+            unreadable(path, "it is damaged")
         end
 
-      {:error, _} ->
+      {:error, :enoent} ->
         nil
+
+      {:error, why} ->
+        unreadable(path, :file.format_error(why))
     end
+  end
+
+  # Later than any token was made
+  defp unreadable(path, why) do
+    Logger.error("Tokens are refused, because #{path} says which were taken back and can't be read: #{why}")
+    9_007_199_254_740_991
   end
 
   def prune(%__MODULE__{dir: dir}) do
