@@ -279,6 +279,7 @@ defmodule Lyn.Cli.Application do
     res = rescue_message(fn -> UiScaffold.generate_crud(model, proj, options) end)
 
     IO.puts("Generated CRUD page #{Project.display(proj, res["path"])} -> #{res["route"]} (#{res["mode"]})")
+    if res["migration"], do: IO.puts("Created migration #{Project.display(proj, res["migration"])}: run `lynx migrate` to make the table #{res["table"]}")
     0
   end
 

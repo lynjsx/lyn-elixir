@@ -4,7 +4,8 @@ defmodule Lyn.Cli.UiScaffold do
   CRUD generator).
 
   The table is one that is there, whatever it is called and with the columns it has, or that of a new thing: `Product` is
-  in `products`. A page that wouldn't compile in the project, or whose address another page has, isn't kept.
+  in `products`, and gets a migration when there is no such table yet. A page that wouldn't compile in the project, or whose
+  address another page has, isn't kept.
   """
 
   alias Lyn.{Db, Project}
@@ -34,7 +35,8 @@ defmodule Lyn.Cli.UiScaffold do
   end
 
   @doc """
-  Writes the page and gives `%{"path", "component", "table", "route", "mode", "fields"}`. `model` is a model's module, a
+  Writes the page and gives `%{"path", "component", "table", "route", "mode", "fields", "migration"}`, the last one nil when
+  the table is there or has a migration. `model` is a model's module, a
   table or the name of a new thing. Options: `fields:` (text, as in `parse_fields/1`), `virtual: true` for a list that
   scrolls instead of pages, `auth: true`, `force: true`.
   """
@@ -69,7 +71,16 @@ defmodule Lyn.Cli.UiScaffold do
         auth: if(Keyword.get(opts, :auth, false), do: "@auth\n", else: "")
       })
 
-    route = write(project, path, source, force, "#{namespace}.#{plural}")
+    migration = if columns == nil, do: migration(project, table, fields)
+
+    route =
+      try do
+        write(project, path, source, force, "#{namespace}.#{plural}")
+      rescue
+        e ->
+          if migration, do: File.rm(migration)
+          reraise e, __STACKTRACE__
+      end
 
     %{
       "path" => path,
@@ -77,8 +88,15 @@ defmodule Lyn.Cli.UiScaffold do
       "table" => table,
       "route" => route,
       "mode" => if(virtual, do: "virtual", else: "paginated"),
-      "fields" => fields
+      "fields" => fields,
+      "migration" => migration
     }
+  end
+
+  # For a table that isn't there. One that waits to be run is enough
+  defp migration(project, table, fields) do
+    made? = with({:ok, files} <- File.ls(project.migrations_dir), do: Enum.any?(files, &(&1 =~ ~r/_create_#{table}_table\.(?:exs|sql)\z/)), else: (_ -> false))
+    if not made?, do: Lyn.Cli.AppScaffold.create_migration("create_#{table}_table", project.migrations_dir, fields, table)
   end
 
   # --- What the page is about -------------------------------------------------------------------------------------------

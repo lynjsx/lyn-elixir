@@ -195,7 +195,7 @@ ALTER TABLE notes DROP COLUMN color;
 
 | Command | Does |
 | --- | --- |
-| `lynx migrate` | Runs what hasn't run yet |
+| `lynx migrate` | Runs what hasn't run yet. It stops at the first one that fails and names its file; those before it stay |
 | `lynx migrate:status` | Lists the migrations |
 | `lynx migrate:rollback --steps=2` | Undoes the last two batches. One batch is what one `migrate` ran |
 

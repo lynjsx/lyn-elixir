@@ -4,7 +4,7 @@ defmodule Lyn.CrudTest do
 
   alias Lyn.Cli.UiScaffold
   alias Lyn.{Db, Project}
-  alias Lyn.Db.Query
+  alias Lyn.Db.{Migrator, Query}
   alias Lyn.Test.DevApp
   alias Lyn.Testing.{AppTester, TestResponse}
 
@@ -80,6 +80,84 @@ defmodule Lyn.CrudTest do
     test "with columns whose names code can't have leaves them out", %{project: project} do
       sql(~s|CREATE TABLE odd (id INTEGER PRIMARY KEY, "first name" TEXT, "x</script>" TEXT, ok TEXT, "größe" TEXT)|)
       assert project |> make("odd") |> names() == ["ok"]
+    end
+  end
+
+  describe "a table that isn't there yet" do
+    test "gets a migration with the fields of the page, and the page works after it", %{project: project, dir: dir} do
+      made = make(project, "Gadget", fields: "title:string, price:float:nullable, stock:int, live:bool, notes:text:nullable, mail:email")
+      migrations = Path.join(dir, "database/migrations")
+      assert [file] = File.ls!(migrations)
+      assert file =~ ~r/\A\d{4}_\d\d_\d\d_\d{6}_create_gadgets_table\.exs\z/
+      assert made["migration"] == Path.join(migrations, file)
+      app = project |> Lyn.Http.App.new() |> AppTester.new()
+      assert Migrator.migrate(Migrator.new(migrations)) == [file]
+      assert {200, true} = call(app, "save_gadget", [%{"title" => "Tea", "price" => "", "stock" => "7", "mail" => "a@b.example", "notes" => ""}])
+      assert {422, _} = call(app, "save_gadget", [%{"title" => "Tea", "stock" => "7"}])
+      assert [%{"id" => 1, "title" => "Tea", "price" => nil, "stock" => 7, "live" => 0, "notes" => nil, "mail" => "a@b.example", "created_at" => _}] = Db.select("SELECT * FROM gadgets")
+      assert app |> AppTester.get("/gadgets") |> TestResponse.status() == 200
+
+      # A second page for the table that is there writes none, nor does one that waits for its migration
+      assert %{"migration" => nil} = make(project, "Gadget", force: true)
+      assert %{"migration" => "" <> _} = make(project, "Widget")
+      assert %{"migration" => nil} = make(project, "Widget", force: true)
+      assert length(File.ls!(migrations)) == 2
+      assert Migrator.rollback(Migrator.new(migrations)) == [file]
+      assert Lyn.Db.Schema.tables() -- ["_lyn_migrations"] == []
+    end
+
+    test "gets none when its page isn't kept", %{project: project, dir: dir} do
+      File.write!(Path.join(dir, "ui/pages/shop.lynx"), "def Orders() do\n  <p>shop</p>\nend\n")
+      assert_raise ArgumentError, ~r/not kept/, fn -> make(project, "Order") end
+      assert Path.wildcard(Path.join(dir, "database/migrations/*")) == []
+    end
+
+    test "the command says what to run", %{dir: dir} do
+      out = ExUnit.CaptureIO.capture_io(fn -> assert Lyn.Cli.Application.run(["make:crud", "Gadget", dir]) == 0 end)
+      assert out =~ ~r/Created migration database\/migrations\/\S+_create_gadgets_table\.exs: run `lynx migrate` to make the table gadgets/
+    end
+  end
+
+  describe "a migration" do
+    setup %{dir: dir} do
+      File.mkdir_p!(Path.join(dir, "database/migrations"))
+      write = fn name, text -> File.write!(Path.join(dir, "database/migrations/" <> name), text) end
+      {:ok, write: write, migrator: Migrator.new(Path.join(dir, "database/migrations"))}
+    end
+
+    test "that fails names its file, and those before it stay", %{write: write, migrator: migrator} do
+      write.("1_one.sql", "CREATE TABLE one (id INTEGER)")
+      write.("2_two.sql", "CREATE TABLE one (id INTEGER)")
+      e = assert_raise Db.Error, fn -> Migrator.migrate(migrator) end
+      assert e.message =~ ~r/\AMigration 2_two\.sql failed: .*one.* already exists/
+      assert [%{"status" => "ran"}, %{"status" => "pending"}] = Migrator.status(migrator)
+
+      for {text, why} <- [{"%{up: fn -> raise \"no paper\" end}", "no paper"}, {"%{up: fn -> Map.fetch!(%{}, :a) end}", "key :a not found"}, {"%{up: fn ->", "2_two.exs"}, {"%{up: fn -> exit_with(:x) end}", "cannot compile"}] do
+        File.rm(Path.join(migrator.directory, "2_two.sql"))
+        write.("2_two.exs", text)
+        e = quiet(fn -> try(do: Migrator.migrate(migrator), rescue: (e -> e)) end)
+        assert Exception.message(e) =~ "2_two.exs" and Exception.message(e) =~ why
+      end
+    end
+
+    test "that has nothing to run isn't noted as run", %{write: write, migrator: migrator} do
+      for {text, why} <- [{"defmodule CrudTest.Nothing, do: def(up, do: :ok)", "end with a map"}, {":ok", "end with a map"}, {"%{down: fn -> :ok end}", "no function `up`"}, {"%{up: 1}", "no function `up`"}] do
+        write.("1_one.exs", text)
+        assert_raise ArgumentError, ~r/\AMigration 1_one\.exs failed: it .*#{why}/, fn -> quiet(fn -> Migrator.migrate(migrator) end) end
+        assert [%{"status" => "pending"}] = Migrator.status(migrator)
+      end
+
+      write.("1_one.exs", ~s|%{"up" => fn connection -> Lyn.Db.exec_raw("CREATE TABLE one (id INTEGER)", connection) end}|)
+      assert Migrator.migrate(migrator) == ["1_one.exs"]
+      assert_raise ArgumentError, ~r/1_one\.exs failed: it has no function `down`/, fn -> Migrator.rollback(migrator) end
+      assert [%{"status" => "ran"}] = Migrator.status(migrator)
+    end
+
+    # (what the compiler prints about such a file)
+    defp quiet(fun) do
+      ExUnit.CaptureIO.capture_io(:stderr, fn -> send(self(), {:value, try(do: {:ok, fun.()}, rescue: (e -> {:raised, e}))}) end)
+      assert_received {:value, value}
+      with({:raised, e} <- value, do: raise(e)) |> elem(1)
     end
   end
 

@@ -34,7 +34,7 @@ Lyn.Auth.configure(impersonatable_accounts: fn limit -> MyApp.Accounts.sample(li
 
 **Look into another database.** An app with [several connections](database.md#connect) has a select above the sidebar. Tables, rows, SQL and migrations are then those of the one you choose; its rows aren't counted, and the jobs are always those of the queue's own connection. Migrations run there only when all of them are `.sql` files: one in Elixir calls `Lyn.Db` itself, which is the default connection. A connection that is closed or can't be read says so. The default one never stands in for it.
 
-**Empty the queue by hand. Database, Queue & Jobs shows waiting and failed jobs, runs those that are due, and puts failed ones back, one or all.
+**Empty the queue by hand.** Database, Queue & Jobs shows waiting and failed jobs, runs those that are due, and puts failed ones back, one or all.
 
 **Make a page for a table.** UI Kit, CRUD Generator writes a page to search, add, edit and delete the rows of a table, as [`lynx make:crud`](cli.md#make) does. A table that is there is used as it is; for a new one it writes a migration too.
 

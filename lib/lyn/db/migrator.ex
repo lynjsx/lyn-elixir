@@ -152,7 +152,17 @@ defmodule Lyn.Db.Migrator do
     end
   end
 
+  # What goes wrong in a migration names its file
   defp run_migration_file(file, direction, connection) do
+    run_file(file, direction, connection)
+  rescue
+    e ->
+      message = "Migration #{Path.basename(file)} failed: #{Exception.message(e)}"
+      # (of its own kind where that has a message to change: who asks for a database's error gets one)
+      reraise if(is_map_key(e, :message), do: %{e | message: message}, else: RuntimeError.exception(message)), __STACKTRACE__
+  end
+
+  defp run_file(file, direction, connection) do
     cond do
       String.ends_with?(file, ".sql") ->
         content = File.read!(file)
@@ -165,10 +175,11 @@ defmodule Lyn.Db.Migrator do
         {spec, _} = Code.eval_file(file)
         fun = if is_map(spec), do: Map.get(spec, direction) || Map.get(spec, to_string(direction)), else: nil
 
-        if is_function(fun, 0) do
-          fun.()
-        else
-          if is_function(fun, 1), do: fun.(connection)
+        cond do
+          is_function(fun, 0) -> fun.()
+          is_function(fun, 1) -> fun.(connection)
+          not is_map(spec) -> raise ArgumentError, "it has to end with a map: %{up: fn -> ... end, down: fn -> ... end}"
+          true -> raise ArgumentError, "it has no function `#{direction}`"
         end
     end
   end

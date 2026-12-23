@@ -161,6 +161,8 @@ These rules became stricter. An app that relied on the old ones has to change so
 - `*/2` for the day of the month or the weekday counts: `0 3 */2 * *` ran every day. `Task.cron`, `daily_at` and the others don't raise for a
   time that can't be read: the task never runs, and is reported as failed.
 - Locks of `without_overlapping` are kept for each project, not for all apps on the computer with a task of that name.
+- A migration in Elixir that doesn't end with a map, or has no function for the direction, is an error with the file's name. It was noted as
+  run, and undone, without doing anything.
 - `CronExpression.next_run_date` gives `nil` for an expression that no day fits, such as `0 0 30 2 *`. It raised.
 - `Message.header(m, "Bcc", ...)` and the other fields of a message do what `bcc/3` and the like do. Postmark, Mailgun and
   Resend get the whole message now, with its attachments, headers, `cc`, `bcc` and `reply_to`.

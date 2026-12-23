@@ -59,10 +59,11 @@ defmodule Lyn.Cli.AppScaffold do
     end
   end
 
-  @doc "Writes a migration, and returns its path."
-  def create_migration(name, migrations_dir) do
+  @doc "Writes a migration, and returns its path. `fields` are those of `Lyn.Cli.UiScaffold.parse_fields/1`, for its table."
+  def create_migration(name, migrations_dir, fields \\ [%{"name" => "name", "type" => "string", "required" => true}], table \\ nil) do
     slug = name |> String.downcase() |> String.replace(~r/[^a-z0-9]+/, "_") |> String.trim("_")
     if slug == "", do: raise(ArgumentError, "Invalid migration name: #{inspect(name)}")
+    table = table || table_of(slug)
     file = Path.join(migrations_dir, "#{Calendar.strftime(DateTime.utc_now(), "%Y_%m_%d_%H%M%S")}_#{slug}.exs")
 
     UiKit.write_new(
@@ -72,15 +73,15 @@ defmodule Lyn.Cli.AppScaffold do
 
       %{
         up: fn ->
-          Schema.create("#{table_of(slug)}", fn t ->
+          Schema.create("#{table}", fn t ->
             t
             |> Table.id()
-            |> Table.string("name")
+      #{Enum.map_join(fields, "\n", &"      |> #{column(&1)}")}
             |> Table.timestamps()
           end, if_not_exists: true)
         end,
         down: fn ->
-          Schema.drop_if_exists("#{table_of(slug)}")
+          Schema.drop_if_exists("#{table}")
         end
       }
       """,
@@ -88,6 +89,25 @@ defmodule Lyn.Cli.AppScaffold do
     )
 
     file
+  end
+
+  defp column(%{"name" => name, "type" => type} = field) do
+    kind =
+      case type do
+        whole when whole in ["int", "integer"] -> "integer"
+        number when number in ["float", "number"] -> "float"
+        flag when flag in ["bool", "boolean"] -> "boolean"
+        "text" -> "text"
+        _ -> "string"
+      end
+
+    "Table.#{kind}(#{inspect(name)})" <>
+      cond do
+        # (an empty checkbox is a "no")
+        kind == "boolean" -> " |> Table.default(false)"
+        field["required"] -> ""
+        true -> " |> Table.nullable()"
+      end
   end
 
   defp table_of(slug) do
