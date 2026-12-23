@@ -173,6 +173,9 @@ end
 - A variable computed from state, like `double`, follows it. It is computed in the browser, so it can use what is in
   [Elixir in the Browser](browser-stdlib.md).
 - Only the server runs the component's body. The browser runs the handlers and the expressions that read state.
+- What a visitor typed, ticked or chose in an `<input>` or `<textarea>` before the page's JavaScript ran stays when it starts. The next
+  change of state that renders the field shows the state again, so give the field a handler that stores what it holds. A
+  `<select>` shows the state from the start.
 
 State holds what JSON can hold: strings, numbers, booleans, `nil`, lists, and maps. Maps arrive in the browser with string
 keys, so use string keys from the start: `task["title"]`. Atoms become strings. Tuples, dates and other structs are refused:

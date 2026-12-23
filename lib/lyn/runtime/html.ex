@@ -129,7 +129,8 @@ defmodule Lyn.Runtime.Html do
             if is_nil(html_val), do: "", else: to_string(html_val)
 
           lower_tag == "textarea" and select_or_ta_val != :none ->
-            escape(select_or_ta_val)
+            # (true and false as the browser writes them)
+            case(select_or_ta_val, do: (true -> "1"; false -> ""; value -> escape(value))) |> first_line()
 
           lower_tag == "select" and select_or_ta_val != :none ->
             raw = render_children(children)
@@ -138,6 +139,9 @@ defmodule Lyn.Runtime.Html do
           lower_tag == "style" ->
             render_children(children) |> String.replace(~r/<\/style/i, "<\\/style")
 
+          lower_tag == "textarea" ->
+            children |> render_children() |> first_line()
+
           true ->
             render_children(children)
         end
@@ -145,6 +149,10 @@ defmodule Lyn.Runtime.Html do
       RawHtml.new("<#{tag}#{attrs_html}>#{inner}</#{tag}>")
     end
   end
+
+  # Browsers leave out the first line break after <textarea>
+  defp first_line(<<first, _::binary>> = text) when first in [?\n, ?\r], do: "\n" <> text
+  defp first_line(text), do: text
 
   def fragment(children) do
     RawHtml.new(render_children(children))

@@ -23,6 +23,14 @@ jobs:
           - {elixir: '1.20', otp: '29', on: ubuntu-24.04}
           # (Linux's sandbox for Studio's demos is a list of system calls, and ARM has its own numbers for them)
           - {elixir: '1.20', otp: '29', on: ubuntu-24.04-arm}
+    # (test/redis_server_test.exs)
+    services:
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      LYN_TEST_REDIS_DSN: redis://127.0.0.1:6379/9
     steps:
       - uses: actions/checkout@v4
       - uses: erlef/setup-beam@v1
@@ -75,3 +83,7 @@ jobs:
       - run: npm run build
       - run: node test/js/test_browser_js_runtime.mjs
       - run: node test/js/test_runtime_parts.mjs
+      - name: What was typed before the scripts ran, also in jsdom
+        run: mix test test/typed_before_test.exs
+        env:
+          LYN_TEST_JSDOM: "1"
