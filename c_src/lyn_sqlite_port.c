@@ -588,11 +588,14 @@ static int answer(char c) {
 static int hold(const char *file, int mark, long wait_ms) {
     int fd = open(file, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | (mark ? O_EXCL : 0), 0600);
     if (fd < 0) return answer('0');
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
     while (flock(fd, LOCK_EX | LOCK_NB) != 0) {
-        if (wait_ms <= 0) return answer('0');
+        /* (by the clock: on a busy computer a nap takes longer than it says) */
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if ((now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000 >= wait_ms) return answer('0');
         struct timespec pause = {0, 5000000};
         nanosleep(&pause, NULL);
-        wait_ms -= 5;
     }
     if (mark && write_exact(fd, (const uint8_t *)"1", 1) != 0) return answer('0');
     if (answer('1') != 0) return 1;
@@ -773,7 +776,7 @@ static int confined(int argc, char **argv) {
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--confined") == 0) return confined(argc, argv);
     if (argc == 4 && strcmp(argv[1], "--lock") == 0) return hold(argv[2], 0, strtol(argv[3], NULL, 10));
-    if (argc == 3 && strcmp(argv[1], "--mark") == 0) return hold(argv[2], 1, 100);
+    if (argc == 3 && strcmp(argv[1], "--mark") == 0) return hold(argv[2], 1, 500);
     if (argc > 1 && strcmp(argv[1], "--held") == 0) {
         for (int i = 2; i < argc; i++) if (answer(held(argv[i])) != 0) return 1;
         return 0;

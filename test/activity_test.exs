@@ -319,6 +319,24 @@ defmodule Lyn.ActivityTest do
         assert {text, %{}} == {text, Activity.runs(dir)}
       end
 
+      # Another process has the list for a moment: the end is noted all the same
+      me = self()
+
+      holder =
+        spawn_link(fn ->
+          port = Port.open({:spawn_executable, SqlitePort.program()}, [:binary, :exit_status, args: ["--lock", Path.join(dir, "schedule.lock"), "0"]])
+          receive do: ({^port, {:data, "1"}} -> send(me, :held))
+          receive do: (:begin -> Process.sleep(200))
+          Port.close(port)
+        end)
+
+      brief = Activity.run_started(key)
+      assert_receive :held, 5000
+      send(holder, :begin)
+      :ok = Activity.run_ended(brief, {"ran", 1, nil}, [key])
+      assert %{^key => %{last: %{"status" => "ran"}}} = Activity.runs(dir)
+      File.rm!(Path.join(dir, "schedule.json"))
+
       # Another process holds the list for longer than this waits: the task isn't held up, and its end isn't noted
       port = Port.open({:spawn_executable, SqlitePort.program()}, [:binary, :exit_status, args: ["--lock", Path.join(dir, "schedule.lock"), "0"]])
       assert_receive {^port, {:data, "1"}}, 5000

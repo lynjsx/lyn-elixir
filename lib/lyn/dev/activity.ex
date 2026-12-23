@@ -12,7 +12,7 @@ defmodule Lyn.Dev.Activity do
       request that Studio answers makes it last 24 hours from then. A process without `APP_ENV` can't tell where it is, and
       a folder copied to a server would go on collecting mail there.
 
-  Keeping never changes what the app does: every failure here is silent, and no lock is waited for longer than 100 ms. Who
+  Keeping never changes what the app does: every failure here is silent, and no lock is waited for longer than half a second. Who
   holds a lock is known to the system (`priv/lyn_sqlite_port --lock`), which takes it back when the process is gone.
   """
 
@@ -31,7 +31,8 @@ defmodule Lyn.Dev.Activity do
   @max_body 256 * 1024
   @max_text 1000
   @max_items 100
-  @lock_ms 100
+  # (enough on a busy computer; a task isn't held up for longer)
+  @lock_ms 500
   @died "The task's process ended before it finished"
 
   # --- Whether to keep anything -----------------------------------------------------------------------------------------
