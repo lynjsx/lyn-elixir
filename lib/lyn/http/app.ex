@@ -210,13 +210,13 @@ defmodule Lyn.Http.App do
       # 1. RPC endpoint
       path == app.rpc_path ->
         Attributes.with_request(req, fn ->
-          Project.boot(app.project)
+          Project.ready(app.project)
           ServerRegistry.handle(req)
         end)
 
       # 2. Admin Console
       app.admin != nil and AdminPanel.handles?(app.admin, path) ->
-        Project.boot(app.project)
+        Project.ready(app.project)
         AdminPanel.handle(admin, req)
 
       # 3. Realtime Live endpoint (H-19)
@@ -241,7 +241,7 @@ defmodule Lyn.Http.App do
           timing = "lyn-compile;dur=#{c_ms};desc=\"#{res.compiled} file(s)\", lyn-render;dur=#{r_ms}"
           Response.with_header(resp, "Server-Timing", timing)
         else
-          Project.boot(app.project)
+          Project.ready(app.project)
           route_request(app, req)
         end
     end
@@ -291,7 +291,7 @@ defmodule Lyn.Http.App do
     if req.method != "GET" do
       Response.json(%{"error" => "Method Not Allowed"}, 405, %{"Allow" => "GET"})
     else
-      Project.boot(app.project)
+      Project.ready(app.project)
 
       channels =
         Map.get(req.query, "channels", "")

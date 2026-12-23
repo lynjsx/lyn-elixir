@@ -10,6 +10,8 @@ With `lynx serve`, save a file and the page in the browser changes by itself, in
 | The bootstrap file, an `.ex` file, `.env`, `lyn.json`, a migration | Nothing. Restart `lynx serve` |
 | Another file in `public/` | Nothing. Reload the page |
 
+`lynx start` reads the files once, when it starts: restart it after a change.
+
 State is kept for each component by its name and its place on the page. A state variable whose value has changed its form in your code (a text that became a list) starts again.
 
 ## Mistakes

@@ -135,6 +135,25 @@ defmodule Lyn.ProductionTest do
       assert Lyn.Config.Env.is_production?()
     end
 
+    test "reads the app once: a file that changes afterwards counts from the next start on", %{base: base} do
+      root = app(base, %{}, %{"ui/pages/now.lynx" => "def Now() do\n  <p>first</p>\nend\n"})
+      {url, _} = start(root)
+      now = fn -> url |> Kernel.<>("/now") |> OsProcess.get() |> elem(2) end
+      assert now.() =~ "first"
+      write(root, "ui/pages/now.lynx", "def Now() do\n  <p>second</p>\nend\n")
+      write(root, "ui/pages/more.lynx", "def More() do\n  <p>{nothing_here}</p>\nend\n")
+      assert now.() =~ "first"
+      assert {404, _, _} = OsProcess.get(url <> "/more")
+
+      # (not even when they are gone)
+      File.rename!(Path.join(root, "ui"), Path.join(root, "away"))
+      assert now.() =~ "first"
+      File.rename!(Path.join(root, "away"), Path.join(root, "ui"))
+      File.rm!(Path.join(root, "ui/pages/more.lynx"))
+      {url, _} = start(root)
+      assert url |> Kernel.<>("/now") |> OsProcess.get() |> elem(2) =~ "second"
+    end
+
     test "refuses a project with a broken file", %{base: base} do
       root = app(base, %{}, %{"ui/pages/oops.lynx" => "def Oops() do\n  <p>{nothing_here}</p>\nend\n"})
       capture_io(:stderr, fn -> assert_raise(RuntimeError, ~r/Not started, because of:\n.*oops.lynx/, fn -> start(root) end) end)

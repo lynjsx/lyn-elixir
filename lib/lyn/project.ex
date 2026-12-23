@@ -5,6 +5,7 @@ defmodule Lyn.Project do
   """
 
   alias Lyn.Compiler.{CompileError, FileCompiler, SourceFile}
+  alias Lyn.Config.Env
   alias Lyn.Db
   alias Lyn.Project.Config
   alias Lyn.Routing.RouteTable
@@ -211,6 +212,19 @@ defmodule Lyn.Project do
     compile_project(proj, force: false)
   end
 
+  @doc """
+  Before a request is answered: everything is compiled and loaded. In production the source files are read once, when the app
+  starts or with the first request, and a change in them counts from the next start. While developing, and as long as a file
+  has a mistake in it, they are looked at each time, as `boot/1` does.
+  """
+  def ready(%__MODULE__{} = proj) do
+    if read_once?(proj), do: run_bootstrap(proj), else: boot(proj)
+    :ok
+  end
+
+  @doc "Whether the source files were read, and won't be again (see `ready/1`)."
+  def read_once?(%__MODULE__{root: root}), do: Env.is_production?() and State.get_global(:project_ready, root, false)
+
   def refresh(%__MODULE__{} = proj) do
     compile_project(proj, force: false)
   end
@@ -225,6 +239,7 @@ defmodule Lyn.Project do
   def clear(%__MODULE__{cache_dir: cache_dir}) do
     if File.dir?(cache_dir), do: File.rm_rf!(cache_dir)
     State.clear_global(:project_compiled)
+    State.clear_global(:project_ready)
     :ok
   end
 
@@ -336,6 +351,8 @@ defmodule Lyn.Project do
 
     route_table = RouteTable.build(proj, all_units)
     State.put_global(:project_routes, proj.root, route_table)
+    State.delete_global(:project_permissions, proj.root)
+    State.put_global(:project_ready, proj.root, errors == [])
 
     %{
       compiled: compiled_count,
