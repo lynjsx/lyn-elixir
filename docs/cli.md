@@ -151,6 +151,14 @@ A folder at the end names another app: `lynx make:model Note ../shop`.
 
 `make:crud` reads the columns of the table, so migrate first. Its page edits the first column only: it is a start, not a finished screen.
 
+The page's functions ask the database for `id` and that column only, because the browser gets everything they return: a column that you add to the page goes into the
+`Query.select([...])` of its `list_` function too. Columns that hold secrets by their names (`password_hash`, `api_key`) or decide who may do what (`role`, `is_admin`,
+`permissions`) are left out, and a comment in the page names them; `--fields` can name them. Whole numbers beyond 9007199254740991, which a browser would round, are
+texts in the page, so that such an id is still the row's own.
+
+**Make pages again that a version before 0.4.2 wrote** (`--force`, with the same options), or add `Query.select(["id", "name"])` to the query of their `list_` function. They send
+every column of the table to the browser, also a password's hash that the page doesn't show, and delete the wrong row when ids are larger than 9007199254740991.
+
 | Option of `make:crud` | |
 | --- | --- |
 | `--fields=title:string,price:float:nullable` | The columns, when there is no table yet |

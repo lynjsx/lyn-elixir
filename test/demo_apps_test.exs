@@ -11,6 +11,9 @@ defmodule Lyn.DemoAppsTest do
   """
   use ExUnit.Case, async: false
 
+  # Each test compiles a whole app: over a minute on a busy CI computer
+  @moduletag timeout: 300_000
+
   alias Lyn.{Admin, Auth, Db, Live, Permissions, Project, Queue, Schedule, State, Storage}
   alias Lyn.Auth.Session
   alias Lyn.Config.Env
