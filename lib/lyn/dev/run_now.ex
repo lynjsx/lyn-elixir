@@ -55,12 +55,17 @@ defmodule Lyn.Dev.RunNow do
     end
   end
 
+  @doc "Whether a run that this server started isn't over: until then another one is refused."
+  def running?(%Project{} = project, id), do: :global.whereis_name(name(project, id)) != :undefined
+
+  defp name(project, id), do: {__MODULE__, project.root, id}
+
   defp result(status, ms, error), do: %{status: status, ms: ms, error: error}
 
   defp runner(project, id, asker) do
     # One at a time of each task in this server, without starting a program to find out. (The program takes a lock for the other
     # servers of this folder.) The name is free again when this process is gone
-    name = {__MODULE__, project.root, id}
+    name = name(project, id)
 
     answer =
       case :global.register_name(name, self()) do
@@ -68,7 +73,7 @@ defmodule Lyn.Dev.RunNow do
           result(:skipped, nil, @running)
 
         :yes ->
-          folder = own_folder()
+          folder = Child.folder("run-now")
 
           try do
             start(project, id, Path.join(folder, "run.json"))
@@ -82,14 +87,6 @@ defmodule Lyn.Dev.RunNow do
       end
 
     send(asker, {asker, answer})
-  end
-
-  # A new folder that only this user can read
-  defp own_folder do
-    folder = Path.join(System.tmp_dir!(), "lyn-run-now-#{Base.encode16(:crypto.strong_rand_bytes(12), case: :lower)}")
-    File.mkdir!(folder)
-    File.chmod!(folder, 0o700)
-    folder
   end
 
   defp start(project, id, file) do

@@ -25,6 +25,29 @@ defmodule Lyn.Dev.Child do
     [{"ROOTDIR", root()}, {"BINDIR", bin()}, {"EMU", "beam"}, {"PROGNAME", "erl"}] ++ unset
   end
 
+  @doc """
+  A new folder that only this user can open, in the computer's temporary one, for a program of this kind. The folders of
+  servers that were killed go: each has its server's process id in its name.
+  """
+  def folder(kind) do
+    temporary = System.tmp_dir!()
+
+    for name <- File.ls!(temporary), [_, pid] <- [Regex.run(~r/\Alyn-#{kind}-([0-9]+)-[0-9a-f]{24}\z/, name)], pid != System.pid(), not running?(pid) do
+      left = Path.join(temporary, name)
+      # (a demo's folder is read only)
+      _ = File.chmod(left, 0o700)
+      File.rm_rf(left)
+    end
+
+    folder = Path.join(temporary, "lyn-#{kind}-#{System.pid()}-#{Base.encode16(:crypto.strong_rand_bytes(12), case: :lower)}")
+    File.mkdir!(folder)
+    File.chmod!(folder, 0o700)
+    folder
+  end
+
+  # (a name with digits only: nothing of it means something to the shell)
+  defp running?(pid), do: :os.cmd(~c"kill -0 #{pid} 2>&1") == [] or :os.cmd(~c"ps -p #{pid} -o pid=") != []
+
   @doc "Names and values as `Port.open/2` takes them."
   def for_port(environment), do: for({name, value} <- environment, do: {to_charlist(name), if(value != false, do: to_charlist(value), else: false)})
 

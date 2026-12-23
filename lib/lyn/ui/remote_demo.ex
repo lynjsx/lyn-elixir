@@ -66,7 +66,7 @@ defmodule Lyn.Ui.RemoteDemo do
     if not :global.set_lock(lock, [node()], 5), do: raise("This demo is still running. Try again in a moment.")
 
     try do
-      dir = own_folder()
+      dir = Child.folder("demo")
 
       try do
         File.write!(Path.join(dir, "component.lynx"), component)
@@ -81,14 +81,6 @@ defmodule Lyn.Ui.RemoteDemo do
     after
       :global.del_lock(lock, [node()])
     end
-  end
-
-  # A new folder that only this user can read
-  defp own_folder do
-    dir = Path.join(System.tmp_dir!(), "lyn-demo-#{Base.encode16(:crypto.strong_rand_bytes(12), case: :lower)}")
-    File.mkdir!(dir)
-    File.chmod!(dir, 0o700)
-    dir
   end
 
   defp run(dir, limits) do

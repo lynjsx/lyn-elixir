@@ -34,7 +34,7 @@ defmodule Lyn.RemoteDemoTest do
 
   describe "a demo" do
     test "is a page with the component in it, and works in the browser" do
-      folders = fn -> System.tmp_dir!() |> Path.join("lyn-demo-*") |> Path.wildcard() |> Enum.filter(&File.dir?/1) end
+      folders = fn -> System.tmp_dir!() |> Path.join("lyn-demo-#{System.pid()}-*") |> Path.wildcard() |> Enum.filter(&File.dir?/1) end
       before = folders.()
 
       page =

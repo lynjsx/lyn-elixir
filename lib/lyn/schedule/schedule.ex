@@ -48,17 +48,12 @@ defmodule Lyn.Schedule.CronExpression do
     due?(parse!(expr), dt)
   end
 
-  # The day of the month or the weekday, when both are given
+  # As in cron: the day of the month or the weekday when both are given, and both when one of them begins with `*` (`*/2` is a
+  # restriction too)
   defp day_matches?(cron, date) do
-    weekday = rem(Date.day_of_week(date), 7)
-
-    MapSet.member?(cron.month, date.month) and
-      cond do
-        cron.dom_star and cron.dow_star -> true
-        cron.dom_star -> MapSet.member?(cron.dow, weekday)
-        cron.dow_star -> MapSet.member?(cron.dom, date.day)
-        true -> MapSet.member?(cron.dom, date.day) or MapSet.member?(cron.dow, weekday)
-      end
+    day = MapSet.member?(cron.dom, date.day)
+    weekday = MapSet.member?(cron.dow, rem(Date.day_of_week(date), 7))
+    MapSet.member?(cron.month, date.month) and if(cron.dom_star or cron.dow_star, do: day and weekday, else: day or weekday)
   end
 
   @doc "The first minute after `from` (now) that the expression matches, in UTC, or nil when there is none within four years."
@@ -131,7 +126,12 @@ defmodule Lyn.Schedule.CronExpression do
 end
 
 defmodule Lyn.Schedule.Task do
-  @moduledoc "Fluent scheduled task descriptor."
+  @moduledoc """
+  One scheduled task: what it does, and when.
+
+  A time that can't be read (`cron(t, "61 * * * *")`, `daily_at(t, "25:00")`) raises nothing, so that the app starts: the task
+  keeps what is wrong with it, `problem/1`, and never runs. The scheduler reports it as failed, and the others run.
+  """
 
   alias Lyn.Schedule.CronExpression
 
@@ -142,16 +142,29 @@ defmodule Lyn.Schedule.Task do
             when_conds: [],
             skip_conds: [],
             prevent_overlap: false,
-            overlap_ttl: 600
+            overlap_ttl: 600,
+            problem: nil
 
   def new(name, callback) when is_function(callback, 0) do
     %__MODULE__{name: text(name), callback: callback}
   end
 
   def cron(%__MODULE__{} = t, expr) do
-    _ = CronExpression.parse!(expr)
-    %{t | expression: expr}
+    t = %{t | expression: if(is_binary(expr), do: String.replace_invalid(expr), else: inspect(expr)), problem: nil}
+    if is_binary(expr), do: t, else: %{t | problem: "Its expression isn't a text"}
   end
+
+  @doc "Why this task can't run: its time can't be read. Otherwise nil."
+  def problem(%__MODULE__{problem: why}) when why != nil, do: why
+
+  def problem(%__MODULE__{expression: expression}) when is_binary(expression) do
+    CronExpression.parse!(expression)
+    nil
+  rescue
+    e in ArgumentError -> Lyn.Dev.Mask.reason(e)
+  end
+
+  def problem(%__MODULE__{}), do: "Its expression isn't a text"
 
   def every_minute(t), do: cron(t, "* * * * *")
   def every_five_minutes(t), do: cron(t, "*/5 * * * *")
@@ -159,27 +172,18 @@ defmodule Lyn.Schedule.Task do
   def every_fifteen_minutes(t), do: cron(t, "*/15 * * * *")
   def every_thirty_minutes(t), do: cron(t, "*/30 * * * *")
   def hourly(t), do: cron(t, "0 * * * *")
-  def hourly_at(t, min) when min in 0..59, do: cron(t, "#{min} * * * *")
+  def hourly_at(t, min), do: cron(t, "#{text(min)} * * * *")
   def daily(t), do: cron(t, "0 0 * * *")
 
-  def daily_at(t, time) do
-    {h, m} = parse_hhmm!(time)
-    cron(t, "#{m} #{h} * * *")
-  end
+  def daily_at(t, time), do: at(t, time, "* * *")
 
   def weekly(t), do: cron(t, "0 0 * * 0")
 
-  def weekly_on(t, dow, time \\ "00:00") when dow in 0..7 do
-    {h, m} = parse_hhmm!(time)
-    cron(t, "#{m} #{h} * * #{rem(dow, 7)}")
-  end
+  def weekly_on(t, dow, time \\ "00:00"), do: at(t, time, "* * #{if(dow == 7, do: 0, else: text(dow))}")
 
   def monthly(t), do: cron(t, "0 0 1 * *")
 
-  def monthly_on(t, dom \\ 1, time \\ "00:00") when dom in 1..31 do
-    {h, m} = parse_hhmm!(time)
-    cron(t, "#{m} #{h} #{dom} * *")
-  end
+  def monthly_on(t, dom \\ 1, time \\ "00:00"), do: at(t, time, "#{text(dom)} * *")
 
   def weekdays(%__MODULE__{expression: expr} = t), do: splice_dow(t, expr, "1-5")
   def weekends(%__MODULE__{expression: expr} = t), do: splice_dow(t, expr, "0,6")
@@ -191,36 +195,33 @@ defmodule Lyn.Schedule.Task do
 
   def due?(%__MODULE__{} = t, at \\ nil) do
     dt = at || DateTime.utc_now()
+    with "" <> why <- problem(t), do: raise(ArgumentError, why)
 
     CronExpression.due?(t.expression, dt) and
       Enum.all?(t.when_conds, fn f -> f.() === true end) and
       not Enum.any?(t.skip_conds, fn f -> f.() === true end)
   end
 
-  def next_run_date(%__MODULE__{expression: expr}, from \\ nil), do: CronExpression.next_run_date(expr, from)
+  @doc "The first minute after `from` (now) in which its time has come, or nil: also when that can't be read."
+  def next_run_date(%__MODULE__{} = t, from \\ nil), do: if(problem(t) == nil, do: CronExpression.next_run_date(t.expression, from))
   def execute(%__MODULE__{callback: cb}), do: cb.()
 
   # (Studio sends a task's name to its page and gets it back)
-  defp text(value), do: value |> to_string() |> String.replace_invalid()
+  defp text(value) when is_binary(value) or is_atom(value) or is_number(value), do: value |> to_string() |> String.replace_invalid()
+  defp text(value), do: inspect(value, limit: 10)
 
   defp splice_dow(t, expr, dow) do
-    parts = String.split(CronExpression.parse!(expr).expression, " ")
-    cron(t, Enum.join(Enum.take(parts, 4) ++ [dow], " "))
+    if problem(t) == nil,
+      do: cron(t, Enum.join(Enum.take(String.split(CronExpression.parse!(expr).expression, ~r/\s+/), 4) ++ [dow], " ")),
+      else: t
   end
 
-  defp parse_hhmm!(time) do
-    case String.split(to_string(time), ":", parts: 2) do
-      [hs, ms] ->
-        with {h, ""} <- Integer.parse(hs),
-             {m, ""} <- Integer.parse(ms),
-             true <- h in 0..23 and m in 0..59 do
-          {h, m}
-        else
-          _ -> raise ArgumentError, "Invalid HH:MM time: #{inspect(time)}"
-        end
-
-      _ ->
-        raise ArgumentError, "Invalid HH:MM time: #{inspect(time)}"
+  defp at(t, time, days) do
+    with [_ | parts] <- Regex.run(~r/\A([0-9]{1,2}):([0-9]{2})\z/, text(time)),
+         [hour, minute] when hour < 24 and minute < 60 <- Enum.map(parts, &String.to_integer/1) do
+      cron(t, "#{minute} #{hour} #{days}")
+    else
+      _ -> %{t | problem: "'#{text(time)}' isn't a time of the day (HH:MM, 00:00 to 23:59)"}
     end
   end
 end
@@ -235,7 +236,8 @@ defmodule Lyn.Schedule do
 
   alias Lyn.Dev.{Activity, Mask}
   alias Lyn.Queue
-  alias Lyn.Schedule.{CronExpression, Task}
+  alias Lyn.Project.RealPath
+  alias Lyn.Schedule.Task
   alias Lyn.State
 
   @ns :schedule
@@ -306,14 +308,8 @@ defmodule Lyn.Schedule do
   @doc "What finds a task again: its place among the registered ones, and its name."
   def id(task, position), do: "#{position}:#{task.name}"
 
-  @doc "Why the scheduler can't run a task: its expression can't be read. Otherwise nil."
-  def problem(%Task{expression: expression}) do
-    CronExpression.parse!(expression)
-    nil
-  rescue
-    e in ArgumentError -> Mask.reason(e)
-    _ -> "Its expression isn't a text"
-  end
+  @doc "Why the scheduler can't run a task: its time can't be read. Otherwise nil."
+  defdelegate problem(task), to: Task
 
   @doc """
   One task now, whatever its time and conditions. It takes the same lock against overlapping as the scheduler; `locked` is
@@ -332,7 +328,7 @@ defmodule Lyn.Schedule do
   defp run(task, key, lock_dir, locked \\ fn _ -> :ok end) do
     case if(task.prevent_overlap, do: lock(task, lock_dir), else: :none) do
       :none ->
-        execute(task, key)
+        task |> execute(key) |> ended(task)
 
       :held ->
         result(task, "skipped_lock", 0.0, nil)
@@ -341,19 +337,30 @@ defmodule Lyn.Schedule do
         result(task, "failed", 0.0, "Not run: its lock can't be made (#{reason})")
 
       lock ->
-        try do
-          _ = locked.(lock)
-          execute(task, key)
-        after
-          release(lock)
-        end
+        run =
+          try do
+            _ = locked.(lock)
+            execute(task, key)
+          after
+            release(lock)
+          end
+
+        # (only now: who sees that it has ended may start it again)
+        ended(run, task)
     end
+  end
+
+  # A folder for each project: another app on this computer may have a task of the same name
+  defp default_lock_dir do
+    root = State.get_global(:project, :root) || File.cwd!()
+    project = (RealPath.of(root) || root) |> Activity.task_key() |> binary_part(0, 16)
+    Path.join(System.tmp_dir!(), "lyn-schedule-locks-#{project}")
   end
 
   # A file that isn't there yet. Its first word says whose it is: a run that took longer than its lock mustn't give back the
   # lock of the next one
   defp lock(task, lock_dir) do
-    dir = lock_dir || State.get_global(@ns, :lock_dir) || Path.join(System.tmp_dir!(), "lyn-schedule-locks")
+    dir = lock_dir || State.get_global(@ns, :lock_dir) || default_lock_dir()
     file = Path.join(dir, Activity.task_key(to_string(task.name)) <> ".lock")
     token = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
     content = "#{token} #{System.pid()} #{DateTime.utc_now() |> DateTime.to_iso8601()} #{task.name}\n"
@@ -426,6 +433,10 @@ defmodule Lyn.Schedule do
         {:failed, why} -> {"failed", why}
       end
 
+    {mark, status, ms, error}
+  end
+
+  defp ended({mark, status, ms, error}, task) do
     Activity.run_ended(mark, {status, ms, error}, for({key, _} <- keyed(), do: Activity.task_key(key)))
     result(task, status, ms, error)
   end

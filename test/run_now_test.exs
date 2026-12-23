@@ -79,6 +79,31 @@ defmodule Lyn.RunNowTest do
   defp until(fun, 0), do: fun.()
   defp until(fun, tries), do: fun.() || (Process.sleep(100) && until(fun, tries - 1))
 
+  test "folders of servers that are gone are removed, and nobody else's" do
+    alias Lyn.Dev.Child
+    gone = Port.open({:spawn_executable, System.find_executable("true")}, [:exit_status])
+    {:os_pid, dead} = Port.info(gone, :os_pid)
+    assert_receive {^gone, {:exit_status, 0}}, 5000
+    {parent, 0} = System.cmd("ps", ["-o", "ppid=", "-p", System.pid()])
+    part = String.duplicate("a", 24)
+    temporary = System.tmp_dir!()
+    [left, running, short, other] = all = for name <- ["lyn-test-kind-#{dead}-#{part}", "lyn-test-kind-#{String.trim(parent)}-#{part}", "lyn-test-kind-#{dead}-a", "lyn-other-kind-#{dead}-#{part}"], do: Path.join(temporary, name)
+    on_exit(fn -> for folder <- all, do: File.rm_rf!(folder) end)
+
+    for folder <- all do
+      File.mkdir!(folder)
+      File.write!(Path.join(folder, "run.json"), "{}")
+    end
+
+    # (as a demo leaves it)
+    File.chmod!(left, 0o500)
+    mine = Child.folder("test-kind")
+    second = Child.folder("test-kind")
+    assert Enum.map([left, running, short, other, mine, second], &File.dir?/1) == [false, true, true, true, true, true]
+    assert Bitwise.band(File.stat!(mine).mode, 0o777) == 0o700
+    for folder <- [mine, second], do: File.rm_rf!(folder)
+  end
+
   test "how a run ends, and what it leaves", %{client: client, dir: dir} do
     assert %{"expression" => "0 3 * * *", "problem" => nil, "nextRun" => next, "running" => false, "lastRun" => nil} = task(client, "works")
     assert is_integer(next)
@@ -109,7 +134,7 @@ defmodule Lyn.RunNowTest do
     # (what a program that ended left goes with the next run that ends)
     assert {"ran", true, nil} == run(client, "works")
     assert Path.wildcard(Path.join(dir, ".lyn-cache/studio/runs/*.run")) == []
-    assert System.tmp_dir!() |> Path.join("lyn-run-now-*") |> Path.wildcard() == []
+    assert System.tmp_dir!() |> Path.join("lyn-run-now-#{System.pid()}-*") |> Path.wildcard() == []
   end
 
   test "the same task twice at once runs once; two different ones both; and one goes on when nobody waits", %{client: client, dir: dir, project: project} do

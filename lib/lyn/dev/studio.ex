@@ -516,7 +516,7 @@ defmodule Lyn.Dev.Studio do
             "timezone" => "UTC",
             "problem" => problem,
             "nextRun" => with(nil <- problem, %DateTime{} = at <- Schedule.Task.next_run_date(task), do: DateTime.to_unix(at), else: (_ -> nil)),
-            "running" => if(known != :unknown, do: run != nil and run.running),
+            "running" => if(known != :unknown, do: (run != nil and run.running) or RunNow.running?(studio.project, Schedule.id(task, i))),
             "lastRun" => run && run.last
           }
         end

@@ -5,6 +5,7 @@ defmodule Lyn.ScheduleTest do
   import ExUnit.CaptureIO
 
   alias Lyn.{Db, Queue, Schedule}
+  alias Lyn.Dev.Activity
   alias Lyn.Schedule.{CronExpression, Task}
 
   setup do
@@ -59,12 +60,74 @@ defmodule Lyn.ScheduleTest do
   test "an expression that can't be read says so" do
     for bad <- ["", "* * * *", "1-x * * * *", "x-1 * * * *", "5-1 * * * *", "60 * * * *", "* 24 * * *", "* * 0 * *", "* * * 13 *", "*/0 * * * *", "a * * * *", "1.5 * * * *", "1- * * * *"] do
       assert_raise ArgumentError, fn -> CronExpression.parse!(bad) end
-      assert_raise ArgumentError, fn -> Task.cron(Task.new("x", fn -> :ok end), bad) end
+      assert %{expression: ^bad} = task = Task.cron(Task.new("x", fn -> :ok end), bad)
+      assert "" <> _ = Task.problem(task)
+      assert Task.next_run_date(task) == nil
       assert "" <> _ = Schedule.problem(with_expression("x", bad)), bad
     end
 
     assert Schedule.problem(Task.new("x", fn -> :ok end)) == nil
     assert Schedule.problem(with_expression("x", :hourly)) == "Its expression isn't a text"
+  end
+
+  test "a time that can't be read keeps the app from nothing: the task never runs and says why" do
+    t = Task.new("x", fn -> :ok end)
+
+    for time <- ["25:99", "24:00", "7:60", "noon", "", "7", "07:3", "07:30:00", "07:30\n", "-1:30", nil, {7, 30}], set <- [&Task.daily_at(t, &1), &Task.weekly_on(t, 1, &1), &Task.monthly_on(t, 1, &1)] do
+      assert Task.problem(set.(time)) =~ "isn't a time of the day (HH:MM, 00:00 to 23:59)", inspect(time)
+      # (what comes after it changes nothing about that)
+      assert Task.problem(Task.weekdays(set.(time))) =~ "isn't a time"
+    end
+
+    for bad <- [Task.hourly_at(t, 75), Task.weekly_on(t, 8), Task.monthly_on(t, 32), Task.monthly_on(t, nil), Task.hourly_at(t, [1]), Task.cron(t, :hourly), Task.cron(t, nil), Task.weekdays(Task.cron(t, "x"))], do: assert("" <> _ = Task.problem(bad))
+
+    # A readable one later is the task's time
+    assert %{expression: "30 7 * * *", problem: nil} = t |> Task.daily_at("noon") |> Task.daily_at("7:30")
+    for {time, cron} <- [{"00:00", "0 0 * * 0"}, {"23:59", "59 23 * * 0"}, {"9:05", "5 9 * * 0"}], do: assert(%{expression: ^cron, problem: nil} = Task.weekly_on(t, 7, time))
+    assert %{expression: "15 * * * *", problem: nil} = Task.hourly_at(t, 15)
+    assert %{expression: "0 0 * * 1-5", problem: nil} = t |> Task.cron("@daily") |> Task.weekdays()
+
+    me = self()
+    task("bad time", fn -> send(me, :bad) end, &Task.daily_at(&1, "25:99"))
+    task("fine", fn -> send(me, :fine) end)
+    assert [{"bad time", "failed", "'25:99' isn't" <> _}, {"fine", "ran", nil}] = statuses(Schedule.run_due())
+    assert_received :fine
+    refute_received :bad
+  end
+
+  test "days: either of two that are given, both with a step" do
+    due = fn expression, day -> CronExpression.due?(expression, DateTime.new!(day, ~T[03:00:00])) end
+    # (2026-12-24 is a Thursday)
+    for {expression, day, want} <- [
+          {"0 3 */2 * *", ~D[2026-12-24], false},
+          {"0 3 */2 * *", ~D[2026-12-25], true},
+          {"0 3 * * */2", ~D[2026-12-24], true},
+          {"0 3 * * */2", ~D[2026-12-23], false},
+          {"0 3 */2 * 4", ~D[2026-12-24], false},
+          {"0 3 */2 * 5", ~D[2026-12-25], true},
+          {"0 3 24 * */2", ~D[2026-12-24], true},
+          {"0 3 23 * */2", ~D[2026-12-23], false},
+          {"0 3 1-31/2 * 4", ~D[2026-12-24], true},
+          {"0 3 24 * 1", ~D[2026-12-24], true},
+          {"0 3 24 * 1", ~D[2026-12-28], true},
+          {"0 3 24 * 1", ~D[2026-12-29], false}
+        ],
+        do: assert({expression, day, want} == {expression, day, due.(expression, day)})
+  end
+
+  test "the next time is the first minute that is due, whatever the expression" do
+    :rand.seed(:exsss, {1, 2, 3})
+    pick = fn list -> Enum.random(list) end
+
+    for _ <- 1..60 do
+      expression = Enum.join([pick.(~w(* 7 */25 0,59 50-55)), pick.(~w(* 0 23 */11 8-10)), pick.(~w(* */2 1 31 28-31 */13)), pick.(~w(* 2 */5 12)), pick.(~w(* 0 7 */2 1-5 6))], " ")
+      cron = CronExpression.parse!(expression)
+      from = DateTime.add(~U[2026-01-01 00:00:30Z], pick.(0..(365 * 24 * 60)), :minute)
+      first = %{DateTime.add(from, 1, :minute) | second: 0}
+      found = first |> Stream.iterate(&DateTime.add(&1, 1, :minute)) |> Stream.take(20 * 24 * 60) |> Enum.find(&CronExpression.due?(cron, &1))
+      next = CronExpression.next_run_date(cron, from)
+      if found, do: assert({expression, from, found} == {expression, from, next}), else: assert(next == nil or DateTime.diff(next, from, :day) >= 19)
+    end
   end
 
   # (an app that makes the task itself)
@@ -144,6 +207,53 @@ defmodule Lyn.ScheduleTest do
       assert_received :ran
       refute_received :ran
       assert File.ls!(dir) == []
+    end
+
+    test "a task of the same name in another project isn't the same one", %{dir: dir} do
+      me = self()
+      folders = fn -> System.tmp_dir!() |> File.ls!() |> Enum.filter(&String.starts_with?(&1, "lyn-schedule-locks-")) end
+      before = folders.()
+
+      task("same", fn ->
+        send(me, {:locks, folders.() -- before})
+        Lyn.State.put_global(:project, :root, Path.join(dir, "other"))
+        if Process.get(:inner) == nil, do: send(me, {:inner, Schedule.run_due() |> statuses()})
+      end, &Task.without_overlapping/1)
+
+      # (its first run starts the second one of "the other project", which starts no third)
+      on_exit(fn -> for folder <- folders.() -- before, do: File.rm_rf!(Path.join(System.tmp_dir!(), folder)) end)
+      Lyn.State.put_global(:project, :root, dir)
+      assert [{"same", "ran", nil}] = statuses(Schedule.run_due())
+      assert_received {:locks, [_]}
+      assert_received {:locks, [_, _]}
+      assert_received {:inner, [{"same", "ran", nil}]}
+      assert_received {:inner, [{"same", "skipped_lock", nil}]}
+    end
+
+    test "the lock is free before the run shows as ended", %{dir: dir} do
+      Activity.for_test(true)
+      Activity.start(Lyn.Project.from_dir(dir))
+      on_exit(fn -> Activity.for_test(false) end)
+      me = self()
+      slow = task("slow", fn -> Process.sleep(20) end, &Task.without_overlapping/1)
+      Schedule.set_lock_dir(Path.join(dir, "locks"))
+      runs = fn -> Activity.runs(Activity.dir(Lyn.Project.from_dir(dir)))[Activity.task_key("slow")] end
+
+      # Whenever it is seen to have ended, it can run again
+      watcher = spawn_link(fn ->
+        see = fn see ->
+          case runs.() do
+            %{running: false} -> send(me, {:locks, Path.wildcard(Path.join(dir, "locks/*.lock"))})
+            _ -> see.(see)
+          end
+        end
+
+        see.(see)
+      end)
+
+      assert %{"status" => "ran"} = Schedule.run_now({"slow", slow})
+      assert_receive {:locks, []}, 5000
+      refute Process.alive?(watcher)
     end
 
     test "without a place for the lock it fails, and says so", %{dir: dir} do

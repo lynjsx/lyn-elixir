@@ -158,6 +158,9 @@ These rules became stricter. An app that relied on the old ones has to change so
 - The server answers 400 to a request with two `Content-Length` or `Transfer-Encoding` headers, as it did for two `Host` headers.
 - `Response.redirect` refuses an address of another site, as `Page.redirect` did: it raises an `ArgumentError`. Where you mean
   one, say so: `Response.redirect("https://checkout.example/pay", external: true)`.
+- `*/2` for the day of the month or the weekday counts: `0 3 */2 * *` ran every day. `Task.cron`, `daily_at` and the others don't raise for a
+  time that can't be read: the task never runs, and is reported as failed.
+- Locks of `without_overlapping` are kept for each project, not for all apps on the computer with a task of that name.
 - `CronExpression.next_run_date` gives `nil` for an expression that no day fits, such as `0 0 30 2 *`. It raised.
 - `Message.header(m, "Bcc", ...)` and the other fields of a message do what `bcc/3` and the like do. Postmark, Mailgun and
   Resend get the whole message now, with its attachments, headers, `cc`, `bcc` and `reply_to`.
