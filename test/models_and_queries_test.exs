@@ -249,6 +249,15 @@ defmodule Lyn.ModelsAndQueriesTest do
     assert Book.query() |> ModelQuery.delete() == 0
   end
 
+  test "emptying the trash deletes only the rows in it" do
+    for name <- ~w(a b c), do: Author.create!(%{"name" => name, "slug" => name})
+    assert Author.where("name", "a") |> ModelQuery.delete() == 1
+    assert Author.only_trashed() |> ModelQuery.or_where("name", "b") |> ModelQuery.or_where("name", "a") |> ModelQuery.force_delete() == 1
+    assert Db.table("authors") |> Query.order_by("id") |> Query.pluck("name") == ~w(b c)
+    assert Author.only_trashed() |> ModelQuery.force_delete() == 0
+    assert Author.where("name", "b") |> ModelQuery.force_delete() == 1
+  end
+
   test "queries of a model" do
     for {n, day} <- [{"Ada", 3}, {"Bo", 1}, {"Cy", 2}], do: Author.create!(%{"name" => n, "slug" => n, "visits" => day}) |> Model.set_attribute("created_at", "2026-01-0#{day}") |> Model.save!()
     names = fn q -> q |> ModelQuery.get() |> Enum.map_join(&Model.get_attribute(&1, :name)) end
