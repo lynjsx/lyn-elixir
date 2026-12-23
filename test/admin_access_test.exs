@@ -192,6 +192,55 @@ defmodule Lyn.AdminAccessTest do
       assert schema_status(root) == 200
     end
 
+    test "nobody, while the database with the accounts can't be read", %{project: project} do
+      file = Path.join(System.tmp_dir!(), "lyn_admin_broken_#{System.unique_integer([:positive])}.sqlite")
+      File.write!(file, "this is no database, as its first bytes say " <> String.duplicate("x", 200))
+      on_exit(fn -> File.rm(file) end)
+      me = self()
+      Lyn.Runtime.ServerRegistry.configure(logger: fn e, context -> send(me, {:logged, context, e}) end)
+
+      for options <- [[allow_loopback_dev: true], []] do
+        t = AppTester.new(project |> App.new() |> App.admin(options))
+        # Somebody signed in before it broke, as its administrator
+        Db.connect("sqlite:#{file}.fine")
+        Schema.create("users", fn u -> u |> Table.id() |> Table.string("email") |> Table.string("password") |> Table.string("role") end, if_not_exists: true)
+        Db.connect("sqlite:" <> file)
+
+        for {method, path, body} <- [{:get, "schema", nil}, {:get, "docs", nil}, {:get, "rbac", nil}, {:post, "invoke", %{"id" => "x"}}, {:post, "login", %{"email" => "root@x.io", "password" => "pw-root"}}, {:post, "dev-login", %{"id" => 1}}] do
+          response = if method == :get, do: AppTester.get(t, "/_lyn/admin/api/" <> path, @admin_headers), else: AppTester.post(t, "/_lyn/admin/api/" <> path, body, @admin_headers)
+          assert {path, 503} == {path, TestResponse.status(response)}
+          assert %{"ok" => false, "error" => "The database can't be reached" <> _ = why} = TestResponse.json(response)
+          refute why =~ "file is not a database"
+          assert_received {:logged, _, %Db.Error{}}
+        end
+
+        page = AppTester.get(t, "/_lyn/admin")
+        assert TestResponse.status(page) == 403
+        assert TestResponse.body(page) =~ "The database can&#039;t be reached"
+        refute TestResponse.body(page) =~ "file is not a database"
+        # The sign-in page itself needs no accounts
+        assert t |> AppTester.get("/_lyn/admin/login") |> TestResponse.status() == 200
+      end
+
+      File.rm("#{file}.fine")
+
+      # What doesn't need the accounts goes on: a password of its own, or the app's choice to ask for none
+      open = project |> App.new() |> App.admin(allow_loopback_dev: true, require_login: false) |> AppTester.new() |> AppTester.get("/_lyn/admin/api/schema", @admin_headers)
+      assert %{"rbacSummary" => %{"permissions" => 0, "roles" => 0, "groups" => 0}} = open |> TestResponse.assert_ok!() |> TestResponse.json()
+      Env.set("LYN_ADMIN_PASSWORD", "long-enough-password")
+      t = AppTester.new(App.admin(App.new(project), []))
+      assert t |> AppTester.get("/_lyn/admin/api/schema", @admin_headers) |> TestResponse.status() == 401
+      signed_in = AppTester.post(t, "/_lyn/admin/api/login", %{"email" => "admin", "password" => "long-enough-password"}, @admin_headers)
+      assert TestResponse.status(signed_in) == 200
+      [cookie | _] = TestResponse.cookies(signed_in)
+      ["lyn_session", id] = cookie |> String.split(";") |> hd() |> String.split("=")
+      t = AppTester.with_cookie(t, "lyn_session", id)
+      assert t |> AppTester.get("/_lyn/admin/api/schema", @admin_headers) |> TestResponse.status() == 200
+      rbac = AppTester.get(t, "/_lyn/admin/api/rbac", @admin_headers)
+      assert TestResponse.status(rbac) == 503
+      assert TestResponse.json(rbac)["error"] =~ "roles and accounts can't be shown"
+    end
+
     test "without a login and a gate, only from the same machine", %{project: project} do
       Db.reset()
       client = project |> App.new() |> App.admin() |> AppTester.new()

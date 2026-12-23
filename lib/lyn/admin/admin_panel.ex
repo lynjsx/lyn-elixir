@@ -7,7 +7,7 @@ defmodule Lyn.Admin.AdminPanel do
   no console without somebody who may come in: a guard, an ability, an authenticator, or `LYN_ADMIN_PASSWORD_HASH`.
   """
 
-  alias Lyn.{Auth, Permissions, Project, State}
+  alias Lyn.{Auth, Db, Permissions, Project, State}
   alias Lyn.Admin.{Access, AccessControl, Discovery, SignIn}
   alias Lyn.Dev.{ErrorPage, Gate, Mask, PortInfo, SharedPages, Studio}
   alias Lyn.Http.{Attributes, JsonBody, Request, Response, SafeJson}
@@ -79,7 +79,33 @@ defmodule Lyn.Admin.AdminPanel do
   defp route(panel, req, "/api/" <> _ = sub), do: answer(fn -> routed(panel, req, sub) end, req)
   defp route(panel, req, sub), do: routed(panel, req, sub)
 
+  @unreachable "The database can't be reached, so Lyn can't check who may use this console. The server's terminal or log has the details."
+  @unreadable "The database can't be reached, so roles and accounts can't be shown. The server's terminal or log has the details."
+
+  # Whether the app has accounts decides whether the console asks for a sign-in. When its database can't say, nobody gets in
   defp routed(panel, req, sub) do
+    api? = String.starts_with?(sub, "/api/")
+
+    case known(fn -> admitted(panel, req, sub, api?) end) do
+      {:ok, action} -> action.()
+      {:unreachable, e} -> unreachable(e, req, if(api?, do: fn -> error(503, @unreachable) end, else: fn -> forbidden(panel, req, @unreachable) end))
+    end
+  end
+
+  # (the console's own questions to the database only: what a panel does with one is the panel's)
+  defp known(fun) do
+    {:ok, fun.()}
+  rescue
+    e in Db.Error -> {:unreachable, e}
+  end
+
+  defp unreachable(e, req, answer) do
+    ServerRegistry.report(e, "#{req.method} #{req.path}: the console's accounts")
+    answer.()
+  end
+
+  # What answers the request, once it is known who asks
+  defp admitted(panel, req, sub, api?) do
     refusal = Access.refusal(panel, req)
 
     cond do
@@ -87,21 +113,23 @@ defmodule Lyn.Admin.AdminPanel do
         {:refused, why} = refusal
         # (a quick sign-in whose cookie is used from elsewhere is over)
         SignIn.current(panel, req)
-        error(403, why)
+        fn -> error(403, why) end
 
       sub == "/login" ->
-        if req.method in ["GET", "HEAD"], do: page(req, 200, fn -> login_page(panel, req) end), else: wrong_method("GET, HEAD")
+        fn -> if req.method in ["GET", "HEAD"], do: page(req, 200, fn -> login_page(panel, req) end), else: wrong_method("GET, HEAD") end
 
       sub in ["/api/login", "/api/logout", "/api/dev-login"] ->
-        admin_call(req, fn -> if req.method == "POST", do: sign_in(sub, panel, req), else: wrong_method("POST") end)
+        response = admin_call(req, fn -> if req.method == "POST", do: sign_in(sub, panel, req), else: wrong_method("POST") end)
+        fn -> response end
 
       true ->
-        enter(panel, req, sub, String.starts_with?(sub, "/api/"))
+        access = Access.check(panel, req)
+        fn -> enter(access, panel, req, sub, api?) end
     end
   end
 
-  defp enter(panel, req, sub, api?) do
-    case Access.check(panel, req) do
+  defp enter(access, panel, req, sub, api?) do
+    case access do
       {:ok, access} ->
         if access.user, do: Auth.act_as(access.user)
 
@@ -119,9 +147,11 @@ defmodule Lyn.Admin.AdminPanel do
         end
 
       {:forbidden, reason} ->
-        if api?, do: error(403, "Forbidden"), else: page(req, 403, fn -> SharedPages.page("admin-forbidden.html", Map.put(values(panel), "__REASON__", Html.escape(reason))) end)
+        if api?, do: error(403, "Forbidden"), else: forbidden(panel, req, reason)
     end
   end
+
+  defp forbidden(panel, req, reason), do: page(req, 403, fn -> SharedPages.page("admin-forbidden.html", Map.put(values(panel), "__REASON__", Html.escape(reason))) end)
 
   defp page(%Request{method: "HEAD"}, status, _render), do: Response.html("", status)
   defp page(_req, status, render), do: Response.html(render.(), status)
@@ -131,9 +161,16 @@ defmodule Lyn.Admin.AdminPanel do
   end
 
   defp login_page(panel, req) do
-    accounts = for account <- SignIn.quick_accounts(panel, req), do: account |> SignIn.shown() |> Map.update!("id", &to_string/1)
+    # (the page itself needs no accounts: signing in says that they can't be read)
+    {accounts, at_localhost?} =
+      case known(fn -> {SignIn.quick_accounts(panel, req), Access.quick_at_localhost?(panel, req)} end) do
+        {:ok, found} -> found
+        {:unreachable, _} -> {[], false}
+      end
+
+    accounts = for account <- accounts, do: account |> SignIn.shown() |> Map.update!("id", &to_string/1)
     login = %{"studioUrl" => studio_url(panel), "devAccounts" => accounts}
-    login = if Access.quick_at_localhost?(panel, req), do: Map.put(login, "openAtLocalhost", true), else: login
+    login = if at_localhost?, do: Map.put(login, "openAtLocalhost", true), else: login
     SharedPages.page("admin-login.html", Map.put(values(panel), "__LOGIN_JSON__", SharedPages.script_json(login)))
   end
 
@@ -194,10 +231,12 @@ defmodule Lyn.Admin.AdminPanel do
 
   defp api(panel, req, "rbac" <> rest = action, access) when rest == "" or binary_part(rest, 0, 1) == "/" do
     if Access.may_use_rbac?(access) do
-      case AccessControl.call(action, req, access, panel.project) do
-        {:ok, data} -> reply(Map.put(data, "ok", true))
-        {:error, status, message} -> error(status, message)
-        {:method, allowed} -> wrong_method(allowed)
+      case known(fn -> AccessControl.call(action, req, access, panel.project) end) do
+        {:ok, {:ok, data}} -> reply(Map.put(data, "ok", true))
+        {:ok, {:error, status, message}} -> error(status, message)
+        {:ok, {:method, allowed}} -> wrong_method(allowed)
+        # (what is refused while saving, such as a full disk, is the developer's to see)
+        {:unreachable, e} -> if req.method == "GET", do: unreachable(e, req, fn -> error(503, @unreadable) end), else: raise(e)
       end
     else
       error(403, "Access Control is for administrators and accounts with the '#{Access.rbac_ability()}' permission.")
@@ -226,7 +265,7 @@ defmodule Lyn.Admin.AdminPanel do
       "studioUrl" => studio_url(panel),
       "mode" => if(Access.explicit?(panel), do: "guarded", else: "dev-loopback"),
       "loggedIn" => access.user != nil,
-      "loginAvailable" => Access.backend(panel) != nil,
+      "loginAvailable" => known(fn -> Access.backend(panel) != nil end) == {:ok, true},
       "user" => SignIn.shown(access.user),
       "framework" => PortInfo.framework(),
       "features" => PortInfo.admin_features(),
