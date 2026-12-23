@@ -237,6 +237,25 @@ defmodule Lyn.StudioLiveTest do
     end
   end
 
+  test "a write that the database refuses is an error with its reason, and nothing of it stays", %{client: client} do
+    studio(client, "overview")
+    Queue.register("fails", fn _, _ -> raise "no paper" end)
+    Queue.dispatch("fails", %{}, max_attempts: 1)
+    Queue.work("default", max_jobs: 1, stop_when_empty: true)
+    role = Lyn.Permissions.create_role("Writers", permissions: ["a"])
+    group = Lyn.Permissions.create_user_group("Desk", role_ids: [role["id"]], member_ids: [1])
+    for table <- ["_lyn_jobs", "lyn_role_permissions", "lyn_user_group_members"], do: Db.exec_raw("CREATE TRIGGER no_#{table} BEFORE INSERT ON #{table} BEGIN SELECT RAISE(ABORT, 'the disk is full: app:S3cr/et@1@host'); END")
+    before = {Queue.failed(), Lyn.Permissions.list_roles(), Lyn.Permissions.list_user_groups()}
+    why = {500, "the disk is full: #{Redact.mask()}@host"}
+    assert why == refused(client, :studio, "queue/retry", %{"id" => hd(Queue.failed())["id"]})
+    assert why == refused(client, :studio, "queue/retry", %{"all" => true})
+    assert why == refused(client, :admin, "rbac/roles", %{"name" => "New", "permissions" => ["a"]})
+    assert why == refused(client, :admin, "rbac/roles", %{"id" => role["id"], "name" => "Changed", "permissions" => ["b"]})
+    assert why == refused(client, :admin, "rbac/groups", %{"id" => group["id"], "name" => "Changed", "memberIds" => ["2"]})
+    assert {Queue.failed(), Lyn.Permissions.list_roles(), Lyn.Permissions.list_user_groups()} == before
+    refute Db.in_transaction?()
+  end
+
   test "looking changes nothing: no table, no file, no folder", %{client: client, dir: dir} do
     Db.statement("CREATE TABLE notes (n INTEGER)")
     before = schema()

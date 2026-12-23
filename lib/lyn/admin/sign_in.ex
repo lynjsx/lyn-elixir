@@ -248,7 +248,7 @@ defmodule Lyn.Admin.SignIn do
 
   def shown(user) do
     %{
-      "id" => user[Auth.id_column()] || user["id"],
+      "id" => Auth.id_of(user),
       "name" => text(user["name"] || user["fullName"] || user["full_name"] || user["email"]),
       "email" => text(user["email"]),
       "role" => text(user["role"])

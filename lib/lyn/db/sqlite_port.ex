@@ -70,7 +70,7 @@ defmodule Lyn.Db.SqlitePort do
     path = Keyword.fetch!(opts, :path)
     wal = if Keyword.get(opts, :wal, false), do: 1, else: 0
     bin = port_binary()
-    # (when its program dies, those who wait are told: see :give_up)
+    # (its program may die: see :give_up)
     Process.flag(:trap_exit, true)
 
     port =
@@ -132,13 +132,8 @@ defmodule Lyn.Db.SqlitePort do
   def handle_info({:EXIT, port, _reason}, %{port: port} = state), do: handle_info(:give_up, state)
 
   # An answer that never came would be taken for the next statement's: the connection ends, and the next use opens another
-  def handle_info(:give_up, state) do
-    for {_ref, _timer, _request, _who, from} <- :queue.to_list(state.waiting) do
-      GenServer.reply(from, {:error, {-1, @gone}})
-    end
-
-    {:stop, :normal, state}
-  end
+  # (those who wait learn it by that: see call/2)
+  def handle_info(:give_up, state), do: {:stop, :normal, state}
 
   def handle_info(_message, state), do: {:noreply, state}
 
@@ -236,8 +231,8 @@ defmodule Lyn.Db.SqlitePort do
       {^port, {:data, resp}} ->
         decode.(resp)
 
+      # (its {:EXIT, port, _} comes next)
       {^port, {:exit_status, status}} ->
-        send(self(), :give_up)
         {:error, {status, "SQLite port exited unexpectedly with status #{status}"}}
 
       {:EXIT, ^port, _reason} ->

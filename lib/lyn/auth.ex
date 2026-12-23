@@ -48,6 +48,16 @@ defmodule Lyn.Auth do
 
   def table_name, do: State.get_global(@ns, :table, "users")
   def id_column, do: State.get_global(@ns, :id_column, "id")
+
+  @doc """
+  The id of an account. One that has the configured id column has no other id, not even when that is empty and the table also
+  has a column `id`: that may be the id of someone else here.
+  """
+  def id_of(user) when is_map(user) do
+    column = id_column()
+    if is_map_key(user, column), do: user[column], else: user["id"] || user["sub"]
+  end
+
   def password_column, do: State.get_global(@ns, :password_column, "password")
   def login_redirect, do: State.get_global(@ns, :login_redirect, "/login")
 
@@ -164,7 +174,7 @@ defmodule Lyn.Auth do
 
   def login(user) when is_map(user) do
     clean = strip_password(user)
-    uid = Map.get(clean, id_column()) || Map.get(clean, "id")
+    uid = id_of(clean)
     Session.regenerate()
     Session.put("_lyn_auth_id", uid)
     State.pput(:lyn_auth_user, clean)
@@ -266,7 +276,7 @@ defmodule Lyn.Auth do
 
   def id do
     case user() do
-      %{} = u -> Map.get(u, id_column()) || Map.get(u, "id") || Map.get(u, "sub")
+      %{} = u -> id_of(u)
       _ -> nil
     end
   end
@@ -641,7 +651,7 @@ defmodule Lyn.Auth do
   """
   def account(user) do
     user = strip_password(user)
-    id = user[id_column()] || user["id"]
+    id = id_of(user)
     if id != nil, do: Map.put(user, "id", id)
   end
 

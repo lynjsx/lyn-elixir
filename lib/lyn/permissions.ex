@@ -268,7 +268,7 @@ defmodule Lyn.Permissions do
   end
 
   defp resolve_for_user(user) when is_map(user) do
-    uid = Map.get(user, Auth.id_column()) || Map.get(user, "id") || Map.get(user, "sub")
+    uid = Auth.id_of(user)
     role_slug = Map.get(user, "role") || ""
     # (and the permissions the user carries: a token may have fewer than the same user's other one)
     cache_key = {uid, role_slug, Map.get(user, "permissions")}
@@ -615,7 +615,7 @@ defmodule Lyn.Permissions do
   """
   def inspect_user(user) when is_map(user) do
     user = Auth.strip_password(user)
-    uid = to_string(Map.get(user, Auth.id_column()) || Map.get(user, "id") || "")
+    uid = to_string(Auth.id_of(user))
     column = user |> Map.get("role") |> role_text()
     groups = Enum.filter(list_user_groups(), &(uid != "" and uid in &1["memberIds"]))
     roles = list_roles()
