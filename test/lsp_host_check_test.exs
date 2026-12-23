@@ -207,7 +207,9 @@ defmodule Lyn.LspHostCheckTest do
     assert said =~ "the Elixir compiler took longer than 30s"
     assert_received {:stopped, task, compiling}
     assert_receive {:DOWN, _, _, ^task, :killed}, 10_000
-    assert_receive {:DOWN, _, _, ^compiling, :killed}, 10_000
+    # (Now and then it finds the tables of the stopped check gone before it is stopped itself: an end, too)
+    assert_receive {:DOWN, _, _, ^compiling, reason}, 10_000
+    assert reason == :killed or match?({:error, :badarg, _stack, _}, reason)
 
     HostCheck.changed(checker, "file://" <> page, String.replace(@page, "greet(name)", "greet(nosuchvar)"), [])
     HostCheck.flush(checker)
