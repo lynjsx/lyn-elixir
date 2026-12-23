@@ -12,17 +12,9 @@ defmodule Lyn.Http.LocalVisitor do
   set to send `X-Forwarded-For`, such as nginx with only `proxy_pass`.
   """
 
-  # How the names of the headers end in which proxies pass on the visitor's address (X-Forwarded-For,
-  # X-Original-Forwarded-For), in the order in which they are looked at
-  @address_headers [
-    "forwarded-for",
-    "x-real-ip",
-    "cf-connecting-ip",
-    "true-client-ip",
-    "x-client-ip",
-    "x-cluster-client-ip",
-    "fly-client-ip"
-  ]
+  # How the names of the headers end in which proxies pass on the visitor's address (X-Forwarded-For, X-Real-IP,
+  # CF-Connecting-IP, True-Client-IP, X-Original-Forwarded-For), in the order in which they are looked at
+  @address_headers ["forwarded-for", "real-ip", "connecting-ip", "client-ip"]
 
   @doc """
   `peer` is the address that connected (`request.raw_peer`), never one from a header; `headers` is a map or a list of
@@ -106,7 +98,9 @@ defmodule Lyn.Http.LocalVisitor do
   # A header's name with every character other than letters and digits read as `-`, in lower case
   defp header_name(name), do: for(<<c <- String.downcase(name)>>, into: "", do: if(c in ?a..?z or c in ?0..?9, do: <<c>>, else: "-"))
 
-  defp remote_value?("forwarded", value, host), do: value |> forwarded("for") |> remote_hop?() or value |> forwarded("host") |> other_host?(host)
+  defp remote_value?("forwarded", value, host),
+    do: not pairs?(value) or value |> forwarded("for") |> remote_hop?() or value |> forwarded("host") |> other_host?(host)
+
   defp remote_value?("x-forwarded-host", value, host), do: value |> String.split(",") |> other_host?(host)
 
   defp remote_value?(_address_header, value, _host), do: value |> String.split(",") |> remote_hop?()
@@ -132,6 +126,10 @@ defmodule Lyn.Http.LocalVisitor do
       hop != "" and not loopback?(address)
     end)
   end
+
+  # Whether a Forwarded header reads as name=value pairs from end to end. The visitor sends the first part of it, and a proxy
+  # adds the rest: what doesn't read (`proto=https for=203.0.113.9`) could hide that
+  defp pairs?(value), do: Regex.match?(~r/\A(?:[\s;,]*[\w!#$%&'*+.^`|~-]+\s*=\s*(?:"[^"]*"|[^\s";,]*)\s*(?=[;,]|\z))*[\s;,]*\z/, value)
 
   # The for= or host= values of a Forwarded header (RFC 7239), each up to the next separator: what follows an address
   # (`for=127.0.0.1 for=203.0.113.9`, `for="127.0.0.1"x`) belongs to it, and makes it unreadable

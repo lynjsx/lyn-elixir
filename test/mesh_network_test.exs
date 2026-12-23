@@ -70,7 +70,7 @@ defmodule Lyn.MeshNetworkTest do
 
   test "a redirect isn't followed to another address" do
     target = serve(fn _ -> Response.text("secret") end)
-    port = serve(fn _ -> Response.redirect("http://127.0.0.1:#{target}/") end)
+    port = serve(fn _ -> Response.redirect("http://127.0.0.1:#{target}/", external: true) end)
     mine = "http://127.0.0.1:#{port}"
     assert {:ok, %{status: 302}} = Outbound.request(:get, mine, allow_hosts: [mine])
   end

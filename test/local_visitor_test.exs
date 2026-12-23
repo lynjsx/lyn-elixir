@@ -37,6 +37,10 @@ defmodule Lyn.LocalVisitorTest do
     {"an address after the quotes", %{"host" => "localhost", "forwarded" => "for=\"127.0.0.1\"203.0.113.9"}},
     {"an address after empty quotes", %{"host" => "localhost", "forwarded" => "proto=http;for=\"\" 203.0.113.9"}},
     {"a separator in quotes", %{"host" => "localhost", "forwarded" => "for=\",\""}},
+    {"an address after a space", %{"host" => "localhost", "forwarded" => "proto=https for=203.0.113.9"}},
+    {"text without a name", %{"host" => "localhost", "forwarded" => "for=127.0.0.1, 203.0.113.9"}},
+    {"a proxy's own name for it", %{"host" => "localhost", "x-original-real-ip" => "203.0.113.9"}},
+    {"a cloud's name for it", %{"host" => "localhost", "x-edge-connecting-ip" => "203.0.113.9"}},
     {"a quote that doesn't end", %{"host" => "localhost", "forwarded" => "for=\"127.0.0.1"}},
     {"a quote left open before it", %{"host" => "localhost", "forwarded" => "by=\"x, For=203.0.113.9"}},
     {"Forwarded that hides the address", %{"host" => "localhost", "forwarded" => "for=_hidden"}},
@@ -67,7 +71,7 @@ defmodule Lyn.LocalVisitorTest do
     {"a proxy with other headers", %{"host" => "localhost", "forwarded" => "for=\"[::1]:4711\";proto=http;host=localhost:8080", "x-real-ip" => "::1"}},
     {"a proxy that writes spaces", %{"host" => "localhost", "forwarded" => "for = \"127.0.0.1\" ; proto=http , For=127.0.0.1 ;by=\"203.0.113.1\""}},
     {"another proxy's header with 127.0.0.1", %{"host" => "localhost", "x-original-forwarded-for" => "127.0.0.1"}},
-    {"a name that only looks alike", %{"host" => "localhost", "x-forwarded-for-count" => "2", "xx-real-ip" => "no address", "x-not-forwarded" => "for=203.0.113.9"}},
+    {"a name that only looks alike", %{"host" => "localhost", "x-forwarded-for-count" => "2", "x-realip" => "no address", "x-not-forwarded" => "for=203.0.113.9"}},
     {"an empty header", %{"host" => "localhost", "x-forwarded-for" => "", "x-forwarded-host" => " "}}
   ]
 

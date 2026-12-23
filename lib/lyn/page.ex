@@ -4,6 +4,8 @@ defmodule Lyn.Routing.Redirect do
   Enforces CR/LF/NUL rejection (H-08) and same-origin host checks (H-09) unless `external: true`.
   """
 
+  alias Lyn.Http.LocalVisitor
+
   defexception [:message, :url, :status, :external]
 
   @impl true
@@ -12,7 +14,7 @@ defmodule Lyn.Routing.Redirect do
     status = Keyword.get(opts, :status, 302)
     external = !!Keyword.get(opts, :external, false)
 
-    if Regex.match?(~r/[\x00-\x1F\x7F]/, url) do
+    if control?(url) do
       raise ArgumentError, "Redirect URL contains forbidden control characters"
     end
 
@@ -20,36 +22,38 @@ defmodule Lyn.Routing.Redirect do
   end
 
   @doc """
-  Extracts the target host of a redirect URL for H-09 open-redirect validation.
+  Extracts the target host of a redirect URL for H-09 open-redirect validation, as a browser reads it.
   - Returns `nil` for safe relative URLs (`/login`, `?tab=1`, `about`).
-  - Returns `""` for scheme-without-host URLs (`javascript:alert(1)`, `mailto:x`).
+  - Returns `""` for scheme-without-host URLs (`javascript:alert(1)`, `mailto:x`, `http:/evil.test`), and for those with a space
+    or a control character in front, or a control character anywhere: browsers leave those out, so `/\\t/evil.test` is
+    `//evil.test`.
   - Returns lowercased host for `https://evil.test`, `//evil.test`, `/\\evil.test`, `\\\\evil.test`.
   """
   def target_host(url) when is_binary(url) do
-    trimmed = String.trim_leading(url, " \t")
-    normalized = String.replace(trimmed, "\\", "/")
+    normalized = String.replace(url, "\\", "/")
 
     cond do
-      String.starts_with?(normalized, "//") ->
-        case URI.parse("http:" <> normalized) do
-          %URI{host: h} when is_binary(h) and h != "" -> strip_brackets(String.downcase(h))
-          _ -> ""
-        end
-
-      Regex.match?(~r/^[A-Za-z][A-Za-z0-9+.\-]*:/, normalized) ->
-        case URI.parse(normalized) do
-          %URI{host: h} when is_binary(h) and h != "" -> strip_brackets(String.downcase(h))
-          _ -> ""
-        end
-
-      true ->
-        nil
+      String.starts_with?(url, " ") or control?(url) -> ""
+      String.starts_with?(normalized, "//") -> host_of("http:" <> normalized)
+      Regex.match?(~r/\A[A-Za-z][A-Za-z0-9+.\-]*:/, normalized) -> host_of(normalized)
+      true -> nil
     end
   end
 
-  def refuse_other_site!(%__MODULE__{external: true}), do: :ok
+  defp control?(url), do: Regex.match?(~r/[\x00-\x1F\x7F]/, url)
 
-  def refuse_other_site!(%__MODULE__{url: url}, host_header \\ nil) do
+  defp host_of(url) do
+    case URI.new(url) do
+      {:ok, %URI{host: host}} when is_binary(host) -> host |> String.downcase() |> strip_brackets()
+      _ -> ""
+    end
+  end
+
+  @doc "Raises when a redirect leads to another site than `host_header`, or can't be read, unless it says that this is meant."
+  def refuse_other_site!(redirect, host_header \\ nil)
+  def refuse_other_site!(%__MODULE__{external: true}, _), do: :ok
+
+  def refuse_other_site!(%__MODULE__{url: url}, host_header) do
     case target_host(url) do
       nil ->
         :ok
@@ -58,20 +62,9 @@ defmodule Lyn.Routing.Redirect do
         raise ArgumentError, "Refused unsafe redirect URL: #{inspect(url)}"
 
       target ->
-        current =
-          case host_header do
-            h when is_binary(h) and h != "" ->
-              h |> String.split(":") |> hd() |> strip_brackets() |> String.downcase()
-
-            _ ->
-              nil
-          end
-
-        if current != nil and target == current do
-          :ok
-        else
-          raise ArgumentError, "Refused cross-site redirect to #{inspect(url)} (pass external: true to allow)"
-        end
+        if is_binary(host_header) and target == LocalVisitor.host_name(host_header),
+          do: :ok,
+          else: raise(ArgumentError, "Refused cross-site redirect to #{inspect(url)} (pass external: true to allow)")
     end
   end
 

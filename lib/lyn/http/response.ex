@@ -5,6 +5,10 @@ defmodule Lyn.Http.Response do
   Supports standard buffered bodies AND native BEAM SSE streaming (`stream_fn`).
   """
 
+  alias Lyn.Http.Request
+  alias Lyn.Routing.Redirect
+  alias Lyn.State
+
   defstruct status: 200,
             headers: %{},
             cookies: [],
@@ -54,10 +58,22 @@ defmodule Lyn.Http.Response do
     new(status, merged, body)
   end
 
-  def redirect(url, status \\ 302, headers \\ %{}) do
-    validate_header_val!("Location", url)
-    merged = Map.put(headers, "Location", url)
-    new(status, merged, "")
+  @doc """
+  Sends the visitor to another address of this site. One of another site raises an `ArgumentError`, as `Lyn.Page.redirect/2`
+  does, unless `external: true` says that this is meant: an address that came with the request (`?next=...`) could lead
+  anywhere.
+
+      Response.redirect("/thanks", 303)
+      Response.redirect("https://checkout.example/pay", external: true)
+  """
+  def redirect(url, status \\ 302, headers \\ %{}, options \\ [])
+  def redirect(url, options, _, _) when is_list(options), do: redirect(url, Keyword.get(options, :status, 302), Keyword.get(options, :headers, %{}), options)
+
+  def redirect(url, status, headers, options) do
+    redirect = Redirect.exception(url: url, status: status, external: options[:external] == true)
+    request = State.pget(:lyn_req_current)
+    Redirect.refuse_other_site!(redirect, request && Request.header(request, "host"))
+    new(status, Map.put(headers, "Location", redirect.url), "")
   end
 
   def sse(stream_or_body, headers \\ %{}) do

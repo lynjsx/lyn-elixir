@@ -129,7 +129,7 @@ defmodule Lyn.Routing.Pages do
         r in Redirect ->
           _ = Page.finish()
           Redirect.refuse_other_site!(r, Request.header(req, "host"))
-          Response.redirect(r.url, r.status)
+          Response.redirect(r.url, r.status, %{}, external: true)
 
         _ in NotFound ->
           _ = Page.finish()
@@ -150,7 +150,7 @@ defmodule Lyn.Routing.Pages do
     cond do
       Request.expects_json?(req) -> Response.json(%{"error" => e.message}, e.status)
       e.status == 404 -> not_found(pages, routes, req, is_404?)
-      e.status == 401 and canonical_path(Request.path_of(Auth.login_redirect())) != req.path -> Response.redirect(Auth.login_redirect(), 302)
+      e.status == 401 and canonical_path(Request.path_of(Auth.login_redirect())) != req.path -> Response.redirect(Auth.login_redirect(), external: true)
       true -> Response.text(e.message, e.status)
     end
   end

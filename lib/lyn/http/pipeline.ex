@@ -213,7 +213,7 @@ defmodule Lyn.Http.Attributes do
 
       {:unauthenticated, redirect_url} ->
         if is_page and not Request.expects_json?(req) do
-          Response.redirect(redirect_url || Auth.login_redirect(), 302)
+          Response.redirect(redirect_url || Auth.login_redirect(), external: true)
         else
           Response.json(%{"error" => "Unauthenticated"}, 401)
         end
