@@ -52,10 +52,10 @@ defmodule Lyn.Dev.Mask do
 
   @doc """
   The text without the values of secret settings, the user and password of an address (also of one that can't be parsed, or
-  has no scheme), and the values of `password=` and the like.
+  has no scheme), the values of secret names in a query (`?token=`), and those of `password=` and the like.
   """
   def secrets(text) when is_binary(text) do
-    text = text |> String.replace_invalid() |> Redact.forget(known()) |> addresses()
+    text = text |> String.replace_invalid() |> Redact.forget(known()) |> addresses() |> Redact.queries()
 
     Regex.replace(
       ~r/\b(password|passwd|pwd)("?\s*=>?\s*|"?\s*[,:]\s*(?="))("[^"]*"?|'[^']*'?|[^\s;,&)}\]]+)/i,

@@ -175,6 +175,7 @@ These rules became stricter. An app that relied on the old ones has to change so
   attempt moves to the failed jobs instead of stopping the next worker as well.
 - The server answers 400 to a request with two `Content-Length` or `Transfer-Encoding` headers, as it did for two `Host` headers, and
   to one with both, with another encoding than `chunked`, or with a length that isn't digits only (`+20`).
+- An OAuth profile without an id is refused with an error. `user.id` was `""` then, so all such visitors were one user.
 - A `HEAD` request gets no body, whatever the handler gives. A header set by hand that holds a line break is an error with status 500.
 - `Response.redirect` refuses an address of another site, as `Page.redirect` did: it raises an `ArgumentError`. Where you mean
   one, say so: `Response.redirect("https://checkout.example/pay", external: true)`.

@@ -16,6 +16,8 @@ defmodule Lyn.Dev.Redact do
   @headers ~w(cookie set-cookie authorization x-csrf-token x-api-key proxy-authorization)
   # Parts of names, compared without capitals, `_` and `-`
   @names ~w(password passwd pwd passphrase secret token apikey privatekey credential authorization creditcard cardnumber cvv)
+  # A `=` in an address that is written in another one
+  @encoded_sign ~r/%(?:25)*3d/i
   @max_depth 6
   @max_entries 100
   @max_text 1024
@@ -79,7 +81,7 @@ defmodule Lyn.Dev.Redact do
 
   defp value(text, secrets, _) when is_binary(text) do
     if String.valid?(text) do
-      text = text |> forget(secrets) |> Mask.urls()
+      text = text |> forget(secrets) |> Mask.urls() |> queries()
       if byte_size(text) > @max_text, do: cut(text, @max_text) <> "…", else: text
     else
       size(text)
@@ -114,6 +116,7 @@ defmodule Lyn.Dev.Redact do
     |> forget(secrets)
     # redis://app:secret@host, in a message, a page or a header
     |> Mask.urls()
+    |> queries()
     # "password": "abc, the end may be missing
     |> mask_named(~r/("((?:[^"\\]|\\.)*+)"\s*:\s*)(?:"(?:[^"\\]|\\.)*+"?|[^\s,}\]"\[{]+)/s)
     |> mask_open_list()
@@ -122,6 +125,42 @@ defmodule Lyn.Dev.Redact do
     |> mask_named(~r/(\bname="([^"]*)"[^<>]*?\s(?:value|content)=")[^"]+/)
     |> String.replace(~r/\$(?:2[abxy]|argon2id?|lyn-pbkdf2-sha256)\$[^\s"'<>&]+|\beyJ[\w-]+\.[\w-]+(?:\.[\w-]*)?/, @mask)
   end
+
+  @doc """
+  Addresses without the values of secret names in their query: `/reset?token=`. In an address in it too, however it is
+  encoded: `/login?next=%2Freset%3Ftoken%3Dabc`.
+  """
+  def queries(text) do
+    if :binary.match(text, ["=", "%"]) == :nomatch do
+      text
+    else
+      text =
+        Regex.replace(~r/([?&;])([^=&;?#\s"'<>]+)=([^&;#\s"'<>]+)/, text, fn whole, before, name, value ->
+          if value != @mask and (name |> decoded() |> sensitive?() or holds_secret?(value)), do: "#{before}#{name}=#{@mask}", else: whole
+        end)
+
+      # (a value of a form can be such an address itself)
+      if Regex.match?(@encoded_sign, text),
+        do: ~r/[\s"'<>=&;]+/ |> Regex.split(text, include_captures: true) |> Enum.map_join(&if(Regex.match?(@encoded_sign, &1) and holds_secret?(&1), do: @mask, else: &1)),
+        else: text
+    end
+  end
+
+  # Whether a value is an address with a secret in its query. More than four times encoded, nobody knows what it says
+  defp holds_secret?(value, left \\ 4)
+  defp holds_secret?(_, 0), do: true
+
+  defp holds_secret?(value, left) do
+    names = Regex.scan(~r/[?&;]([^=&;?#\s]+)=[^&;#\s]/, value, capture: :all_but_first)
+
+    Enum.any?(names, fn [name] -> name |> unescaped() |> sensitive?() end) or
+      case unescaped(value) do
+        ^value -> false
+        plain -> holds_secret?(plain, left - 1)
+      end
+  end
+
+  defp unescaped(text), do: Regex.replace(~r/%([0-9a-f]{2})/i, text, fn _, hex -> Base.decode16!(hex, case: :mixed) end)
 
   defp mask_named(text, pattern) do
     Regex.replace(pattern, text, fn whole, before, name -> if name |> decoded() |> sensitive?(), do: before <> @mask, else: whole end)

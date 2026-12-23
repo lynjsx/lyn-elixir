@@ -6,7 +6,7 @@ defmodule Lyn.MaskTest do
   use ExUnit.Case, async: false
 
   alias Lyn.Config.Env
-  alias Lyn.Dev.Mask
+  alias Lyn.Dev.{Mask, Redact}
   alias Lyn.Live
   alias Lyn.Mail.Mailer
   alias Lyn.Test.DevApp
@@ -102,6 +102,33 @@ defmodule Lyn.MaskTest do
         do: assert({text, want} == {text, Mask.urls(text)})
   end
 
+  test "the secrets in an address's query, and in that of an address in it, however it is encoded" do
+    assert Redact.queries("/a?page=1#token=x") == "/a?page=1#token=x"
+    assert Redact.queries("/a?api_key=1&x=1&reset%5Ftoken=2") == "/a?api_key=#{@m}&x=1&reset%5Ftoken=#{@m}"
+    assert Redact.queries("/a?token=&b") == "/a?token=&b"
+
+    for next <- ["/x?token=abc", "%2Fx%3Ftoken%3Dabc", "%252Fx%253Fa%253D1%2526token%253Dabc", "/x?a=1%26token=abc", "%2525252525252Fx"] do
+      for mask <- [&Redact.queries/1, &Mask.secrets/1, &Redact.text(&1, []), &Redact.value(&1, [])] do
+        assert {next, mask.("/login?next=#{next}&b=2")} == {next, "/login?next=#{@m}&b=2"}
+      end
+    end
+
+    for next <- ["/x?page=2", "%2Fx%3Fpage%3D2", "100%25", "a%", "%2Ftoken%3Dabc", "/x?token=", "%ff%3D"] do
+      assert Redact.queries("/login?next=#{next}&b=2") == "/login?next=#{next}&b=2"
+      assert Mask.message("no page at /login?next=#{next}&b=2") == "no page at /login?next=#{next}&b=2"
+    end
+
+    # A field of a form, a header, a message
+    assert Redact.value(%{"next" => "/reset?token=abc", "back" => "%2Freset%3Ftoken%3Dabc", "page" => "a%3Db"}) == %{"next" => "/reset?token=#{@m}", "back" => @m, "page" => "a%3Db"}
+    assert Redact.headers(%{"Referer" => "http://x.example/login?next=%2Freset%3Ftoken%3Dabc"}, []) == %{"Referer" => "http://x.example/login?next=#{@m}"}
+    assert Mask.reason(%RuntimeError{message: "GET /reset?token=abc: 404, from \"/in?next=%2Freset%3Ftoken%3Dabc\""}) == "GET /reset?token=#{@m} 404, from \"/in?next=#{@m}\""
+  end
+
+  test "two addresses with passwords in one word" do
+    assert Mask.message("tried a:pw1@one,redis://c:pw2@two") == "tried #{@m}@two"
+    assert Mask.message("hosts=redis://c:pw1@one,d:pw2@two!") == "hosts=redis://#{@m}@two!"
+  end
+
   test "why something failed" do
     assert Mask.reason("no such table") == "no such table"
     assert Mask.reason("") == ~s("")
@@ -132,7 +159,7 @@ defmodule Lyn.MaskTest do
     # The password stands where the message is cut
     refute Mask.message(String.duplicate("x", 990) <> " redis://app:S3cr/et@1@host") =~ "S3"
 
-    for part <- ["a:", "@", "a:b@", "password=", "://", "\"x\":\"", " ", <<255>>] do
+    for part <- ["a:", "@", "a:b@", "password=", "://", "%3d", "?a=%3d", "&", "%25", "\"x\":\"", " ", <<255>>] do
       {micro, _} = :timer.tc(fn -> Mask.message(String.duplicate(part, div(8_000_000, byte_size(part)))) end)
       assert {part, true} == {part, micro < 5_000_000}
     end
