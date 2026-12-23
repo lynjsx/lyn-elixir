@@ -75,7 +75,11 @@ defmodule Lyn.Admin.AdminPanel do
     panel |> route(req, String.replace_prefix(req.path, panel.prefix, "")) |> with_security_headers()
   end
 
-  defp route(panel, req, sub) do
+  # (whether somebody must sign in is asked of the database too, so a call may fail before it is known who calls)
+  defp route(panel, req, "/api/" <> _ = sub), do: answer(fn -> routed(panel, req, sub) end, req)
+  defp route(panel, req, sub), do: routed(panel, req, sub)
+
+  defp routed(panel, req, sub) do
     refusal = Access.refusal(panel, req)
 
     cond do
@@ -153,7 +157,7 @@ defmodule Lyn.Admin.AdminPanel do
       Request.header(req, @header) != "1" -> error(403, "Missing X-Lyn-Admin header")
       not Gate.from_own_page?(req) -> error(403, "Cross-site requests to Lyn Admin are not allowed")
       Gate.other_origin?(req) -> error(403, "Cross-origin requests to Lyn Admin are not allowed")
-      true -> answer(action, req)
+      true -> action.()
     end
   end
 

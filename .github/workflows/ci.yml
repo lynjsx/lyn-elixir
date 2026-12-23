@@ -55,7 +55,7 @@ jobs:
       - name: Compile the C program, warnings are errors
         run: cc -O2 -Wall -Wextra -Werror -o /dev/null c_src/lyn_sqlite_port.c -lsqlite3
       - name: Test
-        run: mix test test/remote_demo_test.exs test/studio_contract_test.exs test/shared_pages_test.exs
+        run: mix test test/remote_demo_test.exs test/run_now_test.exs test/activity_test.exs test/studio_contract_test.exs test/shared_pages_test.exs
 
   browser-runtime:
     runs-on: ubuntu-latest

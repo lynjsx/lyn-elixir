@@ -320,14 +320,11 @@ defmodule Lyn.Db.SqlitePort do
 
   @doc "The path of `priv/lyn_sqlite_port`, or nil where it wasn't built (there was no C compiler)."
   def program do
-    candidates = [
-      Path.join([System.get_env("LYN_PACKAGE_ROOT") || "", "priv", "lyn_sqlite_port"]),
-      Path.join([:code.priv_dir(:lyn) |> to_string(), "lyn_sqlite_port"]),
-      Path.expand("../../priv/lyn_sqlite_port", __DIR__),
-      Path.expand("../../../priv/lyn_sqlite_port", __DIR__)
-    ]
+    # (never one that happens to be in the current folder)
+    named = with root when root not in [nil, ""] <- System.get_env("LYN_PACKAGE_ROOT"), do: [Path.join(root, "priv")], else: (_ -> [])
+    folders = named ++ [:code.priv_dir(:lyn) |> to_string(), Path.expand("../../priv", __DIR__), Path.expand("../../../priv", __DIR__)]
 
-    Enum.find(candidates, &File.regular?/1)
+    folders |> Enum.map(&(&1 |> Path.join("lyn_sqlite_port") |> Path.expand())) |> Enum.find(&File.regular?/1)
   end
 
   defp port_binary do

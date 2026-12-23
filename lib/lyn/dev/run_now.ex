@@ -25,27 +25,33 @@ defmodule Lyn.Dev.RunNow do
   text | nil}`.
   """
   def run(%Project{} = project, id, wait \\ @wait) do
-    me = self()
+    # (an alias, so that an answer that comes later than this waits doesn't stay in the mailbox of a request's process)
+    asker = Process.alias()
     # (not linked: the visitor may go away)
-    {runner, monitor} = spawn_monitor(fn -> runner(project, id, me) end)
+    {runner, monitor} = spawn_monitor(fn -> runner(project, id, asker) end)
 
-    receive do
-      {^runner, result} ->
-        Process.demonitor(monitor, [:flush])
-        result
-
-      {:DOWN, ^monitor, :process, ^runner, why} ->
-        result(:failed, nil, Mask.reason(:exit, why))
+    try do
+      receive do
+        {^asker, result} -> result
+        {:DOWN, ^monitor, :process, ^runner, why} -> result(:failed, nil, Mask.reason(:exit, why))
+      after
+        wait -> :waited
+      end
     after
-      wait ->
-        Process.demonitor(monitor, [:flush])
-
+      Process.unalias(asker)
+      Process.demonitor(monitor, [:flush])
+    end
+    |> case do
+      :waited ->
         # (it may have answered just now)
         receive do
-          {^runner, result} -> result
+          {^asker, result} -> result
         after
           0 -> result(:running, nil, nil)
         end
+
+      result ->
+        result
     end
   end
 
@@ -75,7 +81,7 @@ defmodule Lyn.Dev.RunNow do
           end
       end
 
-    send(asker, {self(), answer})
+    send(asker, {asker, answer})
   end
 
   # A new folder that only this user can read

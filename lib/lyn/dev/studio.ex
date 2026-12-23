@@ -228,14 +228,9 @@ defmodule Lyn.Dev.Studio do
   # The connection that is asked for comes before everything else that may be wrong
   defp on_connection(action, studio, req) do
     asked =
-      if @actions[action] == :mutation do
-        req |> JsonBody.of() |> JsonBody.only_text("connection")
-      else
-        case req.query["connection"] do
-          name when is_binary(name) or name == nil -> name || ""
-          _ -> raise JsonBody.Error, message: "\"connection\" must be text"
-        end
-      end
+      if @actions[action] == :mutation,
+        do: req |> JsonBody.of() |> JsonBody.only_text("connection"),
+        else: req.query["connection"] || ""
 
     cond do
       asked in ["", @default] -> api(action, studio, req, @default)

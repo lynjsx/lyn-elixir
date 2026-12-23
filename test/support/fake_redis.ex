@@ -112,12 +112,15 @@ defmodule Lyn.Test.FakeRedis do
     {["0", d |> Map.keys() |> Enum.filter(&String.starts_with?(&1, prefix))], d}
   end
 
+  defp run("ZRANGEBYSCORE", [k, score, score], d), do: {for({id, text} <- value(d, k) || [], to_string(id) == score, do: text), d}
+
   defp run("EVAL", [script, n | rest], d) do
     {keys, args} = Enum.split(rest, String.to_integer(n))
 
     cond do
       script =~ "INCR" and script =~ "ZADD" -> publish(keys, args, d)
       script =~ "ZRANGEBYSCORE" -> since(keys, args, d)
+      script =~ "ZREVRANGE" -> newest(keys, args, d)
       script =~ "INCR" -> count(keys, args, d)
       script =~ "DEL" -> if(value(d, hd(keys)) == hd(args), do: {1, Map.delete(d, hd(keys))}, else: {0, d})
     end
@@ -139,6 +142,11 @@ defmodule Lyn.Test.FakeRedis do
       end
 
     {[value(d, seq) || "0" | found], d}
+  end
+
+  # (Redis writes a score as it likes: `17` or `1.7e+01`)
+  defp newest(sets, [limit], d) do
+    {for(set <- sets, do: (value(d, set) || []) |> Enum.reverse() |> Enum.take(String.to_integer(limit)) |> Enum.map(&to_string(elem(&1, 0)))), d}
   end
 
   # Lyn.Auth.RateLimiter
