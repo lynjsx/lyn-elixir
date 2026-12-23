@@ -3,7 +3,7 @@ defmodule Lyn.AdminSchemaTest do
   use ExUnit.Case, async: false
 
   alias Lyn.{Admin, Project, State}
-  alias Lyn.Http.App
+  alias Lyn.Http.{App, Request}
   alias Lyn.Testing.{AppTester, TestResponse}
 
   @headers %{"x-lyn-admin" => "1"}
@@ -68,6 +68,21 @@ defmodule Lyn.AdminSchemaTest do
   defp schema(client), do: client |> AppTester.get("/_lyn/admin/api/schema", @headers) |> TestResponse.assert_ok!() |> TestResponse.json()
   defp item(schema, id), do: Enum.find(schema["items"], &(&1["id"] == id)) || flunk("no #{id}")
   defp param(item, name), do: Enum.find(item["params"], &(&1["name"] == name))
+
+  test "a group doesn't get the address of one of the page's own tabs", %{client: client} do
+    for name <- ["Overview", "RBAC", "Docs", "R&D", "R D"], do: Admin.register("in #{name}", fn _ -> :ok end, group: name)
+    slugs = Map.new(schema(client)["groups"], &{&1["name"], &1["slug"]})
+    assert %{"Overview" => "overview-2", "RBAC" => "rbac-2", "Docs" => "docs-2", "Orders" => "orders"} = slugs
+    assert Enum.sort([slugs["R&D"], slugs["R D"]]) == ["r-d", "r-d-2"]
+  end
+
+  test "JSON that is more than 64 levels deep is refused", %{client: client} do
+    ask = fn levels -> client |> AppTester.request("POST", "/_lyn/admin/api/rbac/roles", String.duplicate("[", levels) <> String.duplicate("]", levels), Map.put(@headers, "content-type", "application/json")) end
+    nested = fn levels -> ~s({"id":"x","args":) <> String.duplicate("[", levels - 1) <> String.duplicate("]", levels - 1) <> "}" end
+    for levels <- [2, 65, 5000], do: assert(TestResponse.status(ask.(levels)) == 400)
+    assert %Lyn.Http.JsonBody{} = Lyn.Http.JsonBody.of(Request.new(body: nested.(64)))
+    for levels <- [65, 5000], do: assert_raise(Lyn.Http.JsonBody.Error, fn -> Lyn.Http.JsonBody.of(Request.new(body: nested.(levels))) end)
+  end
 
   test "has every field that the page uses", %{client: client} do
     Admin.register("flush", fn _ -> :ok end, fields: %{"tag" => %{"options" => ["all", "routes"]}})

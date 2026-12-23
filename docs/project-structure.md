@@ -176,6 +176,9 @@ These rules became stricter. An app that relied on the old ones has to change so
 - The server answers 400 to a request with two `Content-Length` or `Transfer-Encoding` headers, as it did for two `Host` headers, and
   to one with both, with another encoding than `chunked`, or with a length that isn't digits only (`+20`).
 - An OAuth profile without an id is refused with an error. `user.id` was `""` then, so all such visitors were one user.
+- `Lyn.Http.Outbound.request` looks a host name up and refuses one that leads to this machine or a private network. Name such a server of
+  your own with `allow_hosts:`.
+- The rules `numeric` and `date` refuse a line break at the end of a value.
 - A `HEAD` request gets no body, whatever the handler gives. A header set by hand that holds a line break is an error with status 500.
 - `Response.redirect` refuses an address of another site, as `Page.redirect` did: it raises an `ArgumentError`. Where you mean
   one, say so: `Response.redirect("https://checkout.example/pay", external: true)`.

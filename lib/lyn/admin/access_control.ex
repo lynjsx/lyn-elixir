@@ -126,7 +126,7 @@ defmodule Lyn.Admin.AccessControl do
   defp with_id(req, what, fun) do
     case req |> deleted("id") |> JsonBody.row_id() do
       nil -> {:error, 400, "#{what} id is required"}
-      id -> {:ok, fun.(id)}
+      id -> if Db.has_connection?(), do: save(fn -> fun.(id) end), else: {:ok, fun.(id)}
     end
   end
 

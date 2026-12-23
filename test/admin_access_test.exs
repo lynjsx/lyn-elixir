@@ -303,6 +303,20 @@ defmodule Lyn.AdminAccessTest do
     end
   end
 
+  test "a sign-in to the console gets a session with a new id: whoever knew the old one isn't signed in", %{project: project} do
+    client = project |> App.new() |> App.admin() |> AppTester.new()
+    State.reset_request_state()
+    Session.put("cart", [1])
+    old = Session.id()
+    known = AppTester.with_cookie(client, Session.cookie_name(), old)
+    response = AppTester.post(known, "/_lyn/admin/api/login", %{"identity" => "root@x.io", "password" => "pw-root"}, @admin_headers)
+    assert TestResponse.status(response) == 200
+    assert Enum.any?(TestResponse.cookies(response), &String.starts_with?(&1, Session.cookie_name() <> "="))
+    assert known |> with_session(response) |> schema_status() == 200
+    refute schema_status(known) == 200
+    State.reset_request_state()
+  end
+
   describe "roles and permissions in the console" do
     test "need more than entering it", %{project: project} do
       Auth.define_gate("console", fn user -> user["role"] in ["support", "admin"] end)
@@ -326,6 +340,16 @@ defmodule Lyn.AdminAccessTest do
       assert change.(sam, "groups", %{"name" => "Us", "roleIds" => [admin_role["id"]], "memberIds" => ["3"]}) == 403
       assert change.(sam, "groups", %{"name" => "Us", "roleIds" => [role["id"]], "memberIds" => ["3"]}) == 200
       assert Permissions.get_role(admin_role["id"])["permissions"] == ["*"]
+
+      # Nor may they change or delete a group that has more, not even to take it away
+      chiefs = Permissions.create_user_group("Chiefs", role_ids: [admin_role["id"]], member_ids: ["1"])
+      assert change.(sam, "groups", %{"id" => chiefs["id"], "name" => "Chiefs", "roleIds" => [], "memberIds" => ["3"]}) == 403
+      assert change.(sam, "groups", %{"id" => chiefs["id"], "name" => "Us too", "roleIds" => [role["id"]], "memberIds" => []}) == 403
+      delete = fn path, id -> sam |> AppTester.request("DELETE", "/_lyn/admin/api/rbac/#{path}", JSON.encode!(%{"id" => id}), @admin_headers) |> TestResponse.status() end
+      assert delete.("groups", chiefs["id"]) == 403
+      assert delete.("roles", admin_role["id"]) == 403
+      assert %{"name" => "Chiefs", "roleIds" => [_], "memberIds" => ["1"]} = Permissions.get_user_group(chiefs["id"])
+      assert Permissions.get_role(admin_role["id"]) != nil
     end
   end
 

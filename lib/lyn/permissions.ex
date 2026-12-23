@@ -868,7 +868,8 @@ defmodule Lyn.Permissions do
     |> String.replace(~r/[^a-z0-9_]+/, "-")
     |> String.trim("-")
     |> case do
-      "" -> "role"
+      # Letters of another script, else two such roles would have one slug
+      "" -> with "" <- s |> to_string() |> String.downcase() |> String.replace(~r/[^\p{L}\p{M}\p{N}_]+/u, "-") |> String.trim("-"), do: "role"
       slug -> slug
     end
   end

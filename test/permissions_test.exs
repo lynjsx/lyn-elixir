@@ -123,7 +123,9 @@ defmodule Lyn.PermissionsTest do
     role = Permissions.create_role("Editors")
     assert why(fn -> Permissions.create_role("editors") end) == "Role slug 'editors' already exists."
     other = Permissions.create_role("日本")
-    assert other["slug"] == "role"
+    assert other["slug"] == "日本"
+    assert Permissions.create_role("Главный редактор")["slug"] == "главный-редактор"
+    assert Permissions.create_role("!!!")["slug"] == "role"
     assert why(fn -> Permissions.update_role(other["id"], slug: "Editors") end) == "Role slug 'editors' already exists."
     assert %{"name" => "Editors 2", "slug" => "editors"} = Permissions.update_role(role["id"], name: "Editors 2", slug: "editors")
     # What two servers write at once is one that is taken, not a broken page

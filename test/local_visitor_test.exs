@@ -230,6 +230,17 @@ defmodule Lyn.LocalVisitorTest do
       assert lan |> overview(%{"host" => "192.168.1.5:8080", "x-forwarded-for" => "127.0.0.1"}) |> status() == 403
     end
 
+    test "compare allowed names whole", %{project: project} do
+      Env.set("LYN_STUDIO_HOSTS", "myapp.test, tunnel.dev")
+      Env.set("LYN_ADMIN_HOSTS", "myapp.test, tunnel.dev")
+      client = project |> hot() |> AppTester.new()
+
+      for {host, answer} <- [{"myapp.test", 200}, {"MyApp.test:8080", 200}, {"myapp.test.", 403}, {"evil-myapp.test", 403}, {"evil.tunnel.dev", 403}, {"myapp.test.evil.example", 403}, {"test", 403}, {"myapp", 403}, {"", 200}] do
+        assert {host, answer} == {host, client |> overview(%{"host" => host}) |> status()}
+        assert {host, answer} == {host, client |> schema(%{"host" => host}) |> status()}
+      end
+    end
+
     test "don't take their visitor from a trusted proxy's header", %{project: project} do
       Request.trust_proxies(["127.0.0.1", "192.168.1.0/24"])
       app = project |> hot()
