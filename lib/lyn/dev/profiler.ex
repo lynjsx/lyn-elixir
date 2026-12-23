@@ -52,7 +52,7 @@ defmodule Lyn.Dev.Profiler do
   end
 
   def record_exception(%__MODULE__{} = profiler, %Request{} = req, exception, duration_ms, stacktrace \\ []) do
-    where = Enum.find_value(stacktrace, "", fn {_, _, _, info} -> if info[:file], do: " (#{info[:file]}:#{info[:line] || 0})" end)
+    where = Enum.find_value(stacktrace, "", fn entry -> info = elem(entry, tuple_size(entry) - 1); if info[:file], do: " (#{info[:file]}:#{info[:line] || 0})" end)
     record_request(profiler, req, Response.text("", 500), duration_ms, nil, "#{inspect(exception.__struct__)}: #{Exception.message(exception)}#{where}")
   end
 

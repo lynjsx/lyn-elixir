@@ -68,13 +68,7 @@ defmodule Lyn.Http.Server do
   defp serve_client(sock, handler, max_body_override) do
     case read_http_request(sock, peer_ip(sock), max_body_override) do
       {:ok, req} ->
-        resp =
-          case handler do
-            %App{} = app -> App.handle(app, req)
-            fun when is_function(fun, 1) -> fun.(req)
-          end
-
-        write_http_response(sock, resp)
+        write_http_response(sock, answer(handler, req))
 
       {:error, :too_large} ->
         write_http_response(sock, Response.json(%{"error" => "Payload Too Large"}, 413))
@@ -88,6 +82,22 @@ defmodule Lyn.Http.Server do
   after
     :gen_tcp.close(sock)
   end
+
+  # In a process of its own: one that is linked to it and crashes takes it along, and the visitor still gets an answer
+  defp answer(handler, req) do
+    {pid, monitor} = spawn_monitor(fn -> exit({:answer, run(handler, req)}) end)
+
+    receive do
+      {:DOWN, ^monitor, :process, ^pid, {:answer, %Response{} = resp}} -> resp
+      {:DOWN, ^monitor, :process, ^pid, reason} -> crashed(handler, req, reason)
+    end
+  end
+
+  defp run(%App{} = app, req), do: App.handle(app, req)
+  defp run(fun, req) when is_function(fun, 1), do: fun.(req)
+
+  defp crashed(%App{} = app, req, reason), do: App.crashed(app, req, reason)
+  defp crashed(_, _, _), do: Response.text("Internal Server Error", 500)
 
   @doc false
   def peer_ip(sock) do

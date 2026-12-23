@@ -144,6 +144,7 @@ defmodule Lyn.Cli.Application do
     Split.stop_with_parent()
     ComponentRegistry.set_debug(true)
     ServerRegistry.configure(debug: true)
+    Lyn.Dev.ErrorPage.log_to_terminal()
 
     {app, port} =
       if File.regular?(target) and String.ends_with?(target, ".lynx") do

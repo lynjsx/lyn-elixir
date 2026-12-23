@@ -25,7 +25,7 @@ defmodule Lyn.Http.App do
   alias Lyn.Project
   alias Lyn.Project.RealPath
   alias Lyn.Routing.{Endpoints, Pages}
-  alias Lyn.Runtime.{BrowserRuntime, ComponentRegistry, ServerRegistry}
+  alias Lyn.Runtime.{BrowserRuntime, ComponentRegistry, Failure, ServerRegistry}
   alias Lyn.Service.Mesh
   alias Lyn.State
 
@@ -75,6 +75,7 @@ defmodule Lyn.Http.App do
     app = if is_nil(app.admin), do: %{app | admin: AdminPanel.new(app.project, allow_loopback_dev: true, rpc_path: app.rpc_path)}, else: app
     ComponentRegistry.set_debug(true)
     ServerRegistry.configure(debug: true)
+    ErrorPage.log_to_terminal()
     app
   end
 
@@ -156,22 +157,36 @@ defmodule Lyn.Http.App do
               resp = app |> apply_default_security_headers(inner, req) |> keep_versions_apart()
               if profiler, do: Profiler.record_request(profiler, req, resp, since(t0))
               resp
-            rescue
-              e ->
-                if profiler, do: Profiler.record_exception(profiler, req, e, since(t0), __STACKTRACE__)
-
-                if app.hmr != nil do
-                  ErrorPage.render(e, __STACKTRACE__, req, app.project)
-                else
-                  ServerRegistry.report(e, "#{req.method} #{req.path}")
-                  generic_500(req)
-                end
+            catch
+              # (also an exit, as of a call to a process that took too long, and a throw)
+              kind, reason -> failed(app, req, Failure.of(kind, reason, __STACKTRACE__), __STACKTRACE__, profiler, since(t0))
             end
 
           attach_session_cookies(resp, req)
       end
     after
       State.reset_request_state()
+    end
+  end
+
+  @doc """
+  The answer to a request whose process ended before it had one, with this `reason`: a process linked to it crashed, such as
+  a `Task` it waited for. `Lyn.Http.Server` asks for it, in the process that waited.
+  """
+  def crashed(%__MODULE__{} = app, %Request{} = req, reason) do
+    stack = with({_, [entry | _] = stack} when is_tuple(entry) <- reason, do: stack, else: (_ -> []))
+    profiler = if profiled?(app, req.path), do: app.profiler
+    failed(app, req, Failure.of(:exit, reason, stack), stack, profiler, 0.0)
+  end
+
+  defp failed(app, req, exception, stack, profiler, ms) do
+    if profiler, do: Profiler.record_exception(profiler, req, exception, ms, stack)
+
+    if app.hmr != nil do
+      ErrorPage.render(exception, stack, req, app.project)
+    else
+      ServerRegistry.report(exception, "#{req.method} #{req.path}")
+      generic_500(req)
     end
   end
 

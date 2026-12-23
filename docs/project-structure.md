@@ -149,6 +149,8 @@ These rules became stricter. An app that relied on the old ones has to change so
   403. Remove `require_login: false` to have people sign in.
 - A role or group that doesn't exist can't be given any more: `Permissions.create_user_group`, `set_group_roles`,
   `assign_role_to_user` and the others raise an `ArgumentError` such as `Role #9 not found.`
+- What an error says (its message, source, stack) is shown only to a visitor at the computer that the development server runs on.
+  `lynx serve --host=0.0.0.0` and tunnels showed it to everyone. Others get a plain page, or JSON without details; the terminal has it.
 - The server answers 400 to a request with two `Content-Length` or `Transfer-Encoding` headers, as it did for two `Host` headers.
 - `Response.redirect` refuses an address of another site, as `Page.redirect` did: it raises an `ArgumentError`. Where you mean
   one, say so: `Response.redirect("https://checkout.example/pay", external: true)`.

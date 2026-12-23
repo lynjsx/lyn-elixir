@@ -24,7 +24,7 @@ Save the fix: the page updates by itself.
 
 Mistakes that the Elixir compiler finds show as well, such as `undefined variable "total"`. The terminal has more about them. While any file has a mistake, every page shows it.
 
-An exception while a page renders shows an error page with the source, the stack and the request. Only the development server does this.
+An exception while a page renders shows an error page with the source, the stack and the request, to you: a visitor at this computer. Everybody else, such as a phone in your network or a visitor of a tunnel, reads that something went wrong and that the details are in the terminal. The same goes for the messages of server functions and endpoints. Passwords and keys in what it shows are masked. Only the development server does this.
 
 The source maps, with which the browser's debugger shows your `.lynx` files, come only with pages that you open on your own machine, at an address that Studio answers at too: they hold whole files, server functions included.
 

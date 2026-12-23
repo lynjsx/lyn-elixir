@@ -9,7 +9,7 @@ defmodule Lyn.Admin.AdminPanel do
 
   alias Lyn.{Auth, Permissions, Project, State}
   alias Lyn.Admin.{Access, AccessControl, Discovery, SignIn}
-  alias Lyn.Dev.{Gate, Mask, PortInfo, SharedPages, Studio}
+  alias Lyn.Dev.{ErrorPage, Gate, Mask, PortInfo, SharedPages, Studio}
   alias Lyn.Http.{Attributes, JsonBody, Request, Response, SafeJson}
   alias Lyn.Runtime.{Html, RpcError, ServerRegistry}
   alias Lyn.Service.Mesh
@@ -172,10 +172,8 @@ defmodule Lyn.Admin.AdminPanel do
 
     e ->
       ServerRegistry.report(e, "#{req.method} #{req.path}")
-      error(500, public_message(e))
+      error(500, ErrorPage.told(e, req, "Internal Server Error"))
   end
-
-  defp public_message(e), do: if(ServerRegistry.debug?(), do: Exception.message(e), else: "Internal Server Error")
 
   defp reply(data, status \\ 200, headers \\ %{}), do: Response.make(SafeJson.encode(data), "application/json; charset=utf-8", status, headers)
   defp error(status, message, headers \\ %{}), do: reply(%{"ok" => false, "error" => Mask.message(message)}, status, headers)
@@ -306,7 +304,7 @@ defmodule Lyn.Admin.AdminPanel do
 
         _ ->
           ServerRegistry.report(e, "Admin #{item["fn"]}")
-          {500, %{"error" => public_message(e)}}
+          {500, %{"error" => ErrorPage.told(e, req, "Internal Server Error")}}
       end
   end
 

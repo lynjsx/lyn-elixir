@@ -11,9 +11,9 @@ defmodule Lyn.Runtime.ServerRegistry do
   alias Lyn.Admin.AdminPanel
   alias Lyn.Auth
   alias Lyn.Config.Env
-  alias Lyn.Dev.Profiler
+  alias Lyn.Dev.{ErrorPage, Profiler}
   alias Lyn.Http.{Attributes, Request, Response}
-  alias Lyn.Runtime.RpcError
+  alias Lyn.Runtime.{Failure, RpcError}
   alias Lyn.Service.{Mesh, ServiceAuth}
   alias Lyn.State
   alias Lyn.Validation.ValidationError
@@ -344,18 +344,22 @@ defmodule Lyn.Runtime.ServerRegistry do
           {:error, e.status, e.message, e.data}
 
         e ->
-          mapped = map_exception(e)
-
-          case mapped do
-            %RpcError{} = re ->
-              {:error, re.status, re.message, re.data}
-
-            _ ->
-              report(e, "RPC #{entry.fqn}")
-              msg = if debug?(), do: Exception.message(e), else: "Server function #{entry.fqn}() failed"
-              {:error, 500, msg, nil}
-          end
+          failed(entry, e, req)
+      catch
+        # (an exit, as of a call to a process that took too long, or a throw)
+        kind, reason -> failed(entry, Failure.of(kind, reason, __STACKTRACE__), req)
       end
+    end
+  end
+
+  defp failed(entry, e, req) do
+    case map_exception(e) do
+      %RpcError{} = re ->
+        {:error, re.status, re.message, re.data}
+
+      _ ->
+        report(e, "RPC #{entry.fqn}")
+        {:error, 500, ErrorPage.told(e, req, "Server function #{entry.fqn}() failed"), nil}
     end
   end
 

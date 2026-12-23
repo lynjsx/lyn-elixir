@@ -5,11 +5,11 @@ defmodule Lyn.Routing.Endpoints do
   depth-64 JSON decoding, `Request`/`UploadedFile` injection, and uniform attribute guards (H-13).
   """
 
-  alias Lyn.Dev.Profiler
+  alias Lyn.Dev.{ErrorPage, Profiler}
   alias Lyn.Http.{Attributes, Request, Response, UploadedFile}
   alias Lyn.Project
   alias Lyn.Routing.RouteTable
-  alias Lyn.Runtime.{RpcError, ServerRegistry}
+  alias Lyn.Runtime.{Failure, RpcError, ServerRegistry}
   alias Lyn.Validation.ValidationError
 
   @multipart_max_bytes 52_428_800
@@ -77,7 +77,7 @@ defmodule Lyn.Routing.Endpoints do
             Attributes.wrap_http(
               fn_meta,
               req,
-              fn -> invoke_endpoint(fn_meta, bound_args) end,
+              fn -> invoke_endpoint(fn_meta, bound_args, req) end,
               is_page: false,
               args: args_map
             )
@@ -86,7 +86,7 @@ defmodule Lyn.Routing.Endpoints do
     end
   end
 
-  defp invoke_endpoint(fn_meta, bound_args) do
+  defp invoke_endpoint(fn_meta, bound_args, req) do
     try do
       res = apply(fn_meta.handler, bound_args)
 
@@ -105,10 +105,15 @@ defmodule Lyn.Routing.Endpoints do
         Response.json(body, e.status)
 
       e ->
-        ServerRegistry.report(e, "Endpoint #{fn_meta.fqn}")
-        msg = if ServerRegistry.debug?(), do: Exception.message(e), else: "Internal Server Error"
-        Response.json(%{"error" => msg}, 500)
+        failed(e, fn_meta, req)
+    catch
+      kind, reason -> failed(Failure.of(kind, reason, __STACKTRACE__), fn_meta, req)
     end
+  end
+
+  defp failed(e, fn_meta, req) do
+    ServerRegistry.report(e, "Endpoint #{fn_meta.fqn}")
+    Response.json(%{"error" => ErrorPage.told(e, req, "Internal Server Error")}, 500)
   end
 
   defp bind_endpoint_args(fn_meta, method, path_params, req, ct) do

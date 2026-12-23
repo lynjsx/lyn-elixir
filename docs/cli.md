@@ -51,7 +51,7 @@ lynx serve --host=0.0.0.0 --port=4000
 | `--service=name` | none | Be this service: see [Microservices](microservices.md) |
 | `--split`, `--replicas=2` | | Start every [service](microservices.md#run-them) as well, each that many times |
 
-It is a server for development: error pages show your code. In production use [`lynx start`](#start).
+It is a server for development: on this computer, error pages show your code and the stack. Visitors from elsewhere get a plain page, and the terminal has the error. In production use [`lynx start`](#start).
 
 `Port 8080 is in use. Choose another one with --port` stops it when something else listens there.
 
