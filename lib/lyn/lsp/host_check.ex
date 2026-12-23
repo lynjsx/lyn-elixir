@@ -265,7 +265,7 @@ defmodule Lyn.Lsp.HostCheck do
   end
 
   def handle_info({:kill, ref}, %{running: {ref, uri, _gen, task, _}} = st) do
-    Process.exit(task, :kill)
+    stop(task)
     IO.puts(:stderr, "lynx lsp: the Elixir compiler took longer than #{div(st.timeout, 1000)}s for #{uri}")
     {:noreply, st}
   end
@@ -278,6 +278,13 @@ defmodule Lyn.Lsp.HostCheck do
   end
 
   def handle_info(_, st), do: {:noreply, st}
+
+  # Elixir compiles a module in a process of its own, which goes on when only the one that waits for it ends: with gigabytes,
+  # and every module that is loaded meanwhile waits for it
+  defp stop(pid) do
+    Process.exit(pid, :kill)
+    for child <- Process.list(), Process.info(child, :parent) == {:parent, pid}, do: stop(child)
+  end
 
   defp start_next(%{running: nil, queue: [uri | rest]} = st) do
     case st.docs[uri] do

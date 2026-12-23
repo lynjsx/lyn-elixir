@@ -178,6 +178,42 @@ defmodule Lyn.LspHostCheckTest do
     refute_received {:out, _}
   end
 
+  test "a check that takes too long ends with everything it started", %{page: page} do
+    me = self()
+    {:ok, checker} = HostCheck.start_link(&send(me, {:out, &1}), delay: 0)
+    long = String.replace(@page, "    text =", String.duplicate("    _ = 1\n", 20_000) <> "    text =")
+    # (Elixir also starts small helpers, which end by themselves: the one that compiles holds megabytes)
+    started_by = fn task ->
+      for pid <- Process.list(),
+          Process.info(pid, :parent) == {:parent, task},
+          {:total_heap_size, words} when words > 1_000_000 <- [Process.info(pid, :total_heap_size)],
+          do: pid
+    end
+
+    said =
+      ExUnit.CaptureIO.capture_io(:stderr, fn ->
+        HostCheck.changed(checker, "file://" <> page, long, [])
+        wait_until(fn -> :sys.get_state(checker).running != nil end)
+        {ref, _, _, task, _} = :sys.get_state(checker).running
+        # (Elixir compiles in a process that the check starts. Its time is up while that one works)
+        wait_until(fn -> with [pid | _] <- started_by.(task), do: send(me, {:compiling, pid}), else: (_ -> nil) end, 4000)
+        assert_received {:compiling, compiling}
+        for pid <- [task, compiling], do: Process.monitor(pid)
+        send(checker, {:kill, ref})
+        HostCheck.flush(checker)
+        send(me, {:stopped, task, compiling})
+      end)
+
+    assert said =~ "the Elixir compiler took longer than 30s"
+    assert_received {:stopped, task, compiling}
+    assert_receive {:DOWN, _, _, ^task, :killed}, 10_000
+    assert_receive {:DOWN, _, _, ^compiling, :killed}, 10_000
+
+    HostCheck.changed(checker, "file://" <> page, String.replace(@page, "greet(name)", "greet(nosuchvar)"), [])
+    HostCheck.flush(checker)
+    assert_receive {:out, %{"params" => %{"diagnostics" => [%{"message" => ~s(undefined variable "nosuchvar")} | _]}}}
+  end
+
   test "a result for an older text is dropped; a close clears the file and drops its check", %{page: page} do
     me = self()
     {:ok, checker} = HostCheck.start_link(&send(me, {:out, &1}), delay: 0)
