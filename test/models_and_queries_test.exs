@@ -145,6 +145,44 @@ defmodule Lyn.ModelsAndQueriesTest do
     assert Query.delete(Query.where_in(q, "id", [1, 2])) == 2
   end
 
+  test "a write refuses what it would leave out: limit, offset, join, group_by" do
+    q = books() |> Query.where("pages", "<", 40)
+
+    parts = %{
+      "limit" => &Query.limit(&1, 1),
+      "offset" => &Query.offset(&1, 1),
+      "join" => &Query.join(&1, "authors", "authors.id", "=", "books.author_id"),
+      "group_by" => &Query.group_by(&1, "author_id")
+    }
+
+    writes = %{
+      "update" => &Query.update(&1, %{"pages" => 9}),
+      "increment" => &Query.increment(&1, "pages"),
+      "decrement" => &Query.decrement(&1, "pages"),
+      "delete" => &Query.delete/1
+    }
+
+    for {part, add} <- parts, {name, write} <- writes do
+      assert_raise ArgumentError, ~r/^#{name} can't follow #{part}, .*where_in/, fn -> q |> add.() |> write.() end
+      assert Query.pluck(Query.order_by(q, "id"), "pages") == [10, 20, 30], "#{name} after #{part} changed nothing"
+    end
+
+    for name <- ~w(a b c), do: Author.create!(%{"name" => name, "slug" => name})
+    authors = Author.where("name", "!=", "x")
+
+    for add <- [&ModelQuery.limit(&1, 1), &ModelQuery.offset(&1, 1)],
+        write <- [&ModelQuery.update(&1, %{"name" => "z"}), &ModelQuery.delete/1, &ModelQuery.force_delete/1] do
+      assert_raise ArgumentError, ~r/can't follow (limit|offset)/, fn -> authors |> add.() |> write.() end
+      assert authors |> ModelQuery.order_by("id") |> ModelQuery.pluck("name") == ~w(a b c)
+    end
+
+    # The way the error names, and an order alone
+    ids = q |> Query.order_by("id") |> Query.limit(1) |> Query.pluck("id")
+    assert Db.table("books") |> Query.where_in("id", ids) |> Query.delete() == 1
+    assert q |> Query.order_by("id") |> Query.update(%{"pages" => 7}) == 2
+    assert ModelQuery.delete(authors) == 3
+  end
+
   test "values come back as their casts say, and unfillable ones aren't taken" do
     ada = Author.create!(%{"name" => "Ada", "slug" => 7, "meta" => %{"a" => [1]}, "active" => "off", "rating" => "4.5x", "visits" => " 12 ", "secret" => "s"})
     assert %{"slug" => "7", "active" => false, "rating" => 4.5, "visits" => 12, "meta" => %{"a" => [1]}, "id" => 1} = ada.attributes
@@ -209,6 +247,15 @@ defmodule Lyn.ModelsAndQueriesTest do
     assert Author.with_trashed() |> ModelQuery.where("name", "Bo") |> ModelQuery.force_delete() == 1
     assert names.(Author.with_trashed()) == "Ada"
     assert Book.query() |> ModelQuery.delete() == 0
+  end
+
+  test "emptying the trash deletes only the rows in it" do
+    for name <- ~w(a b c), do: Author.create!(%{"name" => name, "slug" => name})
+    assert Author.where("name", "a") |> ModelQuery.delete() == 1
+    assert Author.only_trashed() |> ModelQuery.or_where("name", "b") |> ModelQuery.or_where("name", "a") |> ModelQuery.force_delete() == 1
+    assert Db.table("authors") |> Query.order_by("id") |> Query.pluck("name") == ~w(b c)
+    assert Author.only_trashed() |> ModelQuery.force_delete() == 0
+    assert Author.where("name", "b") |> ModelQuery.force_delete() == 1
   end
 
   test "queries of a model" do

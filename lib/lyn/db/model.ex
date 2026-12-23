@@ -304,6 +304,8 @@ defmodule Lyn.Db.ModelQuery do
     end
   end
 
+  # In the trash or not; after only_trashed only the rows in the trash
+  def force_delete(%__MODULE__{trashed: :only} = mq), do: mq |> scoped_query() |> Query.delete()
   def force_delete(%__MODULE__{} = mq), do: Query.delete(mq.query)
 
   defp scoped_query(%__MODULE__{model: mod, query: q, trashed: trashed}) do
