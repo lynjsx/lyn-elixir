@@ -8,6 +8,8 @@ defmodule Lyn.Dev.SqlColumns do
   # Longer statements aren't read (a request mustn't wait for its profile), nor those with more brackets in one another
   @longest 200_000
   @deepest 500
+  # Placeholders in one expression that nothing was said of yet: each name after them is told to all
+  @waiting 100
 
   defmodule Frame do
     @moduledoc false
@@ -18,7 +20,9 @@ defmodule Lyn.Dev.SqlColumns do
     #   names    the names of this expression, `column` those it is compared with, `waiting` the placeholders that none
     #            came before (`? = token`)
     #   items    the names of the items before, `(a, token) IN ((?, ?))`, and `tuple` what such a bracket was
-    defstruct is: :paren, outer: [], list: nil, item: 0, names: [], column: [], waiting: [], between: false, items: [], tuple: nil
+    #   selected the names of what a query in brackets gives: `(SELECT token FROM t) = ?`
+    #   operand  the names and placeholders after CASE, for each WHEN: `CASE token WHEN ? THEN`
+    defstruct is: :paren, outer: [], list: nil, item: 0, names: [], column: [], waiting: [], between: false, items: [], tuple: nil, selected: [], operand: nil
   end
 
   # `into`: the columns of the INSERT that is open, and how deep it stands
@@ -73,6 +77,7 @@ defmodule Lyn.Dev.SqlColumns do
 
   defp tokens("->>" <> r), do: [:other | tokens(r)]
   defp tokens("->" <> r), do: [:other | tokens(r)]
+  defp tokens("*" <> r), do: [:star | tokens(r)]
   defp tokens(<<c, r::binary>>) when c in [?=, ?<, ?>, ?!], do: [:compare | tokens(r)]
   defp tokens(<<c, r::binary>>) when c in [?(, ?), ?], ?,, ?., ?;], do: [c | tokens(r)]
   defp tokens(""), do: []
@@ -143,6 +148,13 @@ defmodule Lyn.Dev.SqlColumns do
 
   defp read([?; | r], _, s), do: read(r, ?;, %{s | stack: [%Frame{is: :base}], depth: 1, into: nil})
   defp read([{:name, name} | r], _, s), do: read(r, :name, named(name, s))
+  defp read([?. | r], _, s), do: read(r, ?., s)
+  # SELECT *, or u.*: any column, and how many isn't known. (Not a * b, or COUNT(*))
+  defp read([:star | r], before, s) when before in [:keyword, ?,, ?.] do
+    %{stack: [f | up]} = s = named(:unknown, s)
+    read(r, :other, %{s | stack: [%{f | list: f.list && :unknown} | up]})
+  end
+
   # (a key of JSON: data->>'token')
   defp read([{:text, text} | r], _, s) when byte_size(text) <= 64, do: read(r, :text, named(text, s))
   defp read([{:word, word, given} | r], before, s), do: word(word, given, r, before, s)
@@ -158,6 +170,12 @@ defmodule Lyn.Dev.SqlColumns do
 
   defp word("CASE", _, r, _, %{stack: [f | _]} = s), do: read(r, :keyword, push(%Frame{is: :case, outer: columns(f)}, s))
   defp word("END", _, r, _, %{stack: [%{is: :case} | _]} = s), do: read(r, :keyword, pop(s))
+
+  # What is after CASE is compared with what is after each WHEN
+  defp word("WHEN", _, r, _, %{stack: [%{is: :case} = f | up]} = s) do
+    {names, waiting} = operand = f.operand || {Enum.filter(f.names, &column?/1), f.waiting}
+    read(r, :keyword, %{s | stack: [%{cleared(f) | operand: operand, column: names, waiting: waiting} | up]})
+  end
 
   defp word("BETWEEN", _, r, _, s) do
     %{stack: [f | up]} = s = compare(s)
@@ -186,7 +204,8 @@ defmodule Lyn.Dev.SqlColumns do
             _ -> s.into
           end
 
-        read(r, :keyword, %{s | stack: [%{cleared(f) | list: list} | up], into: into})
+        selected = if w == "FROM", do: Enum.filter(Enum.concat([f.names | f.items]), &column?/1) ++ f.selected, else: f.selected
+        read(r, :keyword, %{s | stack: [%{cleared(f) | list: list, selected: selected} | up], into: into})
 
       :name ->
         if match?([?( | _], r), do: read(r, :function, s), else: read(r, :name, named(given, s))
@@ -263,29 +282,36 @@ defmodule Lyn.Dev.SqlColumns do
   defp pop(%{stack: [_]} = s), do: s
 
   defp pop(%{stack: [f, up | rest], depth: depth} = s) do
-    up =
+    inside = [f.selected, f.names | f.items] |> Enum.concat() |> Enum.uniq()
+
+    {up, found} =
       case {f.is, up} do
         # A row of values is done: the next one is for the same columns
-        {_, %{column: [{:row, _}]}} -> up
-        {_, %{column: [{:tuple, _}]}} -> up
-        {:paren, %{names: [], column: []}} when f.items != [] -> %{up | names: [{:tuple, Enum.reverse([f.names | f.items])}]}
-        _ -> %{up | names: ([f.names | f.items] |> Enum.concat() |> Enum.uniq()) ++ up.names, waiting: f.waiting ++ up.waiting}
+        {_, %{column: [{:row, _}]}} -> {up, s.found}
+        {_, %{column: [{:tuple, _}]}} -> {up, s.found}
+        {:paren, %{names: [], column: [], waiting: []}} when f.items != [] and f.selected == [] -> {%{up | names: [{:tuple, Enum.reverse([f.names | f.items])}]}, s.found}
+        _ -> {%{up | names: inside ++ up.names, waiting: f.waiting ++ up.waiting}, told(up.waiting, Enum.filter(inside, &column?/1), s.found)}
       end
 
     into = with {_, at} when at > depth - 1 <- s.into, do: nil
-    %{s | stack: [up | rest], depth: depth - 1, into: into}
+    %{s | stack: [up | rest], depth: depth - 1, into: into, found: found}
   end
+
+  # `? = token`: those that nothing was said of yet
+  defp told([], _, found), do: found
+  defp told(waiting, names, found), do: Enum.reduce(waiting, found, fn n, found -> Map.update!(found, n, &Enum.uniq(names ++ &1)) end)
 
   defp cleared(f), do: %{f | names: [], column: [], waiting: [], between: false}
 
   # What was named so far is what the rest is compared with
   defp compare(%{stack: [%{names: []} | _]} = s), do: s
   defp compare(%{stack: [%{names: [{:tuple, _} = tuple | _]} = f | up]} = s), do: %{s | stack: [%{f | names: [], column: [tuple]} | up]}
-  defp compare(%{stack: [f | up]} = s), do: %{s | stack: [%{f | names: [], column: Enum.filter(f.names, &is_binary/1)} | up]}
+  defp compare(%{stack: [f | up]} = s), do: %{s | stack: [%{f | names: [], column: Enum.filter(f.names, &column?/1)} | up]}
+
+  defp column?(name), do: is_binary(name) or name == :unknown
 
   defp named(name, %{stack: [f | up]} = s) do
-    found = Enum.reduce(f.waiting, s.found, fn n, found -> Map.update!(found, n, &[name | &1]) end)
-    %{s | stack: [%{f | names: [name | f.names]} | up], found: found}
+    %{s | stack: [%{f | names: [name | f.names]} | up], found: told(f.waiting, [name], s.found)}
   end
 
   # Everything this place in the statement belongs to
@@ -316,6 +342,7 @@ defmodule Lyn.Dev.SqlColumns do
       end
 
     columns = columns(f)
+    if length(f.waiting) >= @waiting, do: throw(:not_read)
     f = if columns == [], do: %{f | waiting: [n | f.waiting]}, else: f
     named = with {:named, name} <- p, do: Map.put(s.named, name, n), else: (_ -> s.named)
     %{s | stack: [f | up], last: max(n, s.last), named: named, found: Map.update(s.found, n, columns, &Enum.uniq(columns ++ &1))}

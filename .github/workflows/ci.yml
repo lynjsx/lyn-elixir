@@ -71,7 +71,7 @@ jobs:
           otp-version: "27"
       - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
       - run: mix compile
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - run: npm run build
       - run: node test/js/test_browser_js_runtime.mjs
       - run: node test/js/test_runtime_parts.mjs

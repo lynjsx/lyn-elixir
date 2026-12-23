@@ -83,6 +83,21 @@ defmodule Lyn.SqlColumnsTest do
         {"SELECT * FROM t WHERE name = :v OR token = :v OR a = @other OR b = $third", [["name", "token"], ["a"], ["b"]]}
     ])
 
+    # A query in brackets gives its columns; a * is any column. What is after CASE is compared with each WHEN
+    same([
+        {"SELECT * FROM t WHERE (SELECT * FROM u WHERE a = 1) = ? AND b = ?", [[:unknown], ["b"]]},
+        {"SELECT * FROM t WHERE ? = (SELECT u.* FROM u)", [["u", :unknown]]},
+        {"SELECT * FROM t WHERE ? = LOWER(token)", [["token"]]},
+        {"INSERT INTO t (a, secret) SELECT u.*, ? FROM u", [[:unknown]]},
+        {"SELECT a * ? FROM t WHERE COUNT(*) = ?", [[], []]},
+        {"SELECT *, ? FROM t LIMIT ?", [[], []]},
+        {"SELECT CASE secret WHEN 1 THEN ? WHEN ? THEN 1 ELSE ? END, ? FROM t", [[], ["secret"], [], []]},
+        {"SELECT CASE ? WHEN a THEN 1 WHEN secret THEN 2 END", [["a", "secret"]]},
+        {"SELECT * FROM t WHERE secret || a = ?", [["a", "secret"]]}
+    ])
+
+    for sql <- ["(SELECT secret FROM u WHERE a = 1) = ?", "? = (SELECT secret FROM u)", "? = (SELECT a, secret FROM u)"], do: assert("secret" in hd(columns("SELECT * FROM t WHERE " <> sql)), sql)
+
     # The column of a cast is among them
     for cast <- ["CAST(? AS TEXT)", "?::text"], do: assert("secret" in hd(columns("SELECT * FROM t WHERE #{cast} = secret")))
     # Both in a CASE: what it compares, and where its value goes
@@ -91,13 +106,13 @@ defmodule Lyn.SqlColumnsTest do
   end
 
   test "brackets and quotes that don't fit, and long statements: an answer soon, or none" do
-    same([{") ] END , ? (", [[]]}, {"? = [a, ?] CASE ? (", [[], [], []]}, {"SELECT :: @ $ ?", [[]]}, {"SELECT a[?], [ ? ]", [[], []]}])
+    same([{") ] END , ? (", [[]]}, {"? = [a, ?] CASE ? (", [["a"], [], []]}, {"SELECT :: @ $ ?", [[]]}, {"SELECT a[?], [ ? ]", [[], []]}])
     for sql <- ["SELECT 'open ?", "SELECT \"open ?", "SELECT `open ?", "SELECT 'a''"], do: assert({sql, columns(sql)} == {sql, :unknown})
     assert columns(String.duplicate("(", 5000)) == :unknown
     assert columns("INSERT INTO t (secret) VALUES ('" <> String.duplicate("x", 5_000_000) <> "', ?)") == :unknown
     many = soon("INSERT INTO t (a, secret) VALUES (?, ?)" <> String.duplicate(",(?,?)", 20_000))
     assert {map_size(many), many[40_002]} == {40_002, ["secret"]}
-    for part <- ["a ", "a.", "[", "(?),", "''", "/*", "CASE ", "? = a OR ", "INSERT (", "a,"], do: soon(String.duplicate(part, div(190_000, byte_size(part))))
+    for part <- ["a ", "a.", "[", "(?),", "''", "/*", "CASE ", "? = a OR ", "INSERT (", "a,", "? ", "? a ", "*, ", "(SELECT * FROM a) = ? OR ", "(SELECT ", "CASE a WHEN ? END ", "? (a) ", "(a, b) "], do: soon(String.duplicate(part, div(190_000, byte_size(part))))
   end
 
   test "a statement that can't be read hides every text, and a long one is kept in part" do
