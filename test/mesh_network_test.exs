@@ -68,6 +68,48 @@ defmodule Lyn.MeshNetworkTest do
     for host <- ~w(example.com 8.8.8.8 172.32.0.1 100.128.0.1 localhost.example.com), do: assert(Outbound.validate_url("https://#{host}/") == :ok)
   end
 
+  test "addresses that are nobody's, or hold another address, are refused; those beside them aren't" do
+    for host <- ~w(198.18.0.1 198.19.255.255 192.0.0.1 192.0.2.1 198.51.100.7 203.0.113.9 224.0.0.1 240.0.0.1 255.255.255.255 169.254.1.1
+                   [64:ff9b::7f00:1] [2002:7f00:1::] [2001:db8::1] [2001::1] [3fff::1] [fc00::1] [fe80::1] [ff02::1] [::] [::7f00:1]) do
+      assert {host, {:error, true}} == {host, with({:error, _} <- Outbound.validate_url("http://#{host}/"), do: {:error, true})}
+    end
+
+    for host <- ~w(198.17.0.1 198.20.0.1 192.0.1.1 192.0.3.1 223.255.255.254 169.253.0.1 172.15.0.1 172.32.0.1 100.63.0.1 [2606:4700::1111] [2001:4860::8888] [2a00::1]) do
+      assert {host, :ok} == {host, Outbound.validate_url("http://#{host}/")}
+    end
+  end
+
+  test "a name that leads to this machine or a private network is refused, looked up once" do
+    port = serve(fn _ -> Response.text("inside") end)
+    me = self()
+    ask = fn addresses, opts -> Outbound.request(:get, "http://shop.example:#{port}/x", [resolver: fn host -> send(me, {:asked, host}); addresses end, timeout: 2.0] ++ opts) end
+
+    for private <- [{127, 0, 0, 1}, {10, 0, 0, 5}, {169, 254, 169, 254}, {0, 0, 0, 0, 0, 0, 0, 1}, {0, 0, 0, 0, 0, 0xFFFF, 0x7F00, 1}], addresses <- [[private], [{93, 184, 215, 14}, private]] do
+      assert ask.(addresses, []) == {:error, {:private_ip, "shop.example"}}
+      assert_received {:asked, "shop.example"}
+      refute_received {:asked, _}
+    end
+
+    assert {:error, {:failed_connect, _}} = ask.([], [])
+    assert {:error, :timeout} = Outbound.request(:get, "http://slow.example/", resolver: fn _ -> Process.sleep(5000) end, timeout: 0.05)
+    # The computer's own names
+    assert {:error, _} = Outbound.request(:get, "http://#{:inet.gethostname() |> elem(1)}:#{port}/", timeout: 5.0)
+  end
+
+  test "the request goes to the address that was looked at, with the name in its Host header" do
+    port = serve(fn req -> Response.text(req.headers["host"] <> req.uri) end)
+    ask = fn url, addresses, opts -> Outbound.request(:get, url, [resolver: fn _ -> addresses end, allow_private: true, timeout: 2.0] ++ opts) end
+
+    assert {:ok, %{body: body}} = ask.("http://shop.example:#{port}/a?b=1#c", [{127, 0, 0, 1}], [])
+    assert body == "shop.example:#{port}/a?b=1"
+    assert {:ok, %{body: "other.example/"}} = ask.("http://shop.example:#{port}/", [{127, 0, 0, 1}], headers: [{"Host", "other.example"}])
+    assert {:ok, %{body: "shop.example:" <> _}} = ask.("http://shop.example:#{port}/", [{127, 0, 0, 1}], max_bytes: 100)
+    # The next one, where nobody listens at the first
+    assert {:ok, %{status: 200}} = ask.("http://shop.example:#{port}/", [{0, 0, 0, 0, 0, 0, 0, 1}, {127, 0, 0, 1}], [])
+    # (addresses in the URL itself aren't looked up)
+    assert {:ok, %{body: "127.0.0.1:" <> _}} = ask.("http://127.0.0.1:#{port}/", [{10, 0, 0, 1}], [])
+  end
+
   test "a redirect isn't followed to another address" do
     target = serve(fn _ -> Response.text("secret") end)
     port = serve(fn _ -> Response.redirect("http://127.0.0.1:#{target}/", external: true) end)
