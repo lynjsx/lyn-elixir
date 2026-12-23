@@ -151,6 +151,10 @@ These rules became stricter. An app that relied on the old ones has to change so
   `assign_role_to_user` and the others raise an `ArgumentError` such as `Role #9 not found.`
 - What an error says (its message, source, stack) is shown only to a visitor at the computer that the development server runs on.
   `lynx serve --host=0.0.0.0` and tunnels showed it to everyone. Others get a plain page, or JSON without details; the terminal has it.
+- The numbers of live events begin at the clock's milliseconds instead of 1, and events are stored in the default connection (or the one
+  that `Lyn.Live.use_connection/1` names) whichever connection wrote. Those of another connection were stored there, where no page read them.
+- A job runs in a process of its own: what the handler finds in the process dictionary of the worker is gone. A job whose worker ended at each
+  attempt moves to the failed jobs instead of stopping the next worker as well.
 - The server answers 400 to a request with two `Content-Length` or `Transfer-Encoding` headers, as it did for two `Host` headers.
 - `Response.redirect` refuses an address of another site, as `Page.redirect` did: it raises an `ArgumentError`. Where you mean
   one, say so: `Response.redirect("https://checkout.example/pay", external: true)`.

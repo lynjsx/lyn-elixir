@@ -151,6 +151,8 @@ defmodule Lyn.Runtime.ComponentRegistry do
         ComponentContext.wrap_output(ctx_ref, rendered)
       after
         State.pput(:lyn_comp_stack, stack)
+        # (the number that its live values begin at is for this page alone)
+        if stack == [], do: State.pdelete(:lyn_live_cursor)
         if in_block, do: State.pput(:lyn_comp_plain_depth, plain_depth)
         ComponentContext.cleanup(ctx_ref)
       end

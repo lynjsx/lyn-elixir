@@ -147,6 +147,20 @@ Everyone who may listen to the channel can read what you publish. Don't do this 
 
 `live("job:#{id}", job_progress(id))` follows a background job. See [Jobs and Schedules](queue-and-schedule.md#show-progress).
 
+## Transactions and more than one database
+
+A note about a write in a transaction is sent when the transaction is committed, and never when it is rolled back. `Live.publish` in a transaction waits for its end too; with Redis or
+Mercure it sends at once.
+
+Notes are kept in the default database, whichever connection wrote the row. Name another one in the bootstrap file, for example one that isn't in your backups:
+
+```elixir
+Lyn.Db.register("sqlite:data/events.sqlite", name: "events")
+Lyn.Live.use_connection("events")
+```
+
+A write is never failed by its note: one that can't be stored or sent is a warning in the log.
+
 ## More than one server
 
 Notes are kept for an hour in the table `_lyn_live_events` of your database, so every process that uses the same database file hears them. Without a shared database, use Redis:
@@ -165,18 +179,18 @@ Lyn.Live.use_mercure("https://hub.example.com/.well-known/mercure", Lyn.Config.E
 
 ## The address behind it
 
-`GET /_lyn/live?channels=tasks,announcements&since=12` is what browsers ask, with up to 32 channels:
+`GET /_lyn/live?channels=tasks,announcements&since=1797535170112` is what browsers ask, with up to 32 channels:
 
 ```json
 {
-  "cursor": 13,
+  "cursor": 1797535175301,
   "events": [
-    { "id": 13, "channel": "tasks", "event": "insert", "payload": { "table": "tasks", "action": "insert", "rows": 1 }, "createdAt": 1797535175 }
+    { "id": 1797535175301, "channel": "tasks", "event": "insert", "payload": { "table": "tasks", "action": "insert", "rows": 1 }, "createdAt": 1797535175 }
   ]
 }
 ```
 
-Send the answer's `cursor` as `since` next time. With `stream=1` the answer stays open and has the form of server-sent events, for an `EventSource`. When there is no place for it, the status is 429.
+Send the answer's `cursor` as `since` next time. Numbers begin at the clock's milliseconds and only go up, also when the database or Redis starts empty, so pages that are open miss nothing. With `stream=1` the answer stays open and has the form of server-sent events, for an `EventSource`. When there is no place for it, the status is 429.
 
 ## Common mistakes
 

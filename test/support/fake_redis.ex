@@ -129,8 +129,8 @@ defmodule Lyn.Test.FakeRedis do
   defp run(cmd, _, d), do: {{:error, "ERR unknown command '#{cmd}'"}, d}
 
   # Lyn.Live.RedisTransport
-  defp publish([seq, set], [event | _], d) do
-    id = String.to_integer(value(d, seq) || "0") + 1
+  defp publish([seq, set], [event | rest], d) do
+    id = max(String.to_integer(value(d, seq) || "0") + 1, String.to_integer(List.last(rest)))
     list = (value(d, set) || []) ++ [{id, "{\"id\":#{id}," <> event}]
     {id, d |> Map.put(seq, {Integer.to_string(id), nil}) |> Map.put(set, {list, nil})}
   end

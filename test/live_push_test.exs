@@ -101,7 +101,7 @@ defmodule Lyn.LivePushTest do
     text = read_until(sock, ~s("n":2))
     assert System.monotonic_time(:millisecond) - t0 < 800
     refute text =~ "not ours"
-    assert text =~ ~r/id: 3\ndata: \{/
+    assert text =~ ~r/id: \d{13}\ndata: \{/
 
     # It is gone as soon as the browser is
     assert Push.count() == 1
@@ -136,8 +136,9 @@ defmodule Lyn.LivePushTest do
     # And for those who ask
     first = Live.since(["news"], 0)
     assert length(first["events"]) == 50
-    assert first["cursor"] == 50
-    assert hd(Live.since(["news"], first["cursor"])["events"])["id"] == 51
+    assert first["cursor"] == List.last(first["events"])["id"]
+    assert [%{"payload" => %{"n" => 50}, "id" => next} | _] = Live.since(["news"], first["cursor"])["events"]
+    assert next == first["cursor"] + 1
   end
 
   test "the guard is asked again: after sign-out nothing more comes", %{app: app, port: port} do
@@ -223,17 +224,18 @@ defmodule Lyn.LivePushTest do
 
     # The other node: the same Redis, and nobody here is told
     elsewhere = RedisTransport.new(redis.url, prefix: "shop")
-    1 = RedisTransport.publish(elsewhere, "news", "change", %{"a" => "é\"}"})
-    2 = RedisTransport.publish(elsewhere, "other", "change", nil)
+    first = RedisTransport.publish(elsewhere, "news", "change", %{"a" => "é\"}"})
+    second = RedisTransport.publish(elsewhere, "other", "change", nil)
+    assert second > first and abs(first - System.system_time(:millisecond)) < 60_000
     read_until(sock, ~s("channel":"other"))
 
-    assert %{"cursor" => 2, "events" => [%{"id" => 1, "payload" => %{"a" => "é\"}"}}, %{"id" => 2}]} = Live.since(["news", "other"], 0)
-    assert %{"cursor" => 1, "events" => [%{"id" => 1}]} = Live.since(["news", "other"], 0, 1)
-    assert %{"cursor" => 2, "events" => []} = Live.since(["news"], 1)
-    assert Live.latest_cursor() == 2
+    assert %{"cursor" => ^second, "events" => [%{"id" => ^first, "payload" => %{"a" => "é\"}"}}, %{"id" => ^second}]} = Live.since(["news", "other"], 0)
+    assert %{"cursor" => ^first, "events" => [%{"id" => ^first}]} = Live.since(["news", "other"], 0, 1)
+    assert %{"cursor" => ^second, "events" => []} = Live.since(["news"], first)
+    assert Live.latest_cursor() == second
 
     FakeRedis.stop(redis)
-    assert %{"cursor" => 1, "events" => []} = Live.since(["news"], 1)
+    assert %{"cursor" => ^first, "events" => []} = Live.since(["news"], first)
     error = assert_raise RuntimeError, fn -> Live.publish("news", 1) end
     assert error.message =~ "Can't connect to Redis"
     # The answer stays open for when it is back

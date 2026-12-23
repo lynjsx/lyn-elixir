@@ -79,7 +79,7 @@ defmodule Lyn.Runtime.ComponentContext do
 
   def live(ref, var_name, channel, initial, rpc_fqn \\ nil, rpc_args \\ []) do
     assert_browser_safe!(initial, "live '#{var_name}'")
-    cursor = if Code.ensure_loaded?(Live), do: Live.latest_cursor(), else: 0
+    cursor = Live.page_cursor()
 
     entry =
       %{"channel" => to_string(channel), "cursor" => cursor}
@@ -98,15 +98,10 @@ defmodule Lyn.Runtime.ComponentContext do
   end
 
   def live_auto(ref, var_name, loader_fn, rpc_fqn \\ nil, rpc_args \\ []) when is_function(loader_fn, 0) do
-    {initial, channels} =
-      if Code.ensure_loaded?(Live) do
-        Live.track_reads(loader_fn)
-      else
-        {loader_fn.(), []}
-      end
-
+    # (before the value is read: a change in between would never be heard of)
+    cursor = Live.page_cursor()
+    {initial, channels} = Live.track_reads(loader_fn)
     assert_browser_safe!(initial, "live '#{var_name}'")
-    cursor = if Code.ensure_loaded?(Live), do: Live.latest_cursor(), else: 0
 
     entry =
       %{"channels" => channels, "cursor" => cursor}

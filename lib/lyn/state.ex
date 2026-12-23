@@ -44,6 +44,8 @@ defmodule Lyn.State do
     :lyn_db_tx_depth,
     :lyn_db_tx_on,
     :lyn_db_after_commit,
+    :lyn_db_after_end,
+    :lyn_live_cursor,
     :lyn_db_query_log_req,
     :lyn_route,
     :lyn_perm_cache,

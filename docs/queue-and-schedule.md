@@ -66,6 +66,9 @@ lynx queue:failed
 lynx queue:retry 2       # or: lynx queue:retry all
 ```
 
+Each job runs in a process of its own. One that crashes, also because of something it started, is a failed job like any other, and the worker goes on. A job whose
+worker was stopped or killed in the middle of it is tried again, and moves to the failed jobs when that used up its attempts.
+
 A worker holds a job for 60 seconds. When it doesn't finish or call `Job.progress` in that time, another worker may take the job and do it again. Raise the time with `--lease=600` for slow jobs, and write handlers
 so that doing one twice does no harm.
 
@@ -138,10 +141,12 @@ end
 | --- | --- |
 | `status` | `"pending"`, `"running"`, `"completed"` or `"failed"` |
 | `progress`, `message` | From `Job.progress(job, percent, message)` |
-| `result` | What the handler returned |
+| `result` | What the handler returned, or `nil` when JSON can't write it |
 | `error` | The last exception's message. Think before you show it |
 
 It doesn't check who asks, so check in your own function, as `export_state` does.
+
+A note about progress never fails a job: one that can't be written is a warning in the log.
 
 ## Schedules
 

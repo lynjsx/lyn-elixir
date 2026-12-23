@@ -150,6 +150,7 @@ defmodule Lyn.Db do
     State.pdelete(:lyn_db_tx_depth)
     State.pdelete(:lyn_db_tx_on)
     State.pdelete(:lyn_db_after_commit)
+    State.pdelete(:lyn_db_after_end)
     State.pdelete(:lyn_db_query_log_req)
     :ok
   end
@@ -285,7 +286,7 @@ defmodule Lyn.Db do
 
     case attempt_transaction(fun, conn, begin_sql) do
       {:ok, result} ->
-        run_after_commit_callbacks(take_after_commit(conn, 1))
+        run_callbacks(take_after_commit(conn, 1) ++ take_after_end(conn))
         result
 
       {:error, %Error{} = e, stacktrace} ->
@@ -294,6 +295,7 @@ defmodule Lyn.Db do
           Process.sleep(backoff_ms)
           run_outer_transaction(fun, conn, max_attempts, immediate, try_num + 1)
         else
+          undo(fn -> run_callbacks(take_after_end(conn)) end)
           reraise e, stacktrace
         end
     end
@@ -317,8 +319,12 @@ defmodule Lyn.Db do
         set_tx_level(conn, 0)
 
         case {kind, reason} do
-          {:error, %Error{} = e} -> {:error, e, __STACKTRACE__}
-          _ -> :erlang.raise(kind, reason, __STACKTRACE__)
+          {:error, %Error{} = e} ->
+            {:error, e, __STACKTRACE__}
+
+          _ ->
+            undo(fn -> run_callbacks(take_after_end(conn)) end)
+            :erlang.raise(kind, reason, __STACKTRACE__)
         end
     end
   rescue
@@ -417,6 +423,27 @@ defmodule Lyn.Db do
     :ok
   end
 
+  # Called when the transaction of this process on `conn` is over, also when it was rolled back; at once when there is none.
+  # For what isn't part of it, and mustn't go with it.
+  @doc false
+  def after_end(callback, conn) when is_function(callback, 0) do
+    conn = to_string(conn)
+
+    if in_transaction?(conn) do
+      State.pput(:lyn_db_after_end, Map.update(State.pget(:lyn_db_after_end, %{}), conn, [callback], &(&1 ++ [callback])))
+    else
+      callback.()
+    end
+
+    :ok
+  end
+
+  defp take_after_end(conn) do
+    {callbacks, rest} = Map.pop(State.pget(:lyn_db_after_end, %{}), conn, [])
+    State.pput(:lyn_db_after_end, rest)
+    callbacks
+  end
+
   defp bubble_after_commit(conn, from_level, to_level) do
     all = State.pget(:lyn_db_after_commit, %{})
     {cbs, rest} = Map.pop(all, {conn, from_level}, [])
@@ -443,7 +470,7 @@ defmodule Lyn.Db do
     State.pput(:lyn_db_after_commit, Map.delete(all, {conn, level}))
   end
 
-  defp run_after_commit_callbacks(callbacks) do
+  defp run_callbacks(callbacks) do
     first_err =
       Enum.reduce(callbacks, nil, fn cb, err ->
         try do

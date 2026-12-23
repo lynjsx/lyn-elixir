@@ -821,6 +821,7 @@ defmodule Lyn.Compiler.FileCompiler do
     elixir_fn = """
       lyn_at_line(#{decl.line}, def __lyn_comp_#{decl.name}(lyn_props, lyn_children, lyn_pe) do
         _ = {lyn_props, lyn_children, lyn_pe}
+        #{if lives != [], do: "Lyn.Live.page_cursor()"}
         #{param_bindings}
         #{Enum.join(server_body_lines, "\n    ")}
       end)
