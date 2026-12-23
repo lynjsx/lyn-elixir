@@ -68,7 +68,7 @@ OK: 12 source file(s) checked, 0 problems.
 
 With `--format=github`, GitHub Actions shows each mistake at its line. `--format=json` is for other programs. The exit code is 1 when there is a mistake.
 
-Keys of `lyn.json` with a wrong value count as mistakes too. It finds unclosed tags, forbidden attributes, syntax errors, and variables, functions and modules that don't exist:
+Keys of `lyn.json` with a wrong value count as mistakes too. It finds unclosed tags, forbidden attributes, syntax errors, variables, functions and modules that don't exist, and attributes that do nothing, such as a misspelled `@atuh`:
 
 ```text
 /srv/my-app/ui/pages/index.lynx:4:1: undefined variable "totl"

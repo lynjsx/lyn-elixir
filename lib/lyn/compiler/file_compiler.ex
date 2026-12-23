@@ -27,6 +27,9 @@ defmodule Lyn.Compiler.FileCompiler do
   alias Lyn.Compiler.{ClientEmitter, CompiledFile, CompileError, Flow, JsxParser, SourceFile, SourceMap}
   alias Lyn.Compiler.JsxAst.{Attribute, Element, Expr, Text}
 
+  # What may stand above a function
+  @attributes [:route, :auth, :rate_limit, :middleware, :permission, :admin, :service, :component]
+
   @doc """
   Compiles `.lynx` source string and returns `%CompiledFile{}`. `inspect: fn ast, jsx_nodes -> ... end` gets the parsed code
   and markup before any of it is compiled (literals in attributes such as `@admin` are evaluated while it is), and raises
@@ -167,8 +170,8 @@ defmodule Lyn.Compiler.FileCompiler do
   end
 
   @doc """
-  What the Elixir compiler has against a compiled file, without starting to use it: mistakes, and calls of functions that
-  don't exist, as `[%{line, message}]`.
+  What the Elixir compiler has against a compiled file, without starting to use it: mistakes, calls of functions that don't
+  exist, and attributes that do nothing, as `[%{line, message}]`.
   """
   def diagnose(%CompiledFile{} = compiled), do: alone(compiled, fn -> diagnose_alone(compiled) end)
 
@@ -187,12 +190,21 @@ defmodule Lyn.Compiler.FileCompiler do
 
     found =
       for %{severity: severity, message: message, position: position} <- diagnostics,
-          severity == :error or message =~ ~r/\A\S+ is undefined/,
+          message = attribute_without_use(message) || message,
+          severity == :error or message =~ ~r/\A\S+ is undefined|\A@/,
           do: %{line: if(is_tuple(position), do: elem(position, 0), else: position), message: message}
 
     case {result, found} do
       {{:error, e}, []} -> [%{line: Map.get(e, :line) || 1, message: Exception.message(e)}]
       _ -> Enum.uniq(found)
+    end
+  end
+
+  # A misspelled `@auth` protects nothing, and Elixir takes it for an attribute of the app's own
+  defp attribute_without_use(message) do
+    with [_, name] <- Regex.run(~r/\A(?:undefined module attribute|module attribute) (@\w+[?!]?)(?:,| was set but never used)/, message) do
+      "#{name} does nothing here: it isn't one of Lyn's attributes (#{Enum.map_join(@attributes, ", ", &"@#{&1}")}), and " <>
+        if(message =~ ~r/\Aundefined/, do: "has no value", else: "nothing reads it")
     end
   end
 
@@ -289,7 +301,7 @@ defmodule Lyn.Compiler.FileCompiler do
     {decls, preambles, _pending_attrs} =
       Enum.reduce(stmts, {[], [], []}, fn stmt, {ds, pre, attrs} ->
         case stmt do
-          {:@, _, [{attr_name, _, attr_args}]} when attr_name in [:route, :auth, :rate_limit, :middleware, :permission, :admin, :service, :component] ->
+          {:@, _, [{attr_name, _, attr_args}]} when attr_name in @attributes ->
             {ds, pre, attrs ++ [{attr_name, attr_args || []}]}
 
           {def_kw, meta, [head, [do: body]]} when def_kw in [:def, :defp] ->

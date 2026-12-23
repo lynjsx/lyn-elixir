@@ -163,6 +163,10 @@ These rules became stricter. An app that relied on the old ones has to change so
   403. Remove `require_login: false` to have people sign in.
 - A role or group that doesn't exist can't be given any more: `Permissions.create_user_group`, `set_group_roles`,
   `assign_role_to_user` and the others raise an `ArgumentError` such as `Role #9 not found.`
+- `lynx check` and `lynx build` refuse an attribute that does nothing, such as `@atuh true`: the function below it was open to everyone.
+- In production, source files are read when the app starts and not again. A file that changed on the server was used at once: restart now.
+- A `.env` file that is there and can't be read counts as production until a setting says otherwise. A text in UTF-16 is read; the whole
+  file was passed over.
 - What an error says (its message, source, stack) is shown only to a visitor at the computer that the development server runs on.
   `lynx serve --host=0.0.0.0` and tunnels showed it to everyone. Others get a plain page, or JSON without details; the terminal has it.
 - The numbers of live events begin at the clock's milliseconds instead of 1, and events are stored in the default connection (or the one

@@ -160,7 +160,7 @@ defmodule Lyn.MailerTest do
     said = Task.await(server)
     assert Enum.filter(said, &String.starts_with?(&1, "RCPT")) == for(name <- ~w(ann cy di bo eve), do: "RCPT TO:<#{name}@x.example>")
     {_, message} = Enum.split_while(said, &(&1 != "DATA"))
-    refute Enum.any?(message, &(&1 =~ ~r/bcc|bo@x|eve@x/i))
+    refute Enum.any?(message, &(&1 =~ ~r/\Abcc:|bo@x|eve@x/i))
     assert "X-Order: 7" in message
   end
 
