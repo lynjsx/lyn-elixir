@@ -86,6 +86,39 @@ defmodule Lyn.CrudTest do
       refute File.exists?(Path.join(dir, "ui/pages/vaults.lynx"))
     end
 
+    test "keeps numbers that a browser would round, and says when a row wasn't changed", %{project: project} do
+      sql(~s|CREATE TABLE "order" (id INTEGER PRIMARY KEY, name TEXT, seen INTEGER)|)
+      sql(~s|INSERT INTO "order" VALUES (9007199254740992, 'even', 1), (9007199254740993, 'odd', 9223372036854775807), (7, 'small', -9007199254740993), (9007199254740991, 'last', NULL)|)
+      make(project, "order")
+      app = project |> Lyn.Http.App.new() |> AppTester.new()
+      {200, %{"items" => items, "total" => 4}} = call(app, "list_order", [])
+
+      assert Enum.sort_by(items, & &1["name"]) == [
+               %{"id" => "9007199254740992", "name" => "even", "seen" => 1},
+               %{"id" => 9_007_199_254_740_991, "name" => "last", "seen" => nil},
+               %{"id" => "9007199254740993", "name" => "odd", "seen" => "9223372036854775807"},
+               %{"id" => 7, "name" => "small", "seen" => "-9007199254740993"}
+             ]
+
+      # By its text it is that row, not the one beside it
+      assert {200, true} = call(app, "save_order", [%{"id" => "9007199254740993", "name" => "changed", "seen" => "9223372036854775807"}])
+      assert [%{"name" => "even", "seen" => 1}, %{"name" => "changed", "seen" => 9_223_372_036_854_775_807}] = Db.select(~s|SELECT name, seen FROM "order" WHERE id > 9007199254740991 ORDER BY id|)
+      assert {200, true} = call(app, "delete_order", ["9007199254740993"])
+      assert ["small", "last", "even"] == ~s|SELECT name FROM "order" ORDER BY id| |> Db.select() |> Enum.map(& &1["name"])
+
+      # Gone, kept by the table, not taken by it
+      assert {200, false} = call(app, "delete_order", ["9007199254740993"])
+      assert {404, "This row isn't there any more"} = call(app, "save_order", [%{"id" => "9007199254740993", "name" => "x"}])
+      sql(~s|CREATE TRIGGER keep BEFORE DELETE ON "order" BEGIN SELECT RAISE(IGNORE); END; CREATE TRIGGER no BEFORE INSERT ON "order" BEGIN SELECT RAISE(IGNORE); END|)
+      assert {200, false} = call(app, "delete_order", [7])
+      assert {422, "The table didn't take this row"} = call(app, "save_order", [%{"name" => "new"}])
+      assert Db.select_one(~s|SELECT COUNT(*) AS n FROM "order"|)["n"] == 3
+      for odd <- ["x", "", nil, [7], %{"a" => 7}, "7 OR 1=1"], do: refute(match?({200, true}, call(app, "delete_order", [odd])))
+      assert Db.select_one(~s|SELECT COUNT(*) AS n FROM "order"|)["n"] == 3
+      # Written once more while the app has it loaded
+      assert %{"table" => "order"} = make(project, "order", force: true)
+    end
+
     test "that a page can't be written for says why, and writes nothing", %{project: project, dir: dir} do
       sql(~s|CREATE TABLE "order-items" (id INTEGER PRIMARY KEY); CREATE TABLE "a""b" (id INTEGER PRIMARY KEY); CREATE TABLE no_id (code TEXT)|)
 

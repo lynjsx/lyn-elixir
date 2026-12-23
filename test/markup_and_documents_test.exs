@@ -80,6 +80,11 @@ defmodule Lyn.MarkupAndDocumentsTest do
         <button onClick={fn -> n = n + 1 end}>{n}</button>
       end
 
+      def Asks() do
+        n = state(0)
+        <button onClick={fn -> n = if is_allowed("see"), do: n + 1, else: 0 end}>{n}</button>
+      end
+
       def Letter(name) do
         <div><h1>Hi {name}</h1><p>1 &amp; 2<br/>&quot;x&quot;</p><Fine/></div>
       end
@@ -118,9 +123,11 @@ defmodule Lyn.MarkupAndDocumentsTest do
     refute inside =~ "<script data-lyn-runtime src"
     assert length(String.split(inside, "<script data-lyn-runtime>")) == 3
 
-    refute inside =~ ~s(<meta name="lyn-permissions")
+    # Only a page whose browser code asks for a permission has the list
     Permissions.define("see")
-    assert PageRenderer.render_document("Doc.Fine") =~ ~s(<meta name="lyn-permissions" content="[]">)
+    refute inside =~ ~s(<meta name="lyn-permissions")
+    refute PageRenderer.render_document("Doc.Fine") =~ "lyn-permissions"
+    assert PageRenderer.render_document("Doc.Asks") =~ ~s(<meta name="lyn-permissions" content="[]">)
     assert_raise RuntimeError, "Unknown Lyn component <Doc.Nope>", fn -> PageRenderer.render_document("Doc.Nope") end
     assert to_string(ComponentRegistry.render("Doc.Closed")) == "<!-- no -->"
   end
@@ -178,5 +185,53 @@ defmodule Lyn.MarkupAndDocumentsTest do
     assert_raise ArgumentError, ~r/server call 'Doc.find' cannot contain/, fn -> ComponentRegistry.remember("Doc.find", fn -> fn -> 1 end end) end
     ComponentContext.cleanup(ref)
     ComponentRegistry.reset_used()
+  end
+
+  test "a page that asks for no permission doesn't open the database for the list of them, one that asks does" do
+    Lyn.Test.DevApp.reset()
+
+    dir =
+      Lyn.Test.DevApp.folder(%{
+        "lyn.json" => ~s({"sources": {"ui": "Ask.Ui"}, "pages": "ui/pages"}),
+        "ui/pages/index.lynx" => "def Index() do\n  n = state(0)\n  <button onClick={fn -> n = n + 1 end}>{n}</button>\nend\n",
+        "ui/pages/asks.lynx" => "def Asks() do\n  n = state(0)\n  <button onClick={fn -> n = if is_allowed(\"see\"), do: n + 1, else: 0 end}>{n}</button>\nend\n"
+      })
+
+    app = dir |> Lyn.Project.from_dir() |> Lyn.Http.App.new() |> Lyn.Testing.AppTester.new() |> Lyn.Testing.AppTester.acting_as(%{"id" => 7, "role" => "member"})
+    Lyn.Db.connect("sqlite::memory:")
+    Permissions.create_user_group("Staff")
+    get = fn path -> Lyn.Testing.AppTester.get(app, path) end
+    for path <- ["/", "/asks"], do: get.(path)
+
+    assert {plain, []} = with_queries(fn -> get.("/") end)
+    refute Lyn.Testing.TestResponse.body(plain) =~ "lyn-permissions"
+    assert {asking, [_ | _]} = with_queries(fn -> get.("/asks") end)
+    assert Lyn.Testing.TestResponse.body(asking) =~ ~s(<meta name="lyn-permissions")
+  end
+
+  # What `run` answers, and the calls of Lyn.Db that read or write (a process can't trace itself)
+  defp with_queries(run) do
+    test = self()
+
+    tracer =
+      spawn(fn ->
+        collect = fn collect, calls ->
+          receive do
+            {:trace, _, :call, {_, name, _}} -> collect.(collect, [name | calls])
+            {:trace_delivered, _, _} -> send(test, {:calls, calls})
+          end
+        end
+
+        collect.(collect, [])
+      end)
+
+    for name <- [:select, :select_one, :execute, :exec_raw], do: :erlang.trace_pattern({Lyn.Db, name, :_}, true, [:global])
+    :erlang.trace(self(), true, [:call, :set_on_spawn, {:tracer, tracer}])
+    answer = run.()
+    :erlang.trace(self(), false, [:call, :set_on_spawn])
+    :erlang.trace_pattern({Lyn.Db, :_, :_}, false, [:global])
+    ref = :erlang.trace_delivered(self())
+    receive do: ({:trace_delivered, _, ^ref} = done -> send(tracer, done))
+    receive do: ({:calls, calls} -> {answer, calls})
   end
 end

@@ -179,7 +179,7 @@ defmodule Lyn.Routing.Pages do
     needs_runtime? = comp_js != "" or needs_spa? or needs_hmr?
 
     perm_meta =
-      if Permissions.active?() do
+      if ComponentRegistry.asks_for_permissions?() do
         "<meta name=\"lyn-permissions\" content=\"#{Html.escape(JSON.encode!(Permissions.effective_permissions()))}\">"
       else
         ""

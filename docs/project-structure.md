@@ -163,6 +163,10 @@ These rules became stricter. An app that relied on the old ones has to change so
 - `job_progress` and a job's live events say `The job failed`, while developing too. Studio, `Queue.failed/2` and the log have the reason.
 - A page that `lynx make:crud` wrote before sends every column of its table to the browser, also those it doesn't show. If the table has
   passwords, tokens or roles, make the page again with `--force`, or add `Query.select(["id" | columns])` to the query of its list function.
+- Such a page also rounds ids beyond 9007199254740991 in the browser, so that Edit and Delete could reach the row beside the chosen one.
+  If your table has ids like that, make the page again: they are sent as text now.
+- `<meta name="lyn-permissions">` is only in pages whose browser code calls `is_allowed`. The list was read from the database for every page.
+  A script of your own that reads it needs a component on the page that asks.
 - `require_login: false` in production needs a `guard` or an `ability`. With only `LYN_ADMIN_PASSWORD_HASH` or
   `authenticate`, nobody was asked for the password and everyone could come in: the console now answers everyone with
   403. Remove `require_login: false` to have people sign in.

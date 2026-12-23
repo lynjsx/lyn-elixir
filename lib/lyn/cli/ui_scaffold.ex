@@ -301,7 +301,11 @@ defmodule Lyn.Cli.UiScaffold do
         end
 
       # (only what the page shows goes to the browser)
-      query |> Query.select(["id" | columns]) |> Query.order_by(sort_by, sort_dir) |> Query.paginate(#{per_page}, page)
+      found = query |> Query.select(["id" | columns]) |> Query.order_by(sort_by, sort_dir) |> Query.paginate(#{per_page}, page)
+
+      # (a browser rounds whole numbers beyond 9007199254740991: they go as text)
+      exact = fn value -> if is_integer(value) and abs(value) > 9_007_199_254_740_991, do: Integer.to_string(value), else: value end
+      %{found | "items" => Enum.map(found["items"], fn row -> Map.new(row, fn {name, value} -> {name, exact.(value)} end) end)}
     end
 
     #{p.auth}@rate_limit max: 60, decay: 60
@@ -315,8 +319,12 @@ defmodule Lyn.Cli.UiScaffold do
         })
 
       case input["id"] do
-        nil -> #{insert(p)}
-        id -> db("#{p.table}") |> Query.where("id", id) |> Query.update(clean)
+        nil ->
+          if #{insert(p)} == 0, do: raise(Lyn.Runtime.RpcError.new("The table didn't take this row", 422))
+
+        id ->
+          row = db("#{p.table}") |> Query.where("id", #{id(p)})
+          if Query.update(row, clean) == 0 and not Query.exists?(row), do: raise(Lyn.Runtime.RpcError.new("This row isn't there any more", 404))
       end
 
       true
@@ -324,7 +332,7 @@ defmodule Lyn.Cli.UiScaffold do
 
     #{p.auth}@rate_limit max: 30, decay: 60
     def delete_#{p.one}(id :: any) do
-      (db("#{p.table}") |> Query.where("id", id) |> Query.delete()) > 0
+      (db("#{p.table}") |> Query.where("id", #{id(p)}) |> Query.delete()) > 0
     end
 
     #{p.auth}def #{p.component}() do
@@ -389,7 +397,7 @@ defmodule Lyn.Cli.UiScaffold do
               </div>
             </form>
           else
-            nil
+            if error != "", do: <p role="alert" style="color:#dc2626;margin:0;padding:10px 16px;font-size:13px">{error}</p>, else: nil
           end}
 
     #{if p.virtual, do: scrolling(p), else: paged(p)}
@@ -398,6 +406,10 @@ defmodule Lyn.Cli.UiScaffold do
     end
     """
   end
+
+  # (a large id comes back as the text it was sent as)
+  defp id(%{text_id: true}), do: "id"
+  defp id(_), do: ~s|if(is_binary(id) and id =~ ~r/\\A-?\\d{1,19}\\z/, do: String.to_integer(id), else: id)|
 
   defp insert(%{text_id: false} = p), do: ~s|db("#{p.table}") \|> Query.insert(clean)|
   # Ids that sort by when they were made
@@ -475,7 +487,7 @@ defmodule Lyn.Cli.UiScaffold do
 
   defp row_buttons(p, page) do
     ~s|<button style="#{button()};margin-right:6px" onClick={fn -> draft = row; error = ""; editing = true end}>Edit</button>\n| <>
-      ~s|                  <button style="#{button()};border-color:#fecdd3;background:#fff1f2;color:#be123c" onClick={fn -> delete_#{p.one}(row["id"]); data = list_#{p.many}(search, sort_by, sort_dir, #{page}) end}>Delete</button>|
+      ~s|                  <button style="#{button()};border-color:#fecdd3;background:#fff1f2;color:#be123c" onClick={fn -> error = if delete_#{p.one}(row["id"]), do: "", else: "This row wasn't deleted: it isn't there any more, or the table keeps it"; data = list_#{p.many}(search, sort_by, sort_dir, #{page}) end}>Delete</button>|
   end
 
   defp input_style, do: "padding:6px 10px;border:1px solid #cbd5e1;border-radius:6px;font:inherit;background:#fff"

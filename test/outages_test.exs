@@ -30,7 +30,7 @@ defmodule Lyn.OutagesTest do
       n = state(0)
 
       <main>
-        <button onClick={fn -> n = n + 1 end}>{n}</button>
+        <button onClick={fn -> n = if is_allowed("notes.edit"), do: n + 1, else: 0 end}>{n}</button>
         <b permission="notes.edit">for editors</b>
       </main>
     end
@@ -98,7 +98,8 @@ defmodule Lyn.OutagesTest do
           for _ <- 1..3 do
             page = app |> browser.() |> AppTester.get("/still") |> TestResponse.assert_ok!() |> TestResponse.body()
             assert page =~ "<button"
-            refute page =~ "notes.edit"
+            assert page =~ ~s(<meta name="lyn-permissions" content="[]">)
+            refute page =~ "for editors"
           end
         end)
 

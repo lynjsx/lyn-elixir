@@ -204,6 +204,9 @@ defmodule Lyn.Runtime.ComponentRegistry do
     end
   end
 
+  @doc "Whether the browser code of the page's components asks what the visitor may do. Only such a page needs the list, which is in the database."
+  def asks_for_permissions?, do: Enum.any?(used_components(), &String.contains?((get(&1) || %{})[:js] || "", ["is_allowed", "isAllowed"]))
+
   def reset do
     State.clear_global(@ns)
     reset_used()
