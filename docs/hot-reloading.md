@@ -4,7 +4,7 @@ With `lynx serve`, save a file and the page in the browser changes by itself, in
 
 | You save | What happens |
 | --- | --- |
-| A `.lynx` file | It is compiled, and the page is fetched again and put in place. State, `context()` values and the scroll position stay |
+| A `.lynx` or `.lex` file | It is compiled, and the page is fetched again and put in place. State, `context()` values and the scroll position stay |
 | A file that you move, rename or delete | Its components and functions are gone from the old place. Nothing to restart |
 | A `.css` file in `public/` | The stylesheets load again. Nothing else changes |
 | The bootstrap file, an `.ex` file, `.env`, `lyn.json`, a migration | Nothing. Restart `lynx serve` |

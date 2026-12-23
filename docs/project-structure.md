@@ -29,7 +29,18 @@ The app has no `mix.exs`: `lynx` runs it. To use Lyn from a Mix project, see
 [Getting Started](getting-started.md#install).
 
 Other folders under `ui/` are yours: `ui/api/` for JSON endpoints, `ui/billing/` for a team's feature. Every
-`.lynx` file under a source folder belongs to the project.
+`.lynx` and `.lex` file under a source folder belongs to the project.
+
+## File extensions
+
+A source file ends in `.lynx` or in `.lex`: `card.lynx` and `card.lex` are the same kind of file. Use the one you like, or
+both in one project; components, pages, layouts and hot reloading work across them. To switch, rename the files: nothing
+in them changes, and addresses and module names stay the same (`ui/pages/about.lex` is still `/about`).
+
+`"extension"` in lyn.json says which one the generators write (`lynx make`, `lynx make:crud`, `lynx ui:add`, Studio's UI
+kit). `lynx new my-app --ext=lex` starts an app with it. `card.lynx` beside `card.lex` is an error that names both files, and
+so is a component that two files of a folder have; the generators replace or refuse the file that is there, whichever
+extension it has.
 
 ## lyn.json
 
@@ -39,6 +50,7 @@ Other folders under `ui/` are yours: `ui/api/` for JSON endpoints, `ui/billing/`
     "sources": { "ui": "App.Ui" },
     "pages": "ui/pages",
     "components": "ui/components",
+    "extension": "lynx",
     "public": "public",
     "cache": ".lyn-cache",
     "navigation": "spa",
@@ -63,6 +75,7 @@ doesn't know are ignored, and one that looks like a misspelled one is named.
 | `sources` | The source folders and the module prefix each one maps to. A list (`["src"]`) names each prefix after its folder (`App.Src`) | `{"ui": "App.Ui"}` when a `ui/` folder exists |
 | `pages` | The pages folder; `false` for none (`@route` endpoints still work) | `pages` (or `Pages`) in the first source folder |
 | `components` | The components folder: where `lynx ui:add`, Studio's UI kit and the generators put components | `components` (or `Components`) in the first source folder |
+| `extension` | What the generators name source files: `"lynx"` or `"lex"`. Files of both are always read | `"lynx"` |
 | `public` | Static files, served as they are (never dotfiles) | `public/` if it exists |
 | `cache` | Compiled files and the cache's data | `.lyn-cache` |
 | `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page | `"spa"` |
@@ -137,6 +150,7 @@ These commands and pages changed with the layout:
 
 - `lynx make Shop/PriceTag` writes to the components folder: `ui/components/shop/price_tag.lynx`, and no longer
   `ui/shop/price_tag.lynx`.
+- A new page or component gets the extension that `"extension"` in `lyn.json` says, `.lynx` without it. `lynx new` writes the key.
 - `lynx make:crud` and Studio's CRUD tab use the pages and migrations folders of `lyn.json`.
 - The Admin Console is named `<name> Admin`, unless `title` says otherwise.
 - The Admin Console no longer shows a function without an address that no page calls just because it is named
@@ -153,9 +167,15 @@ These rules became stricter. An app that relied on the old ones has to change so
   `lynx serve --host=0.0.0.0` and tunnels showed it to everyone. Others get a plain page, or JSON without details; the terminal has it.
 - The numbers of live events begin at the clock's milliseconds instead of 1, and events are stored in the default connection (or the one
   that `Lyn.Live.use_connection/1` names) whichever connection wrote. Those of another connection were stored there, where no page read them.
+- Files that end in `.lex` are source files as well. Move one that belongs to another tool out of the source folders.
+- Two layouts, or two `NotFound` pages, in one folder are an error that names both files. One of them was used, without a word.
+- The Admin Console is closed while the database with its accounts can't be read: pages answer 403 and its API 503, for the developer too.
+  It could open without a sign-in then.
 - A job runs in a process of its own: what the handler finds in the process dictionary of the worker is gone. A job whose worker ended at each
   attempt moves to the failed jobs instead of stopping the next worker as well.
-- The server answers 400 to a request with two `Content-Length` or `Transfer-Encoding` headers, as it did for two `Host` headers.
+- The server answers 400 to a request with two `Content-Length` or `Transfer-Encoding` headers, as it did for two `Host` headers, and
+  to one with both, with another encoding than `chunked`, or with a length that isn't digits only (`+20`).
+- A `HEAD` request gets no body, whatever the handler gives. A header set by hand that holds a line break is an error with status 500.
 - `Response.redirect` refuses an address of another site, as `Page.redirect` did: it raises an `ArgumentError`. Where you mean
   one, say so: `Response.redirect("https://checkout.example/pay", external: true)`.
 - `*/2` for the day of the month or the weekday counts: `0 3 */2 * *` ran every day. `Task.cron`, `daily_at` and the others don't raise for a

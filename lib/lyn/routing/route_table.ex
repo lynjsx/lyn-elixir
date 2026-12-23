@@ -1,10 +1,11 @@
 defmodule Lyn.Routing.RouteTable do
   @moduledoc """
   File-based page route table, explicit `@route` page & JSON endpoint routes,
-  hierarchical `layout.lynx` chains, `not_found.lynx` handler, literal-before-param
+  hierarchical `layout` chains, `not_found` handler, literal-before-param
   matching, type casting, and reverse URL generation (`url_for/3`).
   """
 
+  alias Lyn.Compiler.SourceFile
   alias Lyn.Http.Request
 
   defstruct pages: [],
@@ -50,7 +51,7 @@ defmodule Lyn.Routing.RouteTable do
       |> Enum.reject(&(&1.name in ["Layout", "NotFound"]))
       |> Enum.reduce([], fn c, acc ->
         in_pages? = pages_dir != nil and in_dir?(c.file, pages_dir)
-        file_stem = c.file |> Path.basename(".lynx") |> Macro.camelize()
+        file_stem = c.file |> SourceFile.name() |> Macro.camelize()
 
         cond do
           is_binary(c.route) ->
@@ -100,6 +101,30 @@ defmodule Lyn.Routing.RouteTable do
       not_found: not_found && %{component: not_found, layouts: if(Map.has_key?(layouts, ""), do: [layouts[""]], else: [])},
       layouts: layouts
     }
+  end
+
+  @doc """
+  Folders with two layouts, and two pages for what isn't found: only one of them would be used. Gives
+  `[%{file, line, column, message}]`.
+  """
+  def twice(%{pages_dir: nil}, _units), do: []
+
+  def twice(project, units) do
+    pages = Path.expand(project.pages_dir)
+
+    places =
+      for %{components: components} <- units,
+          %{name: name} = c when name in ["Layout", "NotFound"] <- components,
+          folder = Path.dirname(Path.expand(c.file)),
+          (name == "Layout" and in_dir?(c.file, pages)) or folder == pages,
+          do: {{folder, name}, c}
+
+    for {{_, name}, [first | more]} <- places |> Enum.group_by(&elem(&1, 0), &elem(&1, 1)) |> Enum.sort(),
+        c <- more do
+      what = if name == "Layout", do: "layouts", else: "pages for what isn't found (NotFound)"
+      message = "This folder has two #{what}: #{Path.basename(first.file)} and #{Path.basename(c.file)}. Only one of them would be used: remove one"
+      %{file: c.file, line: Map.get(c, :line) || 1, column: 1, message: message}
+    end
   end
 
   def match_page(%__MODULE__{pages: pages}, path) do
@@ -274,7 +299,7 @@ defmodule Lyn.Routing.RouteTable do
   end
 
   defp auto_page_path(file, pages_dir, comp) do
-    rel = Path.relative_to(Path.expand(file), pages_dir) |> String.replace_suffix(".lynx", "")
+    rel = file |> Path.expand() |> Path.relative_to(pages_dir) |> SourceFile.without_extension()
     segs = String.split(rel, "/") |> Enum.map(&kebab_case/1)
 
     base_segs =

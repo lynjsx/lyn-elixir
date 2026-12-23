@@ -13,7 +13,7 @@ defmodule Lyn.ScaffoldTest do
   alias Lyn.Testing.{AppTester, TestResponse}
 
   @node System.find_executable("node")
-  @keys ~w(name sources pages components public cache navigation bootstrap database migrations port)
+  @keys ~w(name sources pages components extension public cache navigation bootstrap database migrations port)
 
   setup do
     DevApp.reset()

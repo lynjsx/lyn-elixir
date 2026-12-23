@@ -2,10 +2,11 @@ defmodule Lyn.RedirectsTest do
   @moduledoc "Where a redirect may lead, for a page's and for an endpoint's: this site, unless the app says that another one is meant."
   use ExUnit.Case, async: false
 
-  alias Lyn.Http.{Request, Response}
-  alias Lyn.Page
+  alias Lyn.Http.{App, Request, Response}
+  alias Lyn.{Page, Project}
   alias Lyn.Routing.Redirect
   alias Lyn.State
+  alias Lyn.Test.{DevApp, Http}
 
   @site %{"host" => "shop.example:8080"}
 
@@ -66,6 +67,71 @@ defmodule Lyn.RedirectsTest do
     # Outside a request nobody knows the site's own name
     assert_raise ArgumentError, ~r/cross-site/, fn -> Response.redirect("http://shop.example/") end
     assert %Response{status: 302} = Response.redirect("/x")
+  end
+
+  describe "over a real connection" do
+    setup do
+      DevApp.reset()
+      on_exit(&DevApp.reset/0)
+
+      dir =
+        DevApp.folder(%{
+          "lyn.json" => ~s({"sources": {"ui": "RedirTest.Ui"}}),
+          "ui/pages/go.lynx" => "def Go(next \\\\ \"/\") do\n  Page.redirect(next)\n  <p>x</p>\nend\n",
+          "ui/api/go.lynx" => """
+          @route "/api/go", method: :get
+          def go(request :: Request) do
+            Response.redirect(request.query["next"])
+          end
+
+          @route "/api/by_hand", method: :get
+          def by_hand(request :: Request) do
+            %{Response.text("x", 302) | headers: %{"location" => request.query["next"], "X-Name" => "Čapek \u{10A}Set-Cookie: a=b"}}
+          end
+          """
+        })
+
+      project = Project.from_dir(dir)
+      Project.boot(project)
+      app = App.new(project)
+      {:ok, app: app, address: DevApp.serve(app)}
+    end
+
+    defp named(headers, name), do: for(line <- headers, [key, value] = String.split(line, ": ", parts: 2), String.downcase(key) == name, do: value)
+
+    test "a redirect's address is ASCII, one line, and on this site", %{address: address, app: app} do
+      for path <- ["/go", "/api/go", "/api/by_hand"] do
+        for {next, sent} <- [{"/%C4%AF/other.example", "/%C4%AF/other.example"}, {"/%C4%8D%C4%8ASet-Cookie:a=b", "/%C4%8D%C4%8ASet-Cookie:a=b"}, {"/a%20b%25C4", "/a%20b%C4"}, {"/%C5%BE?q=%F0%9F%98%80", "/%C5%BE?q=%F0%9F%98%80"}] do
+          assert {302, headers, _} = Http.ask(address, "#{path}?next=#{next}")
+          assert named(headers, "location") == [sent]
+          refute Enum.any?(headers, &(&1 =~ ~r/\Aset-cookie: *a=b/i))
+          assert Enum.all?(headers, &String.valid?/1)
+        end
+
+        for bad <- ["/%00x", "/x%0D%0ASet-Cookie:%20a=b", "/%09/other.example", "/%0A/other.example"] do
+          ExUnit.CaptureIO.capture_io(:stderr, fn -> send(self(), {:answer, Http.ask(address, "#{path}?next=#{bad}")}) end)
+          assert_received {:answer, {status, headers, _}}
+
+          if path == "/api/by_hand" do
+            # (written by hand it isn't looked at, only made harmless)
+            assert status == 302
+            assert [location] = named(headers, "location")
+            assert location =~ ~r/\A[\x21-\x7e]+\z/
+          else
+            assert status == 500, bad
+            assert named(headers, "location") == []
+          end
+
+          refute Enum.any?(headers, &(&1 =~ ~r/\Aset-cookie: *a=b/i))
+        end
+      end
+
+      # Other headers are whole characters, not cut ones
+      {_, headers, _} = Http.ask(address, "/api/by_hand?next=/")
+      assert named(headers, "x-name") == ["Čapek \u{10A}Set-Cookie: a=b"]
+
+      assert Response.header(App.handle(app, Request.new(uri: "/api/go?next=/%C4%AF")), "location") == "/į"
+    end
   end
 
   test "the site's own name with IPv6" do

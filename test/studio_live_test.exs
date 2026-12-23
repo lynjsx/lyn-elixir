@@ -223,11 +223,12 @@ defmodule Lyn.StudioLiveTest do
       # Whether somebody must sign in is in the database too: without an answer nobody comes in
       for action <- ["schema", "docs", "rbac"] do
         response = call(client, "/_lyn/admin/api/" <> action, admin_headers(), nil)
-        assert {500, %{"ok" => false, "error" => "file is not a database"}} == {TestResponse.status(response), TestResponse.json(response)}
+        assert {503, %{"ok" => false, "error" => "The database can't be reached" <> _ = why}} = {TestResponse.status(response), TestResponse.json(response)}
+        refute why =~ "not a database"
         assert TestResponse.header(response, "cache-control") == "no-store"
       end
 
-      assert {500, "file is not a database"} == refused(client, :admin, "rbac/roles", %{"name" => "x"})
+      assert {503, "The database can't be reached" <> _} = refused(client, :admin, "rbac/roles", %{"name" => "x"})
 
       Db.disconnect("default")
       File.rm!(file)

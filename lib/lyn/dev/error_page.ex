@@ -132,7 +132,7 @@ defmodule Lyn.Dev.ErrorPage do
       cond do
         f == "" -> nil
         mapped != nil -> {mapped, l}
-        String.ends_with?(f, ".lynx") -> {f, l}
+        Lyn.Compiler.SourceFile.source?(f) -> {f, l}
         true -> nil
       end
     end)

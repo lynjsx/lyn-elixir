@@ -522,7 +522,7 @@ the newest one counts.
 
 ### Functions in another file
 
-Each file becomes a module named after it, with `Lynx` at the end: `ui/actions/todos.lynx` is `App.Ui.Actions.TodosLynx`. Alias it, and
+Each file becomes a module named after it, with `Lynx` at the end: `ui/actions/todos.lynx` is `App.Ui.Actions.TodosLynx`, and so is `ui/actions/todos.lex`. Alias it, and
 call its functions in handlers and on the server alike:
 
 ```elixir

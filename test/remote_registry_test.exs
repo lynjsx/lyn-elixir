@@ -296,7 +296,7 @@ defmodule Lyn.RemoteRegistryTest do
       assert install.("badge.lynx", []) =~ "Cannot read #{lock}"
       File.rmdir!(lock)
 
-      assert install.("a.md", []) =~ "Only .lynx or .lyn-ui.json"
+      assert install.("a.md", []) =~ "Only .lynx, .lex or .lyn-ui.json"
       assert install.("badge.lynx", commit: "main") =~ "Not a full commit id"
       assert install.("big.lynx", []) =~ "larger than 200000 bytes"
       assert install.("none.lynx", []) =~ "has no component in its source"

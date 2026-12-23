@@ -34,13 +34,13 @@ defmodule Lyn.Dev.PortInfo do
   @doc "The repository of components that the Online Explorer shows first."
   def components_repo, do: @components_repo
 
-  def framework do
+  def framework(project \\ nil) do
     %{
       "name" => "Lyn Elixir",
       "id" => "lyn-elixir",
       "lang" => "elixir",
       "version" => Lyn.version(),
-      "fileExt" => ".lynx",
+      "fileExt" => "." <> if(project, do: project.extension, else: "lynx"),
       "runtime" => "Elixir",
       "runtimeVersion" => System.version(),
       "componentsRepo" => @components_repo,
@@ -87,7 +87,7 @@ defmodule Lyn.Dev.PortInfo do
       "emptyTitle" => "Quickstart — Mark Endpoints &amp; Functions with @admin",
       "emptyIntro" =>
         "No admin endpoints or functions were discovered yet. Put <code>@admin group: ...</code> above any <code>@route</code> endpoint, server function" <>
-          " or plain function in a <code>.lynx</code> file (or create routes under <code>/api/admin/*</code>):",
+          " or plain function in a <code>.lynx</code> or <code>.lex</code> file (or create routes under <code>/api/admin/*</code>):",
       "emptyCode" => """
       # ui/api/admin.lynx
       @admin group: "Users", type: :table, title: "All Users"
@@ -119,10 +119,10 @@ defmodule Lyn.Dev.PortInfo do
       """,
       "permissionAttr" => "@permission",
       "rbacDbWarn" =>
-        "<strong>Database not connected:</strong> Discovered Permission Objects from <code>.lynx</code> files are shown read-only." <>
+        "<strong>Database not connected:</strong> Discovered Permission Objects from the project's <code>.lynx</code> and <code>.lex</code> files are shown read-only." <>
           " Connect a database with <code>Lyn.Db.connect/1</code>, or <code>\"database\"</code> in lyn.json, to create Roles and User Groups.",
       "rbacNoPermissions" =>
-        "No permission objects match. Add <code>&lt;div permission=\"key\"&gt;</code> or <code>is_allowed(\"key\")</code> in a <code>.lynx</code> component," <>
+        "No permission objects match. Add <code>&lt;div permission=\"key\"&gt;</code> or <code>is_allowed(\"key\")</code> in a component," <>
           " <code>@permission \"key\"</code> above a function, or define a custom permission object in the Permission Objects tab."
     }
   end

@@ -1,10 +1,10 @@
 defmodule Lyn.Project do
   @moduledoc """
-  A project: its folder, and what its `lyn.json` says (see `Lyn.Project.Config`). Discovering `.lynx` files, running incremental compilation + BEAM loading, `check/1`,
+  A project: its folder, and what its `lyn.json` says (see `Lyn.Project.Config`). Discovering its source files (`Lyn.Compiler.SourceFile`), running incremental compilation + BEAM loading, `check/1`,
   `refresh/1`, `freeze/1`, `clear/1`, and mapping compiled files back to `.lynx` sources.
   """
 
-  alias Lyn.Compiler.{CompileError, FileCompiler}
+  alias Lyn.Compiler.{CompileError, FileCompiler, SourceFile}
   alias Lyn.Db
   alias Lyn.Project.Config
   alias Lyn.Routing.RouteTable
@@ -19,6 +19,7 @@ defmodule Lyn.Project do
             cache_dir: nil,
             pages_dir: nil,
             components_dir: nil,
+            extension: "lynx",
             public_dir: nil,
             navigation: "spa",
             bootstrap: nil,
@@ -47,6 +48,7 @@ defmodule Lyn.Project do
       cache_dir: config.cache,
       pages_dir: config.pages,
       components_dir: config.components,
+      extension: config.extension,
       public_dir: config.public,
       navigation: config.navigation,
       bootstrap: config.bootstrap,
@@ -116,7 +118,7 @@ defmodule Lyn.Project do
 
   defp target(proj, dir, name) do
     dir = dir || Path.expand(Path.join(proj.first_source || "ui", name), proj.root)
-    {dir, namespace_for_file(proj, Path.join(dir, "x.lynx"))}
+    {dir, namespace_for_file(proj, Path.join(dir, "x." <> proj.extension))}
   end
 
   @doc "A path as Studio and the command line show it: from the project's folder, when it is in there."
@@ -152,7 +154,7 @@ defmodule Lyn.Project do
       dir = Path.expand(rel, root)
 
       if File.dir?(dir) do
-        Path.wildcard(Path.join([dir, "**", "*.lynx"]))
+        dir |> SourceFile.pattern(deep: true) |> Path.wildcard()
       else
         []
       end
@@ -176,7 +178,7 @@ defmodule Lyn.Project do
         true -> 7
       end
 
-    {tier, if(String.ends_with?(low, "team.lynx") or String.ends_with?(low, "catalog.lynx"), do: 0, else: 1), file}
+    {tier, if(String.ends_with?(SourceFile.without_extension(low), ["team", "catalog"]), do: 0, else: 1), file}
   end
 
   def namespace_for_file(%__MODULE__{root: root, sources: sources}, file) do
@@ -236,7 +238,7 @@ defmodule Lyn.Project do
     {units, problems} =
       files |> Enum.map(&check_file(proj, &1)) |> Enum.split_with(&is_struct/1)
 
-    problems = List.flatten(problems)
+    problems = List.flatten(problems) ++ RouteTable.twice(proj, units)
     names = if problems == [] and Keyword.get(opts, :names, false), do: check_names(proj, units), else: []
     %{files: length(files), checked: files, problems: config_problems(proj) ++ problems ++ names}
   end
@@ -325,8 +327,10 @@ defmodule Lyn.Project do
       end)
 
     # Files that were there the last time: what they had isn't there any more either
-    for {file, %{unit: %{} = unit}} <- prev_cache, file not in files, do: forget_file(unit)
+    kept = MapSet.new(all_units, & &1.module_name)
+    for {file, %{unit: %{} = unit}} <- prev_cache, file not in files, do: forget_file(unit, unit.module_name in kept)
 
+    errors = errors ++ for(%{file: file, line: line, message: message} <- RouteTable.twice(proj, all_units), do: %CompileError{message: message, file: file, line: line, column: 1})
     State.put_global(:project_compiled, proj.root, new_cache)
     State.put_global(:project_errors, proj.root, errors)
 
@@ -400,11 +404,16 @@ defmodule Lyn.Project do
     :ok
   end
 
-  defp forget_file(unit) do
+  # A renamed file may have the same module still, which is loaded from the new one by now
+  defp forget_file(unit, renamed?) do
     forget_names(unit, %{components: [], server_functions: []})
     module = Module.concat([unit.module_name])
-    :code.purge(module)
-    :code.delete(module)
+
+    if not renamed? do
+      :code.purge(module)
+      :code.delete(module)
+    end
+
     :ok
   end
 

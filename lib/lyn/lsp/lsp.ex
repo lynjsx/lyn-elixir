@@ -63,7 +63,7 @@ defmodule Lyn.Lsp.Analyzer do
   def completions(_uri, text, _pos) do
     local_comps =
       Regex.scan(~r/\b(?:def|defcomponent)\s+([A-Z][A-Za-z0-9_]*)/, text)
-      |> Enum.map(fn [_, name] -> %{"label" => name, "kind" => 7, "detail" => ".lynx Component"} end)
+      |> Enum.map(fn [_, name] -> %{"label" => name, "kind" => 7, "detail" => "Component of this file"} end)
 
     local_fns =
       Regex.scan(~r/\bdef\s+([a-z_][A-Za-z0-9_]*)/, text)

@@ -127,8 +127,9 @@ defmodule Lyn.DevServerTest do
           assert see(app, "/") =~ "undefined variable"
         end)
 
-      # Compiled once, not at every request
-      assert length(String.split(log, "undefined variable \"missing\"")) == 2
+      # Compiled once, not at every request: the compiler says it once, and each request says why it has no page
+      assert length(String.split(log, "error: undefined variable \"missing\"")) == 2
+      assert length(String.split(log, "[lyn] GET /: ")) == 3
       # Without the development tools, visitors get the last version that worked
       ExUnit.CaptureIO.capture_io(:stderr, fn -> assert see(%{app | hmr: nil}, "/") =~ "<b>first</b>" end)
       write(dir, "ui/parts/card.lynx", "def Card() do\n  <b>second one</b>\nend\n")

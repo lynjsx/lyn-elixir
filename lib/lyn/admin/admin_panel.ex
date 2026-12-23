@@ -267,7 +267,7 @@ defmodule Lyn.Admin.AdminPanel do
       "loggedIn" => access.user != nil,
       "loginAvailable" => known(fn -> Access.backend(panel) != nil end) == {:ok, true},
       "user" => SignIn.shown(access.user),
-      "framework" => PortInfo.framework(),
+      "framework" => PortInfo.framework(panel.project),
       "features" => PortInfo.admin_features(),
       "text" => PortInfo.admin_text(),
       "rbacSummary" => rbac_summary(panel),

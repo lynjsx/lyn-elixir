@@ -10,7 +10,7 @@ defmodule Lyn.Cli.Application do
 
   alias Lyn.{Project, Queue, Schedule}
   alias Lyn.Cli.{AppScaffold, Reports, Scaffold, UiScaffold}
-  alias Lyn.Compiler.FileCompiler
+  alias Lyn.Compiler.{FileCompiler, SourceFile}
   alias Lyn.Config.Env
   alias Lyn.Db.Migrator
   alias Lyn.Dev.Activity
@@ -21,7 +21,7 @@ defmodule Lyn.Cli.Application do
   alias Lyn.Ui.UiKit
 
   @value_flags MapSet.new(~w(
-    arch author description dir fields format host lease max-jobs name os
+    arch author description dir ext fields format host lease max-jobs name os
     out out-ex out-js port preset queue release replicas root service sleep
     steps tags title to version
   ))
@@ -82,7 +82,7 @@ defmodule Lyn.Cli.Application do
         true -> Map.get(flags, "preset", "default")
       end
 
-    files = rescue_message(fn -> AppScaffold.create_app(resolve_cwd_path(dir), preset) end)
+    files = rescue_message(fn -> AppScaffold.create_app(resolve_cwd_path(dir), preset, Map.get(flags, "ext", "lynx")) end)
     IO.puts("Created Lyn Elixir (#{preset}) app in #{dir} (#{length(files)} files).")
     0
   end
@@ -106,7 +106,7 @@ defmodule Lyn.Cli.Application do
     root_comp = Map.get(flags, "root")
     title = Map.get(flags, "title", "Lyn App")
 
-    if File.regular?(target) and String.ends_with?(target, ".lynx") do
+    if File.regular?(target) and SourceFile.source?(target) do
       File.mkdir_p!(out_dir)
       compiled = FileCompiler.compile_and_load!(File.read!(target), file: target)
       comp = root_comp || (List.last(compiled.components) && List.last(compiled.components).fqn)
@@ -147,7 +147,7 @@ defmodule Lyn.Cli.Application do
     Lyn.Dev.ErrorPage.log_to_terminal()
 
     {app, port} =
-      if File.regular?(target) and String.ends_with?(target, ".lynx") do
+      if File.regular?(target) and SourceFile.source?(target) do
         proj = Project.from_file(target, root: flags["root"])
         port = given || 8080
         Project.boot(proj)
@@ -207,7 +207,7 @@ defmodule Lyn.Cli.Application do
     format = Map.get(flags, "format", "text")
 
     res =
-      if File.regular?(target) and String.ends_with?(target, ".lynx") do
+      if File.regular?(target) and SourceFile.source?(target) do
         target |> Project.from_file() |> Project.check(names: true)
       else
         target |> load_project() |> Project.check(names: true)
@@ -245,7 +245,7 @@ defmodule Lyn.Cli.Application do
   defp dispatch("make", [name | rest], flags) do
     proj = load_project(resolve_target(List.first(rest)))
     {folder, _namespace} = Project.components_target(proj)
-    file = rescue_message(fn -> Scaffold.component(name, folder, island: Map.has_key?(flags, "island")) end)
+    file = rescue_message(fn -> Scaffold.component(name, folder, island: Map.has_key?(flags, "island"), extension: proj.extension) end)
     IO.puts("Created #{Project.display(proj, file)}")
     0
   end
@@ -301,7 +301,7 @@ defmodule Lyn.Cli.Application do
 
   defp dispatch("ui:export", [file | _], flags) do
     path = resolve_cwd_path(file)
-    out = resolve_cwd_path(Map.get(flags, "out", "dist/ui/#{Path.basename(path, ".lynx")}.lyn-ui.json"))
+    out = resolve_cwd_path(Map.get(flags, "out", "dist/ui/#{SourceFile.name(path)}.lyn-ui.json"))
     bundle = UiKit.export(path, out, flags)
     IO.puts("Exported #{bundle["name"]} v#{bundle["version"]} -> #{out}")
     0
@@ -571,10 +571,10 @@ defmodule Lyn.Cli.Application do
 
   defp help_text do
     """
-    Lyn Elixir (lynx v#{Lyn.version()}) — Full-stack Elixir + JSX (.lynx) framework
+    Lyn Elixir (lynx v#{Lyn.version()}) — Full-stack Elixir + JSX (.lynx, .lex) framework
 
     Usage:
-      lynx new <dir> [--minimal|--api|--saas]    Scaffold a new Lyn Elixir project
+      lynx new <dir> [--minimal|--api|--saas] [--ext=lynx|lex]  Scaffold a new Lyn Elixir project
       lynx serve [target] [--host=127.0.0.1] [--port=N] [--split] [--replicas=N] [--service=name] [--no-hot]
       lynx check [target] [--format=text|github|json]
       lynx list [target] [--json]

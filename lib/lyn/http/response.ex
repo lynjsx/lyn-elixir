@@ -132,6 +132,19 @@ defmodule Lyn.Http.Response do
     end)
   end
 
+  @doc """
+  The headers as they are written, by name. A redirect's address goes out with every character outside of ASCII
+  percent-encoded: cut to one byte, U+012F would be a slash and U+010A a line break. Other values are whole UTF-8.
+  """
+  def wire_headers(%__MODULE__{headers: headers}) do
+    for {name, value} <- headers, into: %{} do
+      {name, if(String.downcase(name) == "location", do: encoded_address(to_string(value)), else: validate_header_val!(name, value))}
+    end
+  end
+
+  # (what is encoded already stays as it is)
+  defp encoded_address(url), do: for(<<byte <- url>>, into: "", do: if(byte in 0x21..0x7E, do: <<byte>>, else: "%" <> Base.encode16(<<byte>>)))
+
   def validate_headers!(headers) when is_map(headers) or is_list(headers) do
     Enum.reduce(headers, %{}, fn {k, v}, acc ->
       n = validate_header_name!(k)

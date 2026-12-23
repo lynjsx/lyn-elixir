@@ -24,7 +24,7 @@ defmodule Lyn.Compiler.FileCompiler do
      for static components and inline V3 source maps for dev mode.
   """
 
-  alias Lyn.Compiler.{ClientEmitter, CompiledFile, CompileError, Flow, JsxParser, SourceMap}
+  alias Lyn.Compiler.{ClientEmitter, CompiledFile, CompileError, Flow, JsxParser, SourceFile, SourceMap}
   alias Lyn.Compiler.JsxAst.{Attribute, Element, Expr, Text}
 
   @doc """
@@ -65,6 +65,7 @@ defmodule Lyn.Compiler.FileCompiler do
     # 5. Collect top-level declarations (components + server functions + imports/aliases) with attributes
     {decls, preamble_asts} = collect_declarations(body_stmts, comp_names_set, actual_ns, file)
 
+    if actual_mod == module_name, do: refuse_same_module(file)
     refuse_same_names(decls, actual_ns, namespace, file)
 
     comp_map =
@@ -536,7 +537,7 @@ defmodule Lyn.Compiler.FileCompiler do
 
     if File.regular?(file) do
       others =
-        for other <- file |> Path.dirname() |> Path.join("*.lynx") |> Path.wildcard(),
+        for other <- file |> Path.dirname() |> SourceFile.pattern() |> Path.wildcard(),
             Path.expand(other) != Path.expand(file),
             {other_ns, names} = names_in(other),
             (other_ns || folder_ns) == ns,
@@ -553,6 +554,24 @@ defmodule Lyn.Compiler.FileCompiler do
           file: file,
           line: decl.line
       end
+    end
+
+    :ok
+  end
+
+  # `card.lynx` beside `card.lex`: both would be the module CardLynx
+  defp refuse_same_module(file) do
+    own = Path.basename(file)
+
+    with true <- SourceFile.source?(file) and File.regular?(file),
+         other when other != nil <-
+           Enum.find(SourceFile.extensions(), &("#{SourceFile.name(file)}.#{&1}" != own and File.regular?("#{SourceFile.without_extension(file)}.#{&1}"))),
+         other = "#{SourceFile.without_extension(file)}.#{other}",
+         {nil, _names} <- names_in(other) do
+      raise CompileError,
+        message: "#{own} and #{Path.basename(other)} have the same name, so one would replace the other. Remove one, or give it another name",
+        file: file,
+        line: 1
     end
 
     :ok
@@ -1486,11 +1505,12 @@ defmodule Lyn.Compiler.FileCompiler do
   defp derive_module_name(namespace, file) do
     base =
       file
-      |> Path.basename(".lynx")
+      |> SourceFile.name()
       |> String.replace(~r/[^A-Za-z0-9_]+/, "_")
       |> Macro.camelize()
 
     base = if base == "" or not Regex.match?(~r/^[A-Z]/, base), do: "File#{base}", else: base
+    # (with either extension, so that renaming a file changes nothing for those that call its functions)
     "#{namespace}.#{base}Lynx"
   end
 

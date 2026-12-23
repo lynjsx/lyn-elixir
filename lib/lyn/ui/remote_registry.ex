@@ -5,7 +5,7 @@ defmodule Lyn.Ui.RemoteRegistry do
   Each has a folder of its own:
 
       components/<Name>/            (or components/<Category>/<Name>/)
-        component/<Name>.lynx       the component to install
+        component/<Name>.lynx       the component to install (.lynx or .lex, like the demo)
         demo/Demo.lynx              how it is used
         docs/README.md, faq/FAQ.md, preview/preview.svg
 
@@ -16,6 +16,7 @@ defmodule Lyn.Ui.RemoteRegistry do
   downloaded and of the installed file. The same file of the same commit must have the same hash the next time.
   """
 
+  alias Lyn.Compiler.SourceFile
   alias Lyn.Dev.PortInfo
   alias Lyn.Http.{Outbound, SafeJson}
   alias Lyn.Project
@@ -293,7 +294,7 @@ defmodule Lyn.Ui.RemoteRegistry do
   """
   def install_pinned(file, dest_dir, opts \\ []) when is_binary(file) do
     file = String.trim_leading(file, "/")
-    if not component_file?(file), do: raise(ArgumentError, "Only .lynx or .lyn-ui.json component files can be installed: #{inspect(file)}")
+    if not component_file?(file), do: raise(ArgumentError, "Only .lynx, .lex or .lyn-ui.json component files can be installed: #{inspect(file)}")
     commit = Keyword.get(opts, :commit)
     if commit != nil and not commit?(commit), do: raise(ArgumentError, "Not a full commit id: #{inspect(commit)}")
 
@@ -309,8 +310,8 @@ defmodule Lyn.Ui.RemoteRegistry do
       if read["kind"] == "bundle" do
         UiKit.install(read["bundle"] || read["source"], dest_dir, overwrite: force, project: project)
       else
-        name = file |> Path.basename(".lynx") |> Macro.camelize() |> UiKit.component_name!()
-        dest = Path.join(dest_dir, UiKit.file_name(name))
+        name = file |> SourceFile.name() |> Macro.camelize() |> UiKit.component_name!()
+        dest = UiKit.file(name, dest_dir, project)
         UiKit.check!(read["source"], name, dest, project)
         UiKit.write_new(dest, read["source"], force)
         dest
@@ -474,7 +475,7 @@ defmodule Lyn.Ui.RemoteRegistry do
 
   defp commit?(text), do: Regex.match?(~r/\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/i, text)
 
-  defp component_file?(file), do: safe_path?(file) and String.ends_with?(file, [".lynx", ".lyn-ui.json"])
+  defp component_file?(file), do: safe_path?(file) and (SourceFile.source?(file) or String.ends_with?(file, ".lyn-ui.json"))
   defp asset_file?(file), do: component_file?(file) or (safe_path?(file) and String.ends_with?(file, ".md"))
   defp image_file?(file), do: safe_path?(file) and String.ends_with?(String.downcase(file), [".svg", ".png", ".jpg", ".jpeg", ".webp"])
 
@@ -496,7 +497,7 @@ defmodule Lyn.Ui.RemoteRegistry do
   defp text(value, _) when is_number(value), do: to_string(value)
   defp text(_, default), do: default
 
-  defp component_name(file), do: file |> Path.basename() |> String.replace_suffix(".lyn-ui.json", "") |> String.replace_suffix(".lynx", "") |> Macro.camelize()
+  defp component_name(file), do: file |> Path.basename() |> String.replace_suffix(".lyn-ui.json", "") |> SourceFile.without_extension() |> Macro.camelize()
   defp kind(file), do: if(String.ends_with?(file, ".lyn-ui.json"), do: "bundle", else: "lyn")
   defp owner(repo), do: repo |> String.split("/") |> hd()
   defp upcase_first(text), do: String.upcase(String.slice(text, 0, 1)) <> String.slice(text, 1..-1//1)

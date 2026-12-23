@@ -138,7 +138,7 @@ defmodule Lyn.Integration.Plug do
   end
 
   defp put_headers(conn, plug, resp) do
-    {cookies, headers} = Enum.split_with(resp.headers, fn {k, _} -> String.downcase(k) == "set-cookie" end)
+    {cookies, headers} = Enum.split_with(Response.wire_headers(resp), fn {k, _} -> String.downcase(k) == "set-cookie" end)
     conn = Enum.reduce(headers, conn, fn {k, v}, acc -> plug.put_resp_header(acc, String.downcase(k), v) end)
 
     case Enum.map(cookies, &elem(&1, 1)) ++ resp.cookies do

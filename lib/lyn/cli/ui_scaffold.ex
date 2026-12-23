@@ -9,6 +9,7 @@ defmodule Lyn.Cli.UiScaffold do
   """
 
   alias Lyn.{Db, Project}
+  alias Lyn.Compiler.SourceFile
   alias Lyn.Db.Schema
   alias Lyn.Dev.Tables
   alias Lyn.Ui.UiKit
@@ -52,7 +53,7 @@ defmodule Lyn.Cli.UiScaffold do
     {singular, plural, table, columns} = names(String.trim(model))
     fields = fields(model, given, columns)
     {folder, namespace} = Project.pages_target(project)
-    path = Path.join(folder, Macro.underscore(plural) <> ".lynx")
+    path = SourceFile.target(folder, Macro.underscore(plural), project.extension)
     force = Keyword.get(opts, :force, false)
     virtual = Keyword.get(opts, :virtual, false)
     if File.exists?(path) and not force, do: raise(ArgumentError, "CRUD page already exists: #{path} (pass force to overwrite)")

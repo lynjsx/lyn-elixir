@@ -7,6 +7,7 @@ defmodule Lyn.Project.Config do
   would run without its sign-in and access rules. Unknown keys are ignored; one that looks like a misspelled one is named.
   """
 
+  alias Lyn.Compiler.SourceFile
   alias Lyn.State
 
   defstruct name: nil,
@@ -14,6 +15,7 @@ defmodule Lyn.Project.Config do
             first_source: nil,
             pages: nil,
             components: nil,
+            extension: "lynx",
             public: nil,
             cache: nil,
             navigation: "spa",
@@ -53,6 +55,7 @@ defmodule Lyn.Project.Config do
       first_source: first,
       pages: if(values["pages"] == false, do: nil, else: folder(root, values["pages"]) || inside(root, first, "pages")),
       components: folder(root, values["components"]) || inside(root, first, "components"),
+      extension: values["extension"] || hd(SourceFile.extensions()),
       public: folder(root, values["public"]) || existing(Path.join(root, "public")),
       cache: Path.expand(values["cache"] || ".lyn-cache", root),
       navigation: if(values["navigation"] in ["mpa", "ssr"], do: "mpa", else: "spa"),
@@ -154,6 +157,7 @@ defmodule Lyn.Project.Config do
       {"name", "the app's name, a text", &(is_binary(&1) and String.valid?(&1) and String.trim(&1) != "")},
       {"pages", "the path of a folder, or false for none", &(&1 == false or path?(&1))},
       {"components", "the path of a folder", &path?/1},
+      {"extension", "\"lynx\" or \"lex\"", &(&1 in SourceFile.extensions())},
       {"public", "the path of a folder", &path?/1},
       {"cache", "the path of a folder", &path?/1},
       {"navigation", "\"spa\" or \"mpa\"", &(&1 in ["spa", "mpa", "ssr"])},

@@ -70,6 +70,11 @@ defmodule Lyn.PlugAdapterTest do
       %{"name" => file.name, "size" => file.size, "type" => file.mime_type, "title" => title}
     end
 
+    @route "/api/away", method: :get
+    def away(request :: Request) do
+      Response.redirect(request.query["next"])
+    end
+
     @route "/api/form", method: :post
     def form(request :: Request) do
       request.form
@@ -115,6 +120,11 @@ defmodule Lyn.PlugAdapterTest do
     conn = call(app, rpc() ++ [unread: String.duplicate("x", 1_500_000), piece: 200_000])
     assert conn.status == 413
     assert byte_size(conn.unread) > 0
+  end
+
+  test "a redirect's address is written in ASCII", %{app: app} do
+    conn = call(app, request_path: "/api/away", query_string: "next=/%C4%AF/other.example")
+    assert {conn.status, List.keyfind(conn.resp_headers, "location", 0)} == {302, {"location", "/%C4%AF/other.example"}}
   end
 
   test "every cookie of an answer is sent, and the app's own stay", %{app: app} do

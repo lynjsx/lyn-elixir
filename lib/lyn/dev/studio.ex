@@ -11,6 +11,7 @@ defmodule Lyn.Dev.Studio do
 
   alias Lyn.{Auth, Cache, Db, Live, Project, Queue, Schedule}
   alias Lyn.Cli.UiScaffold
+  alias Lyn.Compiler.SourceFile
   alias Lyn.Config.Env
   alias Lyn.Db.{Migrator, Schema}
   alias Lyn.Dev.{Activity, Gate, Mask, PortInfo, Profiler, RunNow, SharedPages, SqlGuard, Tables}
@@ -127,7 +128,7 @@ defmodule Lyn.Dev.Studio do
   end
 
   @doc """
-  Whether this visitor's pages come with source maps, which hold the whole `.lynx` file: the developer's do, at a name that
+  Whether this visitor's pages come with source maps, which hold the whole source file: the developer's do, at a name that
   a website can't point at this machine. A guard has no say, and without Studio the names are the same.
   """
   def shows_source?(studio, %Request{} = req) do
@@ -278,7 +279,7 @@ defmodule Lyn.Dev.Studio do
       "lastCompile" => Profiler.last_compile(studio.profiler),
       "refreshMs" => refresh_ms,
       "env" => Env.partly_masked(),
-      "framework" => PortInfo.framework(),
+      "framework" => PortInfo.framework(studio.project),
       "features" => PortInfo.studio_features(),
       "text" => PortInfo.studio_text()
     }
@@ -656,7 +657,7 @@ defmodule Lyn.Dev.Studio do
         component = RemoteRegistry.preview(file, remote(req))
         # (of the same commit)
         usage = RemoteRegistry.preview(demo, Keyword.put(remote(req), :branch, component["commit"]))
-        name = file |> Path.basename() |> String.replace(~r/\.(lynx|lyn-ui\.json)\z/, "")
+        name = file |> Path.basename() |> String.replace_suffix(".lyn-ui.json", "") |> SourceFile.without_extension()
         Response.html(RemoteDemo.render(component["source"], usage["source"], name <> " Demo"), 200, RemoteDemo.headers())
       rescue
         e -> Response.text(Mask.secrets(Exception.message(e)), 500, RemoteDemo.headers())
@@ -691,7 +692,7 @@ defmodule Lyn.Dev.Studio do
     name = body |> JsonBody.text("name") |> String.trim()
     force = JsonBody.flag(body, "force")
     {folder, _} = Project.components_target(studio.project)
-    if name == "", do: refuse("Component name is required", 400), else: installed(studio, UiKit.add(name, folder, overwrite: force))
+    if name == "", do: refuse("Component name is required", 400), else: installed(studio, UiKit.add(name, folder, overwrite: force, project: studio.project))
   end
 
   defp api("ui/install", studio, req) do
@@ -717,7 +718,7 @@ defmodule Lyn.Dev.Studio do
     meta = Map.new(["name", "version", "author", "description"], &{&1, JsonBody.text(body, &1)})
 
     if file == "" or String.contains?(file, ["..", <<0>>]) do
-      refuse("Valid project .lynx file is required", 400)
+      refuse("A .lynx or .lex file of the project is required", 400)
     else
       path = Path.expand(file, studio.project.root)
 
@@ -725,7 +726,7 @@ defmodule Lyn.Dev.Studio do
       if path in Project.source_files(studio.project) and Project.inside?(studio.project, path) do
         %{"ok" => true, "bundle" => UiKit.export(path, nil, meta, project: studio.project)}
       else
-        refuse("Only .lynx files inside configured project sources can be exported", 404)
+        refuse("Only .lynx and .lex files inside configured project sources can be exported", 404)
       end
     end
   end

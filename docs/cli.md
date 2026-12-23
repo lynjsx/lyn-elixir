@@ -32,6 +32,7 @@ Options are written `--port=4000` or `--port 4000`. A command that fails exits w
 
 ```bash
 lynx new my-app            # or --minimal, --api, --saas
+lynx new my-app --ext=lex  # its source files end in .lex, not in .lynx
 ```
 
 See [Project Structure](project-structure.md#what-lynx-new-writes) for what each makes. The folder has to be new or empty; what `git init` and `mix new` put there may stay.
@@ -62,7 +63,7 @@ lynx check
 ```
 
 ```text
-OK: 12 .lynx file(s) checked, 0 problems.
+OK: 12 source file(s) checked, 0 problems.
 ```
 
 With `--format=github`, GitHub Actions shows each mistake at its line. `--format=json` is for other programs. The exit code is 1 when there is a mistake.
@@ -147,7 +148,7 @@ Read the two files to see what the server and the browser get.
 | `lynx make:migration create_notes_table` | `database/migrations/<time>_create_notes_table.exs` |
 | `lynx make:crud Note` | `ui/pages/notes.lynx`: a page to search, sort, add, edit and delete rows, and a migration when there is no such table yet |
 
-They go to the folders that `lyn.json` names: `components`, `pages` and `migrations`. A file that is there stays.
+They go to the folders that `lyn.json` names: `components`, `pages` and `migrations`. A file that is there stays. With `"extension": "lex"` in `lyn.json` source files end in `.lex`: see [File extensions](project-structure.md#file-extensions).
 
 A folder at the end names another app: `lynx make:model Note ../shop`.
 

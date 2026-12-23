@@ -5,6 +5,7 @@ defmodule Lyn.Cli.AppScaffold do
   and `saas` (the default with projects and settings).
   """
 
+  alias Lyn.Compiler.SourceFile
   alias Lyn.Ui.UiKit
 
   @presets ~w(default minimal api saas)
@@ -14,17 +15,23 @@ defmodule Lyn.Cli.AppScaffold do
 
   def presets, do: @presets
 
-  @doc "Writes a new app into a new or empty folder. Returns the paths of its files."
-  def create_app(target_dir, preset \\ "default") do
+  @doc "Writes a new app into a new or empty folder, with source files that end in `extension`. Returns the paths of its files."
+  def create_app(target_dir, preset \\ "default", extension \\ "lynx") do
     preset = preset |> to_string() |> String.trim() |> String.downcase()
     if preset not in @presets, do: raise(ArgumentError, "Unknown preset '#{preset}'. Valid presets: #{Enum.join(@presets, ", ")}")
+
+    if extension not in SourceFile.extensions(), do: raise(ArgumentError, "Unknown extension '#{extension}': Lyn's source files end in .lynx or .lex")
 
     dir = Path.expand(target_dir)
     if File.exists?(dir) and not File.dir?(dir), do: raise(RuntimeError, "'#{dir}' is a file, not a folder")
     # (where `git init` or `mix new` ran first: their files stay as they are)
     if File.dir?(dir) and File.ls!(dir) -- @kept != [], do: raise(RuntimeError, "Target directory '#{dir}' is not empty")
 
-    files = dir |> app_name(preset) |> base_files() |> Map.merge(preset_files(preset))
+    files =
+      for {path, content} <- dir |> app_name(preset) |> base_files(extension) |> Map.merge(preset_files(preset)), into: %{} do
+        {if(SourceFile.source?(path), do: SourceFile.without_extension(path) <> "." <> extension, else: path), content}
+      end
+
     files = for folder <- @folders, not Enum.any?(files, fn {path, _} -> String.starts_with?(path, folder <> "/") end), into: files, do: {folder <> "/.gitkeep", ""}
 
     for {path, content} <- Enum.sort(files), write_file(Path.join(dir, path), path, content) == :written, do: path
@@ -143,7 +150,7 @@ defmodule Lyn.Cli.AppScaffold do
 
   # --- What every preset has -------------------------------------------------------------------------------------------
 
-  defp base_files(name) do
+  defp base_files(name, extension) do
     %{
       "lyn.json" => """
       {
@@ -151,6 +158,7 @@ defmodule Lyn.Cli.AppScaffold do
           "sources": { "ui": "App.Ui" },
           "pages": "ui/pages",
           "components": "ui/components",
+          "extension": "#{extension}",
           "public": "public",
           "cache": ".lyn-cache",
           "navigation": "spa",
@@ -566,7 +574,7 @@ defmodule Lyn.Cli.Scaffold do
 
     folders = Enum.drop(parts, -1)
     if not Enum.all?(folders, &(&1 =~ ~r/\A[A-Za-z][A-Za-z0-9_-]*\z/)), do: raise(ArgumentError, "Folder names have letters, digits, - and _: #{inspect(name)}")
-    file = Path.join([dir | Enum.map(folders, &Macro.underscore/1)] ++ ["#{Macro.underscore(comp)}.lynx"])
+    file = [dir | Enum.map(folders, &Macro.underscore/1)] |> Path.join() |> Lyn.Compiler.SourceFile.target(Macro.underscore(comp), Keyword.get(opts, :extension, "lynx"))
 
     css_class = Macro.underscore(comp) |> String.replace("_", "-")
 
@@ -622,7 +630,7 @@ defmodule Lyn.Cli.Reports do
 
       _ ->
         if problems == [] do
-          {"OK: #{file_count} .lynx file(s) checked, 0 problems.", "", 0}
+          {"OK: #{file_count} source file(s) checked, 0 problems.", "", 0}
         else
           lines = Enum.map_join(problems, "\n", fn p -> "#{p.file}:#{p.line}:#{p.column}: #{p.message}" end)
           {lines, "#{length(problems)} problem(s) in #{file_count} file(s)", 1}

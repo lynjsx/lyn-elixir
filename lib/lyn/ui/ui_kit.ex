@@ -4,7 +4,7 @@ defmodule Lyn.Ui.UiKit do
   bundles (`lyn-ui/v1`): one file that holds a component, to share it.
   """
 
-  alias Lyn.Compiler.{CompileError, FileCompiler}
+  alias Lyn.Compiler.{CompileError, FileCompiler, SourceFile}
   alias Lyn.Dev.SharedPages
   alias Lyn.Project
 
@@ -47,13 +47,18 @@ defmodule Lyn.Ui.UiKit do
     ]
   end
 
-  @doc "Whether `folder` has a file for the component: `data_table.lynx` or `DataTable.lynx`."
+  @doc "Whether `folder` has a file for the component: `data_table` or `DataTable`, with either extension."
   def installed?(name, folder) when is_binary(name) do
-    Regex.match?(~r/\A[A-Za-z][A-Za-z0-9_]*\z/, name) and Enum.any?([file_name(name), name <> ".lynx"], &File.regular?(Path.join(folder, &1)))
+    Regex.match?(~r/\A[A-Za-z][A-Za-z0-9_]*\z/, name) and Enum.any?([Macro.underscore(name), name], &File.regular?(SourceFile.target(folder, &1)))
   end
 
-  @doc "The file a component goes to: `DataTable` is in `data_table.lynx`."
-  def file_name(component), do: Macro.underscore(component) <> ".lynx"
+  @doc """
+  The file a component goes to: `DataTable` is in `data_table.lynx`, or `data_table.lex` when the project's lyn.json says so,
+  or in the one of the two that is there.
+  """
+  def file(component, folder, project \\ nil) do
+    SourceFile.target(folder, Macro.underscore(component), if(project, do: project.extension, else: hd(SourceFile.extensions())))
+  end
 
   @doc "Copies a component of the catalog into `dest_dir` and gives its path. `overwrite: true` replaces the file."
   def add(component_name, dest_dir, opts \\ []) when is_binary(component_name) do
@@ -61,7 +66,7 @@ defmodule Lyn.Ui.UiKit do
 
     case Enum.find(catalog(), &(String.downcase(&1["name"]) == wanted)) do
       %{"name" => name} ->
-        dest = Path.join(dest_dir, file_name(name))
+        dest = file(name, dest_dir, Keyword.get(opts, :project))
         write_new(dest, File.read!(SharedPages.priv!("ui_components/#{name}.lynx")), Keyword.get(opts, :overwrite, false))
         dest
 
@@ -71,7 +76,7 @@ defmodule Lyn.Ui.UiKit do
   end
 
   @doc """
-  The bundle of a `.lynx` file, which has to compile. `meta` may have `name`, `version`, `description`, `author`, `license`
+  The bundle of a source file, which has to compile. `meta` may have `name`, `version`, `description`, `author`, `license`
   and `tags`. A file of `project:` may use the project's other components: the bundle names them under `requires`, and can
   be installed where they are too.
   """
@@ -143,7 +148,7 @@ defmodule Lyn.Ui.UiKit do
     source = bundle["source"] || ""
     if source == "", do: raise(ArgumentError, "UI bundle is missing component source")
 
-    dest = Path.join(dest_dir, file_name(name))
+    dest = file(name, dest_dir, Keyword.get(opts, :project))
     check!(source, name, dest, Keyword.get(opts, :project), bundle["requires"] |> List.wrap() |> Enum.filter(&is_binary/1))
     write_new(dest, source, Keyword.get(opts, :overwrite, false))
     dest
