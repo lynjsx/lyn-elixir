@@ -423,9 +423,10 @@ defmodule Lyn.Queue do
 
       finish_success(job, res, now)
       :processed
-    rescue
-      e ->
-        finish_failure(job, e, __STACKTRACE__, now)
+    catch
+      # (also one that exits, because a process it asked is gone, or throws: the worker goes on with the next job)
+      kind, reason ->
+        finish_failure(job, kind, reason, __STACKTRACE__, now)
         :failed
     end
   end
@@ -464,10 +465,15 @@ defmodule Lyn.Queue do
     safe_live_publish("job:#{job.id}", %{"status" => "completed", "progress" => 100}, job.connection)
   end
 
-  defp finish_failure(%Job{} = job, exception, stacktrace, now) do
-    err_class = inspect(exception.__struct__)
-    err_msg = Exception.message(exception)
-    trace = Exception.format_stacktrace(stacktrace)
+  defp finish_failure(%Job{} = job, kind, reason, stacktrace, now) do
+    {err_class, err_msg} =
+      case Exception.normalize(kind, reason, stacktrace) do
+        exception when is_exception(exception) -> {inspect(exception.__struct__), Exception.message(exception)}
+        reason -> {"#{kind}", inspect(reason, limit: 50, printable_limit: 1000)}
+      end
+
+    # (a stack holds the arguments of the call that failed, passwords too)
+    trace = stacktrace |> Lyn.Dev.Mask.stack() |> Exception.format_stacktrace()
 
     if job.attempts < job.max_attempts do
       base = State.get_global(@ns, :backoff_base, 5)
@@ -617,6 +623,7 @@ defmodule Lyn.Queue do
     else
       Db.table(@progress_table, c)
       |> Query.order_by("updated_at", "DESC")
+      |> Query.order_by("id", "DESC")
       |> Query.limit(limit)
       |> Query.get()
       |> Enum.map(fn row ->
@@ -681,7 +688,7 @@ defmodule Lyn.Queue do
     if not initialized?(c) do
       []
     else
-      Db.table(@failed_table, c) |> Query.order_by("failed_at", "DESC") |> Query.limit(limit) |> Query.get()
+      Db.table(@failed_table, c) |> Query.order_by("failed_at", "DESC") |> Query.order_by("id", "DESC") |> Query.limit(limit) |> Query.get()
     end
   end
 
@@ -810,8 +817,8 @@ defmodule Lyn.Queue do
     if Code.ensure_loaded?(Live) do
       try do
         Live.publish(channel, payload, "progress", conn)
-      rescue
-        _ -> :ok
+      catch
+        _, _ -> :ok
       end
     end
   end

@@ -10,6 +10,8 @@ defmodule Lyn.Db do
 
   @ns :db
   @max_query_log 500
+  @max_logged_sql 420_000
+  @max_logged_text 65_536
 
   defmodule Error do
     defexception [:message, :code]
@@ -20,7 +22,9 @@ defmodule Lyn.Db do
     name = Keyword.get(opts, :name, "default") |> to_string()
     wal = Keyword.get(opts, :wal, false)
     disconnect(name)
-    State.put_global(@ns, {:config, name}, %{dsn: from_project(dsn), wal: wal, driver: parse_driver(dsn)})
+    # (registered again, it keeps its place in `connections/0`)
+    place = with(%{place: place} <- State.get_global(@ns, {:config, name}), do: place) || System.unique_integer([:monotonic])
+    State.put_global(@ns, {:config, name}, %{dsn: from_project(dsn), wal: wal, driver: parse_driver(dsn), place: place})
     :ok
   end
 
@@ -98,6 +102,15 @@ defmodule Lyn.Db do
       %{dsn: d} -> d
       _ -> nil
     end
+  end
+
+  @doc """
+  The connections the app registered, the default one first and then as registered, each with the driver its settings name:
+  `[{"default", "sqlite"}]`. Opens none of them.
+  """
+  def connections do
+    found = for {{:config, name}, config} <- State.list_global(@ns), do: {name != "default", config.place, name, config.driver}
+    for {_, _, name, driver} <- Enum.sort(found), do: {name, driver}
   end
 
   def table(table_name, connection \\ "default") do
@@ -509,8 +522,8 @@ defmodule Lyn.Db do
 
       entry = %{
         "connection" => conn_name,
-        "sql" => sql,
-        "bindings" => bindings,
+        "sql" => short(sql, @max_logged_sql),
+        "bindings" => Enum.map(bindings, &logged/1),
         "durationMs" => dur_ms,
         "rows" => rows,
         "time" => System.system_time(:millisecond) / 1000.0
@@ -524,6 +537,13 @@ defmodule Lyn.Db do
       State.pput(:lyn_db_query_log_req, Enum.take(req_log ++ [entry], -@max_query_log))
     end
   end
+
+  # (hundreds of statements with a whole file in them would stay in memory, and nobody is shown more than their start)
+  defp logged({:blob, bytes}), do: {:blob_size, byte_size(bytes)}
+  defp logged(text) when is_binary(text), do: short(text, @max_logged_text)
+  defp logged(value), do: value
+
+  defp short(text, most), do: if(byte_size(text) > most, do: text |> binary_part(0, most) |> :binary.copy(), else: text)
 
   defp ensure_connected!(name) do
     case State.get_global(@ns, {:conn, name}) do

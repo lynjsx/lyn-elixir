@@ -5,7 +5,7 @@ defmodule Lyn.Dev.Profiler do
   """
 
   alias Lyn.{Auth, Context, Db, State}
-  alias Lyn.Dev.Redact
+  alias Lyn.Dev.{Mask, Redact}
   alias Lyn.Http.{Request, Response, SafeJson}
   alias Lyn.Runtime.ServerRegistry
 
@@ -89,7 +89,7 @@ defmodule Lyn.Dev.Profiler do
       "timestamp" => now(),
       "method" => req.method,
       "uri" => Redact.text(req.uri, secrets),
-      "path" => Redact.forget(req.path, secrets),
+      "path" => req.path |> Redact.forget(secrets) |> Mask.urls(),
       "ip" => req.ip,
       "status" => resp.status,
       "durationMs" => rounded(duration_ms),
@@ -116,14 +116,14 @@ defmodule Lyn.Dev.Profiler do
       "queryCount" => length(queries),
       "totalSqlMs" => queries |> Enum.map(&(&1["durationMs"] || 0)) |> Enum.sum() |> rounded(),
       "queries" => for(query <- Enum.take(queries, @max_queries), do: query(query, secrets)),
-      "error" => error && Redact.text(String.replace_invalid(error), secrets)
+      "error" => error && error |> Mask.message() |> Redact.text(secrets)
     }
   end
 
   defp query(query, secrets) do
     %{
       "connection" => to_string(query["connection"]),
-      "sql" => query["sql"] |> String.replace_invalid() |> Redact.forget(secrets),
+      "sql" => Redact.statement(query["sql"], secrets),
       "bindings" => Redact.bindings(query["sql"], query["bindings"] || [], secrets),
       "durationMs" => query["durationMs"],
       "rows" => query["rows"],
@@ -210,7 +210,7 @@ defmodule Lyn.Dev.Profiler do
   end
 
   defp user(secrets) do
-    with %{} = user <- Auth.user(), summary when summary != %{} <- Map.take(user, ["id", "name", "fullName", "email", "role", "status"]) do
+    with %{} = user <- Auth.user(), summary when summary != %{} <- Map.take(Auth.account(user) || user, ["id", "name", "fullName", "email", "role", "status"]) do
       Redact.value(summary, secrets)
     else
       _ -> nil

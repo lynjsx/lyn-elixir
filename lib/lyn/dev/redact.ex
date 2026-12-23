@@ -8,6 +8,7 @@ defmodule Lyn.Dev.Redact do
   request repeats it: its address, a header, an SQL statement, an error message.
   """
 
+  alias Lyn.Dev.{Mask, SqlColumns}
   alias Lyn.Http.SafeJson
   alias Lyn.Runtime.Html
 
@@ -18,6 +19,7 @@ defmodule Lyn.Dev.Redact do
   @max_depth 6
   @max_entries 100
   @max_text 1024
+  @max_statement 100_000
   # A shorter secret is part of any text, so it is masked in its own place only
   @min_secret 4
 
@@ -77,7 +79,7 @@ defmodule Lyn.Dev.Redact do
 
   defp value(text, secrets, _) when is_binary(text) do
     if String.valid?(text) do
-      text = forget(text, secrets)
+      text = text |> forget(secrets) |> Mask.urls()
       if byte_size(text) > @max_text, do: cut(text, @max_text) <> "…", else: text
     else
       size(text)
@@ -87,6 +89,7 @@ defmodule Lyn.Dev.Redact do
   defp value(number, secrets, _) when is_number(number), do: if(to_string(number) in secrets, do: @mask, else: number)
   defp value(atom, _, _) when is_atom(atom), do: Atom.to_string(atom)
   defp value({:blob, bytes}, _, _) when is_binary(bytes), do: size(bytes)
+  defp value({:blob_size, bytes}, _, _), do: "(#{bytes} bytes)"
   defp value(other, secrets, depth), do: other |> inspect(limit: 20, printable_limit: 200) |> value(secrets, depth)
 
   def size(bytes), do: "(#{byte_size(bytes)} bytes)"
@@ -109,6 +112,8 @@ defmodule Lyn.Dev.Redact do
   def text(text, secrets) do
     text
     |> forget(secrets)
+    # redis://app:secret@host, in a message, a page or a header
+    |> Mask.urls()
     # "password": "abc, the end may be missing
     |> mask_named(~r/("((?:[^"\\]|\\.)*+)"\s*:\s*)(?:"(?:[^"\\]|\\.)*+"?|[^\s,}\]"\[{]+)/s)
     |> mask_open_list()
@@ -167,79 +172,32 @@ defmodule Lyn.Dev.Redact do
   # --- SQL --------------------------------------------------------------------------------------------------------------
 
   @doc """
-  The values bound to a statement, masked when they go to such a column (`password = ?`, the column list of an INSERT),
-  repeat a secret of the request, or are the hash of a password.
+  The values bound to a statement (`Lyn.Dev.SqlColumns` says what they belong to): masked when they are stored in or compared
+  with such a column, repeat a secret of the request, or are the hash of a password; and texts whose column the statement
+  doesn't tell (`INSERT INTO users VALUES (?)`).
   """
   def bindings(sql, values, secrets) do
-    columns = columns(sql)
+    read = SqlColumns.of_placeholders(sql)
 
     for {value, n} <- Enum.with_index(values, 1) do
-      column = Map.get(columns, n)
-      if (column != nil and sensitive?(column)) or secret?(value, secrets), do: @mask, else: value(value, secrets, 1)
+      columns = if read == :unknown, do: [:unknown], else: Map.get(read, n, [:unknown])
+      hidden? = Enum.any?(columns, fn column -> if column == :unknown, do: is_binary(value), else: sensitive?(column) end)
+      if hidden? or secret?(value, secrets), do: @mask, else: value(value, secrets, 1)
     end
+  end
+
+  @doc "A statement without the secrets of its request, at most 100,000 characters of it."
+  def statement(sql, secrets) do
+    # (of one with a whole file in it, the start: a secret that its end cuts in two is gone before)
+    {start, cut?} = Mask.start(sql, 4 * @max_statement + 4096)
+    text = start |> forget(secrets) |> Mask.urls()
+    kept = String.slice(text, 0, @max_statement)
+    if cut? or byte_size(kept) < byte_size(text), do: kept <> "… (cut at 100,000 characters)", else: text
   end
 
   defp secret?(text, secrets) when is_binary(text), do: text in secrets or Regex.match?(~r/\A\$(?:2[abxy]|argon2id?|lyn-pbkdf2-sha256)\$/, text)
   defp secret?(number, secrets) when is_number(number), do: to_string(number) in secrets
   defp secret?(_, _), do: false
-
-  # %{the number of a placeholder => the column it is compared with or written to}
-  defp columns(sql) do
-    # Without texts and comments, so that a ? in one isn't counted
-    plain = String.replace(sql, ~r/'(?:[^']|'')*+'|--[^\n]*|\/\*.*?\*\//s, "''")
-
-    {inserted, from} =
-      case Regex.run(~r/\A\s*(?:INSERT(?:\s+OR\s+\w+)?|REPLACE)\s+INTO\s+[^\s(]+(?:\s+AS\s+\w+)?\s*\(([^)]*)\)\s*VALUES/i, plain, return: :index) do
-        [{at, length}, {names_at, names_length}] -> {plain |> binary_part(names_at, names_length) |> String.split(",") |> Enum.map(&String.trim(&1, "\"")), at + length}
-        nil -> {[], byte_size(plain)}
-      end
-
-    inserted = Enum.map(inserted, &String.replace(&1, ~r/[\s"`\[\]]/, ""))
-
-    # The rows of an INSERT end where this starts
-    until =
-      case Regex.run(~r/\b(?:ON\s+CONFLICT|RETURNING)\b/i, plain, return: :index, offset: from) do
-        [{at, _}] -> at
-        nil -> byte_size(plain)
-      end
-
-    {_, found} =
-      ~r/\?(\d*)/
-      |> Regex.scan(plain, return: :index)
-      |> Enum.reduce({0, %{}}, fn [{at, _} | digits], {last, found} ->
-        n =
-          case digits do
-            [{from, length}] when length > 0 -> plain |> binary_part(from, min(length, 9)) |> String.to_integer()
-            _ -> last + 1
-          end
-
-        column =
-          if at >= from and at < until,
-            do: Enum.at(inserted, plain |> binary_part(from, at - from) |> position(0, 0)),
-            else: plain |> binary_part(0, at) |> compared()
-
-        {max(n, last), Map.put(found, n, column)}
-      end)
-
-    found
-  end
-
-  # How many values of the row that is open at the end of this text came before: VALUES (1, lower(?), ?
-  defp position("", _, n), do: n
-  defp position("(" <> rest, 0, _), do: position(rest, 1, 0)
-  defp position("(" <> rest, depth, n), do: position(rest, depth + 1, n)
-  defp position(")" <> rest, depth, n), do: position(rest, max(0, depth - 1), n)
-  defp position("," <> rest, 1, n), do: position(rest, 1, n + 1)
-  defp position(<<_, rest::binary>>, depth, n), do: position(rest, depth, n)
-
-  defp compared(before) do
-    tail = binary_part(before, byte_size(before), -min(200, byte_size(before)))
-
-    pattern =
-      ~r/([A-Za-z_][A-Za-z0-9_]*)["`\]]?\s*(?:=|==|<>|!=|<=|>=|<|>|\bLIKE|\bGLOB|\bIS(?:\s+NOT)?|\bIN\s*\((?:\s*\?\d*\s*,)*)\s*(?:\w+\s*\(\s*)?\z/i
-
-    with [_, column] <- Regex.run(pattern, tail), do: column
-  end
 
   defp to_text(value) when is_binary(value), do: String.replace_invalid(value)
   defp to_text(value) when is_atom(value) or is_number(value), do: to_string(value)
