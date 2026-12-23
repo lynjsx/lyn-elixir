@@ -147,7 +147,7 @@ defmodule Lyn.AdminPanelsTest do
     assert %{"group" => "日本", "groupSlug" => "general-2", "submitLabel" => "Execute", "autoLoad" => false} = odd
     assert Enum.map(odd["params"], & &1["input"]) == ["password", "url", "date", "textarea"]
 
-    assert %{"kind" => "rpc", "discovery" => "convention"} = find.(include_all: true)["open_one"]
+    assert %{"kind" => "rpc", "discovery" => "all"} = find.(include_all: true)["open_one"]
     assert find.(auto_discover: false) |> Map.keys() |> Enum.sort() == ["bill", "odd"]
     assert find.(show: fn item -> item["title"] == "Billing" end) |> Map.keys() == ["bill"]
   end

@@ -635,17 +635,21 @@ defmodule Lyn.Auth do
 
   defp table?, do: Db.has_connection?() and Lyn.Db.Schema.has_table?(table_name())
 
-  # An account as Studio and the Admin Console show it: always with an "id", never with its password
-  defp account(user) do
+  @doc """
+  An account as Studio and the Admin Console show it: never with its password, and with the value of the configured id column
+  as `"id"`, also when the table has another column of that name. Nil without either.
+  """
+  def account(user) do
     user = strip_password(user)
-    Map.put_new(user, "id", user[id_column()])
+    id = user[id_column()] || user["id"]
+    if id != nil, do: Map.put(user, "id", id)
   end
 
   @doc "The accounts that Studio and the console's quick sign-in offer: the app's own list, or the first ones of the users table."
   def impersonatable_accounts(limit \\ 50) do
     case State.get_global(@ns, :impersonatable_accounts) do
-      fun when is_function(fun, 1) -> fun.(limit) |> Enum.filter(&is_map/1) |> Enum.take(limit) |> Enum.map(&account/1)
-      _ -> if table?(), do: Db.table(table_name()) |> Query.limit(limit) |> Query.get() |> Enum.map(&account/1), else: []
+      fun when is_function(fun, 1) -> fun.(limit) |> Enum.filter(&is_map/1) |> Stream.map(&account/1) |> Stream.reject(&is_nil/1) |> Enum.take(limit)
+      _ -> if table?(), do: Db.table(table_name()) |> Query.limit(limit) |> Query.get() |> Enum.map(&account/1) |> Enum.reject(&is_nil/1), else: []
     end
   end
 

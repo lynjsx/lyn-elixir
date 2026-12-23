@@ -9,7 +9,7 @@ defmodule Lyn.Admin.AdminPanel do
 
   alias Lyn.{Auth, Permissions, Project, State}
   alias Lyn.Admin.{Access, AccessControl, Discovery, SignIn}
-  alias Lyn.Dev.{Gate, PortInfo, SharedPages, Studio}
+  alias Lyn.Dev.{Gate, Mask, PortInfo, SharedPages, Studio}
   alias Lyn.Http.{Attributes, JsonBody, Request, Response, SafeJson}
   alias Lyn.Runtime.{Html, RpcError, ServerRegistry}
   alias Lyn.Service.Mesh
@@ -111,7 +111,7 @@ defmodule Lyn.Admin.AdminPanel do
         cond do
           api? or Request.expects_json?(req) -> error(401, "Unauthenticated")
           panel.built_in_login -> page(req, 200, fn -> login_page(panel, req) end)
-          true -> Response.redirect(Auth.login_redirect(), 302)
+          true -> Response.redirect(Auth.login_redirect(), external: true)
         end
 
       {:forbidden, reason} ->
@@ -174,7 +174,7 @@ defmodule Lyn.Admin.AdminPanel do
   defp public_message(e), do: if(ServerRegistry.debug?(), do: Exception.message(e), else: "Internal Server Error")
 
   defp reply(data, status \\ 200, headers \\ %{}), do: Response.make(SafeJson.encode(data), "application/json; charset=utf-8", status, headers)
-  defp error(status, message, headers \\ %{}), do: reply(%{"ok" => false, "error" => message}, status, headers)
+  defp error(status, message, headers \\ %{}), do: reply(%{"ok" => false, "error" => Mask.message(message)}, status, headers)
   defp wrong_method(allowed), do: error(405, "Method Not Allowed", %{"Allow" => allowed})
 
   defp with_security_headers(resp) do
@@ -229,11 +229,7 @@ defmodule Lyn.Admin.AdminPanel do
       "framework" => PortInfo.framework(),
       "features" => PortInfo.admin_features(),
       "text" => PortInfo.admin_text(),
-      "rbacSummary" => %{
-        "permissions" => length(Permissions.discover_in_project(panel.project)),
-        "roles" => length(Permissions.list_roles()),
-        "groups" => length(Permissions.list_user_groups())
-      },
+      "rbacSummary" => rbac_summary(panel),
       "counts" => %{
         "total" => length(items),
         "groups" => length(groups),
@@ -245,6 +241,17 @@ defmodule Lyn.Admin.AdminPanel do
       "groups" => groups,
       "items" => items
     }
+  end
+
+  # (the console is there while the database can't be read: Access Control says why)
+  defp rbac_summary(panel) do
+    %{
+      "permissions" => length(Permissions.discover_in_project(panel.project)),
+      "roles" => length(Permissions.list_roles()),
+      "groups" => length(Permissions.list_user_groups())
+    }
+  rescue
+    _ -> %{"permissions" => 0, "roles" => 0, "groups" => 0}
   end
 
   # --- Running a panel --------------------------------------------------------------------------------------------------
@@ -270,6 +277,7 @@ defmodule Lyn.Admin.AdminPanel do
     State.pput(:lyn_admin_granted, true)
     from = System.monotonic_time(:microsecond)
     {status, answer} = Attributes.with_request(req, fn -> outcome(item, handler, args, req) end)
+    answer = if is_binary(answer["error"]), do: Map.update!(answer, "error", &Mask.message/1), else: answer
     answer = Map.merge(answer, %{"ok" => status < 400, "status" => status, "durationMs" => Float.round((System.monotonic_time(:microsecond) - from) / 1000, 2)})
     reply(answer, if(status >= 400, do: status, else: 200))
   end

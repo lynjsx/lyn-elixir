@@ -45,9 +45,12 @@ defmodule Lyn.Admin.AccessControl do
   def call("rbac/permissions", %Request{method: "POST"} = req, access, _project) do
     body = JsonBody.of(req, required: true)
     key = JsonBody.text(body, "key")
-    grantable!(access, [key])
     options = [label: JsonBody.text(body, "label"), category: JsonBody.text(body, "category"), description: JsonBody.text(body, "description")]
-    save(fn -> %{"permission" => Permissions.save_custom_permission(key, options)} end)
+
+    save(fn ->
+      grantable!(access, [key])
+      %{"permission" => Permissions.save_custom_permission(key, options)}
+    end)
   end
 
   def call("rbac/permissions", %Request{method: "DELETE"} = req, access, _project) do
@@ -66,10 +69,13 @@ defmodule Lyn.Admin.AccessControl do
     body = JsonBody.of(req, required: true)
     id = JsonBody.row_id(body)
     permissions = JsonBody.texts(body, "permissions")
-    grantable!(access, permissions ++ permissions_of(id && Permissions.get_role(id), "permissions"))
     options = [slug: JsonBody.text(body, "slug"), description: JsonBody.text(body, "description"), permissions: permissions]
     name = JsonBody.text(body, "name")
-    save(fn -> %{"role" => if(id, do: Permissions.update_role(id, [name: name] ++ options), else: Permissions.create_role(name, options))} end)
+
+    save(fn ->
+      grantable!(access, permissions ++ permissions_of(id && Permissions.get_role(id), "permissions"))
+      %{"role" => if(id, do: Permissions.update_role(id, [name: name] ++ options), else: Permissions.create_role(name, options))}
+    end)
   end
 
   def call("rbac/roles", %Request{method: "DELETE"} = req, access, _project) do
@@ -84,10 +90,13 @@ defmodule Lyn.Admin.AccessControl do
     id = JsonBody.row_id(body)
     roles = JsonBody.row_ids(body, "roleIds")
     options = [slug: JsonBody.text(body, "slug"), description: JsonBody.text(body, "description"), role_ids: roles, member_ids: JsonBody.texts(body, "memberIds")]
-    given = for role <- Permissions.list_roles(), role["id"] in roles, permission <- role["permissions"], do: permission
-    grantable!(access, given ++ permissions_of(id && Permissions.get_user_group(id), "effectivePermissions"))
     name = JsonBody.text(body, "name")
-    save(fn -> %{"group" => if(id, do: Permissions.update_user_group(id, [name: name] ++ options), else: Permissions.create_user_group(name, options))} end)
+
+    save(fn ->
+      given = for role <- Permissions.list_roles(), role["id"] in roles, permission <- role["permissions"], do: permission
+      grantable!(access, given ++ permissions_of(id && Permissions.get_user_group(id), "effectivePermissions"))
+      %{"group" => if(id, do: Permissions.update_user_group(id, [name: name] ++ options), else: Permissions.create_user_group(name, options))}
+    end)
   end
 
   def call("rbac/groups", %Request{method: "DELETE"} = req, access, _project) do
@@ -100,11 +109,12 @@ defmodule Lyn.Admin.AccessControl do
   def call(action, _req, _access, _project) when action in ["rbac/permissions", "rbac/roles", "rbac/groups"], do: {:method, "POST, DELETE"}
   def call(_action, _req, _access, _project), do: {:error, 404, "Unknown admin API endpoint"}
 
-  # What Permissions won't have says why in an ArgumentError
+  # What Permissions won't have says why in an ArgumentError. What is looked at first (may this account give that?) is as it is
+  # until the change is made
   defp save(fun) do
     if Db.has_connection?() do
       try do
-        {:ok, fun.()}
+        {:ok, Db.transaction(fun)}
       rescue
         e in ArgumentError -> {:error, 422, Exception.message(e)}
       end

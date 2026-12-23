@@ -142,14 +142,17 @@ defmodule Lyn.Permissions do
     :ok
   end
 
+  @doc "Whether the tables are there. Not when the database can't be read: then nobody has a permission through them."
   def has_tables?(connection \\ "default") do
+    tables_there?(connection)
+  rescue
+    _ -> false
+  end
+
+  # ...and an error when it can't be: a list that is shown mustn't say that nobody has a role
+  defp tables_there?(connection \\ "default") do
     Db.has_connection?(connection) and not Db.not_made_yet?(connection) and
-      try do
-        tbls = Schema.tables(connection)
-        @table_roles in tbls and @table_role_permissions in tbls
-      rescue
-        _ -> false
-      end
+      (fn tables -> @table_roles in tables and @table_role_permissions in tables end).(Schema.tables(connection))
   end
 
   def active? do
@@ -319,18 +322,8 @@ defmodule Lyn.Permissions do
 
     group_role_ids =
       if uid_str do
-        gids =
-          Db.table(@table_group_members)
-          |> Query.where("user_id", uid_str)
-          |> Query.pluck("group_id")
-
-        if gids == [] do
-          []
-        else
-          Db.table(@table_group_roles)
-          |> Query.where_in("group_id", gids)
-          |> Query.pluck("role_id")
-        end
+        gids = Db.table(@table_group_members) |> Query.where("user_id", uid_str) |> Query.pluck("group_id") |> existing(@table_groups)
+        if gids == [], do: [], else: Db.table(@table_group_roles) |> Query.where_in("group_id", gids) |> Query.pluck("role_id")
       else
         []
       end
@@ -353,8 +346,12 @@ defmodule Lyn.Permissions do
         []
       end
 
-    (group_role_ids ++ direct_role_ids ++ slug_role_ids) |> Enum.uniq()
+    (group_role_ids ++ direct_role_ids ++ slug_role_ids) |> Enum.uniq() |> existing(@table_roles)
   end
+
+  # Those that there is a row for: what is left of a role or group that is gone gives nobody anything
+  defp existing([], _table), do: []
+  defp existing(ids, table), do: Db.table(table) |> Query.where_in("id", ids) |> Query.pluck("id")
 
   # --- Permission objects, roles and user groups: what the Admin Console's Access Control and app/boot.exs change. What
   # isn't allowed is an ArgumentError that says so. -------------------------------------------------------------------
@@ -397,7 +394,7 @@ defmodule Lyn.Permissions do
     k = normalize_key(key)
 
     deleted =
-      has_tables?() and k != "" and
+      tables_there?() and k != "" and
         once(fn ->
           Db.table(@table_role_permissions) |> Query.where("permission_key", k) |> Query.delete()
           (Db.table(@table_permissions) |> Query.where("perm_key", k) |> Query.delete()) > 0
@@ -460,7 +457,7 @@ defmodule Lyn.Permissions do
   @doc "Deletes a role, and takes it from its groups and users. Whether there was one."
   def delete_role(id) do
     deleted =
-      has_tables?() and
+      tables_there?() and
         once(fn ->
           for table <- [@table_role_permissions, @table_group_roles, @table_user_roles], do: Db.table(table) |> Query.where("role_id", id) |> Query.delete()
           (Db.table(@table_roles) |> Query.where("id", id) |> Query.delete()) > 0
@@ -478,13 +475,15 @@ defmodule Lyn.Permissions do
   "groupCount"}`.
   """
   def list_roles do
-    if has_tables?() do
+    if tables_there?() do
       permissions = pairs(@table_role_permissions, "role_id", "permission_key")
       groups = pairs(@table_group_roles, "role_id", "group_id")
+      # (not those that a deleted group left behind)
+      there = MapSet.new(Db.table(@table_groups) |> Query.pluck("id"))
 
       for role <- Db.table(@table_roles) |> Query.order_by("name", "ASC") |> Query.get() do
         keys = permission_list(permissions[role["id"]] || [])
-        group_ids = Enum.uniq(groups[role["id"]] || [])
+        group_ids = (groups[role["id"]] || []) |> Enum.uniq() |> Enum.filter(&(&1 in there))
 
         %{
           "id" => role["id"],
@@ -566,7 +565,7 @@ defmodule Lyn.Permissions do
   @doc "Deletes a user group. Whether there was one."
   def delete_user_group(id) do
     deleted =
-      has_tables?() and
+      tables_there?() and
         once(fn ->
           for table <- [@table_group_roles, @table_group_members], do: Db.table(table) |> Query.where("group_id", id) |> Query.delete()
           (Db.table(@table_groups) |> Query.where("id", id) |> Query.delete()) > 0
@@ -584,14 +583,13 @@ defmodule Lyn.Permissions do
   "effectivePermissions"}`.
   """
   def list_user_groups do
-    if has_tables?() do
+    if tables_there?() do
       roles = Map.new(list_roles(), &{&1["id"], &1})
       role_ids = pairs(@table_group_roles, "group_id", "role_id")
       members = pairs(@table_group_members, "group_id", "user_id")
 
       for group <- Db.table(@table_groups) |> Query.order_by("name", "ASC") |> Query.get() do
-        ids = Enum.uniq(role_ids[group["id"]] || [])
-        own = for id <- ids, role = roles[id], do: role
+        own = for id <- Enum.uniq(role_ids[group["id"]] || []), role = roles[id], do: role
         member_ids = members[group["id"]] |> List.wrap() |> Enum.uniq()
 
         %{
@@ -599,7 +597,7 @@ defmodule Lyn.Permissions do
           "slug" => group["slug"],
           "name" => group["name"],
           "description" => group["description"] || "",
-          "roleIds" => ids,
+          "roleIds" => Enum.map(own, & &1["id"]),
           "roles" => Enum.map(own, &Map.take(&1, ["id", "slug", "name", "permissionCount"])),
           "memberIds" => member_ids,
           "memberCount" => length(member_ids),
@@ -644,7 +642,7 @@ defmodule Lyn.Permissions do
   defp role_text(_), do: ""
 
   defp direct_role_ids(uid) do
-    if uid != "" and has_tables?(), do: Db.table(@table_user_roles) |> Query.where("user_id", uid) |> Query.pluck("role_id"), else: []
+    if uid != "" and tables_there?(), do: Db.table(@table_user_roles) |> Query.where("user_id", uid) |> Query.pluck("role_id"), else: []
   end
 
   # One change at a time, whole or not at all: two people who save the same role get one of them, not a mix. What another
@@ -748,7 +746,7 @@ defmodule Lyn.Permissions do
       end
 
     saved =
-      if has_tables?() do
+      if tables_there?() do
         for row <- Db.table(@table_permissions) |> Query.order_by("perm_key", "ASC") |> Query.get() do
           {row["perm_key"], %{"kind" => "custom", "tag" => "Admin Custom"}, row["label"], row["category"], row["description"], row["is_custom"] not in [0, false]}
         end

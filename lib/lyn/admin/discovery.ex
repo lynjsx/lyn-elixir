@@ -58,8 +58,8 @@ defmodule Lyn.Admin.Discovery do
 
   defp chosen(meta, path, method, opts) do
     cond do
-      opts[:include_all] -> {inferred(meta, path, method), "convention"}
       Keyword.get(opts, :auto_discover, true) and convention?(meta, path) -> {inferred(meta, path, method), "convention"}
+      opts[:include_all] -> {inferred(meta, path, method), "all"}
       true -> nil
     end
   end
@@ -155,7 +155,9 @@ defmodule Lyn.Admin.Discovery do
       "source" => source,
       "confirm" => if(blank?(options[:confirm]), do: nil, else: to_string(options[:confirm])),
       "danger" => options[:danger] === true,
-      "autoLoad" => if(is_boolean(options[:auto_load]), do: options[:auto_load], else: Admin.default_auto_load(type) and not asks?),
+      # (what the page runs again with every Refresh: never what changes something, whatever the app says)
+      "autoLoad" =>
+        Admin.default_auto_load(type) and if(is_boolean(options[:auto_load]), do: options[:auto_load], else: not asks?),
       "submitLabel" => text(options[:submit_label], submit_label(type)),
       "discovery" => discovery
     }

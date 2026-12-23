@@ -4,7 +4,7 @@ defmodule Lyn.Project.Config do
 
   A key with a wrong value is named once, and its default used: the other keys still count, and `lynx check` and
   `lynx cache` fail until it is right. Only a wrong `sources` or `bootstrap` stops the app: without its bootstrap it
-  would run without its sign-in and access rules. Unknown keys are ignored.
+  would run without its sign-in and access rules. Unknown keys are ignored; one that looks like a misspelled one is named.
   """
 
   alias Lyn.State
@@ -64,7 +64,7 @@ defmodule Lyn.Project.Config do
       middleware: List.wrap(keys["middleware"]),
       admin: keys["admin"],
       problems: Enum.map(problems, &Map.put(&1, :line, line_of(given.text, &1.key))),
-      notices: given.notices
+      notices: given.notices ++ misspelled(keys)
     }
   end
 
@@ -135,6 +135,17 @@ defmodule Lyn.Project.Config do
   end
 
   defp renamed(given), do: Map.put(given, :notices, [])
+
+  # "migration": it does nothing, and nobody would know why
+  defp misspelled(keys) do
+    known = ["sources", "bootstrap", "middleware", "admin" | Enum.map(rules(), &elem(&1, 0))]
+
+    for key <- keys |> Map.keys() |> Enum.sort(), key not in known, String.length(key) < 40 do
+      {near, name} = known |> Enum.map(&{String.jaro_distance(String.downcase(key), &1), &1}) |> Enum.max()
+      if near > 0.85 and not is_map_key(keys, name), do: "\"#{key}\" does nothing: did you mean \"#{name}\"?"
+    end
+    |> Enum.reject(&is_nil/1)
+  end
 
   # --- What each key may be --------------------------------------------------------------------------------------------
 
