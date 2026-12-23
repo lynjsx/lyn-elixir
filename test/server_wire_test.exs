@@ -105,6 +105,27 @@ defmodule Lyn.ServerWireTest do
     assert {413, _, _} = post(address, ["Transfer-Encoding: chunked"], "5\r\nabcde\r\n5\r\nabcde\r\n0\r\n\r\n")
   end
 
+  test "a refusal reaches a visitor who is still sending" do
+    address = serve(fn _ -> Response.text("ok") end, max_body_bytes: 8)
+    much = String.duplicate("x", 6_000_000)
+
+    for {status, lines} <- [{413, ["Content-Length: 6000000"]}, {413, ["Transfer-Encoding: chunked"]}, {400, ["Content-Length: none"]}] do
+      {:ok, sock} = :gen_tcp.connect({127, 0, 0, 1}, URI.parse(address).port, [:binary, active: false], 5000)
+      head = Enum.join(["POST / HTTP/1.1", "Host: localhost" | lines], "\r\n") <> "\r\n\r\n"
+      :ok = :gen_tcp.send(sock, [head, if(status == 413 and hd(lines) =~ "chunked", do: "5b8d80\r\n", else: "")])
+      # (it answers before anything of the body was sent)
+      Process.sleep(50)
+      assert {status, :ok} == {status, :gen_tcp.send(sock, much)}
+      assert {:ok, "HTTP/1.1 " <> answer} = :gen_tcp.recv(sock, 0, 5000)
+      assert answer =~ "#{status} "
+      assert {status, {:error, :closed}} == {status, to_the_end(sock)}
+    end
+  end
+
+  defp to_the_end(sock) do
+    with {:ok, _} <- :gen_tcp.recv(sock, 0, 5000), do: to_the_end(sock)
+  end
+
   test "HEAD gets the headers of GET and nothing after them" do
     address =
       serve(fn

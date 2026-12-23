@@ -72,15 +72,35 @@ defmodule Lyn.Http.Server do
 
       {:error, :too_large} ->
         write_http_response(sock, nil, Response.json(%{"error" => "Payload Too Large"}, 413))
+        read_away(sock)
 
       {:error, :bad_request} ->
         write_http_response(sock, nil, Response.text("Bad Request", 400))
+        read_away(sock)
 
       {:error, _} ->
         :ok
     end
   after
     :gen_tcp.close(sock)
+  end
+
+  # The visitor is still sending. A connection that is closed with something unread in it is reset, and the answer lost with it:
+  # so ours ends first, and what comes is thrown away, for a while and up to a size
+  @read_away_ms 10_000
+  @read_away_bytes 256 * 1024 * 1024
+
+  defp read_away(sock) do
+    _ = :gen_tcp.shutdown(sock, :write)
+    read_away(sock, System.monotonic_time(:millisecond) + @read_away_ms, @read_away_bytes)
+  end
+
+  defp read_away(sock, until, left) do
+    wait = until - System.monotonic_time(:millisecond)
+
+    if wait > 0 and left > 0 do
+      with {:ok, bytes} <- :gen_tcp.recv(sock, 0, min(wait, 2_000)), do: read_away(sock, until, left - byte_size(bytes))
+    end
   end
 
   # In a process of its own: one that is linked to it and crashes takes it along, and the visitor still gets an answer

@@ -126,6 +126,23 @@ defmodule Lyn.LivePushTest do
     read_until(sock, "inside")
   end
 
+  test "who missed very many gets the first thousand, and the newest of each channel", %{port: port} do
+    Live.ensure_table()
+    numbers = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)"
+    Db.statement("INSERT INTO _lyn_live_events (channel, event, payload, created_at) #{numbers} SELECT CASE WHEN i % 3 = 0 THEN 'other' ELSE 'news' END, 'change', i, 0 FROM n")
+    # (a stream that begins after what the page has)
+    sock = open(port, stream("news,other", 5))
+    text = read_until(sock, ~s("payload":100000))
+    ids = Regex.scan(~r/\nid: (\d+)/, text) |> Enum.map(fn [_, n] -> String.to_integer(n) end)
+    assert length(ids) in 1000..1203
+    {first, rest} = Enum.split(ids, -2)
+    assert first == Enum.to_list(6..(length(first) + 5))
+    assert rest == [99_999, 100_000]
+    # ...and goes on with what is new
+    Live.publish("news", "after")
+    read_until(sock, ~s("payload":"after"))
+  end
+
   test "more events than fit in one page all come, in order", %{port: port} do
     Live.publish("news", %{"n" => 0})
     Db.transaction(fn -> for(n <- 1..260, do: Live.publish("news", %{"n" => n})) end)

@@ -90,6 +90,16 @@ defmodule Lyn.Live.RedisTransport do
     end
   end
 
+  @doc "The newest event of each channel after `after_id`, up to the number `latest`."
+  def newest_of_each(%__MODULE__{} = r, channels, after_id, latest) do
+    asked = for channel <- channels, do: ["ZREVRANGEBYSCORE", "#{r.prefix}:ch:#{channel}", latest, "(#{after_id}", "LIMIT", 0, 1]
+
+    case Redis.pipeline(r.url, asked, timeout: r.timeout) do
+      {:ok, replies} -> for {:ok, [raw | _]} <- replies, {:ok, %{"id" => _} = event} <- [JSON.decode(raw)], do: event
+      _ -> []
+    end
+  end
+
   @max_channels 1000
   @scores """
   local out = {}
@@ -619,20 +629,44 @@ defmodule Lyn.Live do
             |> Query.limit(lim)
             |> Query.get()
 
-          events =
-            Enum.map(rows, fn r ->
-              %{
-                "id" => r["id"],
-                "channel" => r["channel"],
-                "event" => r["event"],
-                "payload" => r["payload"] && (case JSON.decode(r["payload"]) do {:ok, v} -> v; _ -> r["payload"] end),
-                "createdAt" => r["created_at"]
-              }
-            end)
-
-          page(events, latest, after_id, lim)
+          rows |> Enum.map(&from_row/1) |> page(latest, after_id, lim)
         end
     end
+  end
+
+  defp from_row(row) do
+    %{
+      "id" => row["id"],
+      "channel" => row["channel"],
+      "event" => row["event"],
+      "payload" => row["payload"] && (case JSON.decode(row["payload"]) do {:ok, v} -> v; _ -> row["payload"] end),
+      "createdAt" => row["created_at"]
+    }
+  end
+
+  @doc """
+  The newest event of each channel after `after_id`, as `since/4` gives them: for somebody who missed too many to get all of
+  them. The cursor is the number of the newest event of all.
+  """
+  def newest_of_each(channels, after_id) do
+    latest = max(latest_cursor(), after_id)
+
+    events =
+      case State.get_global(@ns, :transport) do
+        %RedisTransport{} = redis ->
+          RedisTransport.newest_of_each(redis, channels, after_id, latest)
+
+        # (it keeps 250 events in all)
+        %MercureTransport{} = mercure ->
+          MercureTransport.since(mercure, channels, after_id, 200)["events"]
+
+        nil ->
+          for channel <- channels,
+              row <- Db.select("SELECT * FROM \"#{@events_table}\" WHERE channel = ? AND id > ? AND id <= ? ORDER BY id DESC LIMIT 1", [channel, after_id, latest], connection()),
+              do: from_row(row)
+      end
+
+    %{"cursor" => latest, "events" => Enum.sort_by(events, & &1["id"])}
   end
 
   # --- For Lyn Studio ---------------------------------------------------------------------------------------------------

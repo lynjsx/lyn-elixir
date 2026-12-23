@@ -44,6 +44,13 @@ defmodule Lyn.RedisServerTest do
     assert {:ok, events, channels} = RedisTransport.newest(State.get_global(:live, :transport), 5)
     assert length(events) == 5 and Enum.sort(channels) == ["news", "other"]
 
+    # The newest of each channel, for who missed too many
+    even = ids |> Enum.with_index(1) |> Enum.filter(fn {_, n} -> rem(n, 2) == 0 end) |> Enum.map(&elem(&1, 0)) |> Enum.max()
+    odd = ids |> Enum.with_index(1) |> Enum.filter(fn {_, n} -> rem(n, 2) == 1 end) |> Enum.map(&elem(&1, 0)) |> Enum.max()
+    assert %{"cursor" => ^last, "events" => events} = Live.newest_of_each(["news", "other", "none"], first)
+    assert Enum.map(events, &{&1["id"], &1["channel"]}) == Enum.sort([{even, "news"}, {odd, "other"}])
+    assert %{"cursor" => ^last, "events" => []} = Live.newest_of_each(["news", "other"], last)
+
     forget.()
     # (31 events in less than 31 milliseconds are ahead of the clock)
     Process.sleep(max(0, last - System.system_time(:millisecond)) + 2)

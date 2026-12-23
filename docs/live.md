@@ -190,7 +190,7 @@ Lyn.Live.use_mercure("https://hub.example.com/.well-known/mercure", Lyn.Config.E
 }
 ```
 
-Send the answer's `cursor` as `since` next time. Numbers begin at the clock's milliseconds and only go up, also when the database or Redis starts empty, so pages that are open miss nothing. With `stream=1` the answer stays open and has the form of server-sent events, for an `EventSource`. When there is no place for it, the status is 429.
+Send the answer's `cursor` as `since` next time. Numbers begin at the clock's milliseconds and only go up, also when the database or Redis starts empty, so pages that are open miss nothing. With `stream=1` the answer stays open and has the form of server-sent events, for an `EventSource`. Who missed more than about a thousand events gets those and then the newest one of each channel. When there is no place for it, the status is 429.
 
 ## Common mistakes
 

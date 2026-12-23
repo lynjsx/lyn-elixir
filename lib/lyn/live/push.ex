@@ -58,7 +58,7 @@ defmodule Lyn.Live.Push do
           state = %{emit: emit, req: req, channels: channels, cursor: cursor, opts: opts, opened: now, heard: now}
 
           if emit.("retry: 2000\n: cursor #{cursor}\n\n") == :ok and send_events(state, first["events"]) == :ok do
-            loop(if(first["events"] == [], do: state, else: more(state)))
+            loop(if(first["events"] == [], do: state, else: more(state, length(first["events"]))))
           end
         after
           GenServer.cast(__MODULE__, {:close, self()})
@@ -71,11 +71,19 @@ defmodule Lyn.Live.Push do
     :ok
   end
 
-  # Since more than one page of events were waiting
-  defp more(state) do
-    case Live.since(state.channels, state.cursor) do
-      %{"events" => []} -> state
-      %{"events" => events, "cursor" => cursor} -> if(send_events(state, events) == :ok, do: more(%{state | cursor: cursor}), else: %{state | opts: %{state.opts | max_age: -1}})
+  # Since more than one page of events were waiting. The browser says how many: after the first 1000 it gets the newest one of
+  # each channel, which is what a page shows in the end
+  @most_missed 1000
+
+  defp more(state, sent) do
+    {done?, %{"events" => events, "cursor" => cursor}} =
+      if sent < @most_missed, do: {false, Live.since(state.channels, state.cursor, 200)}, else: {true, Live.newest_of_each(state.channels, state.cursor)}
+
+    cond do
+      events == [] -> %{state | cursor: max(cursor, state.cursor)}
+      send_events(state, events) != :ok -> %{state | opts: %{state.opts | max_age: -1}}
+      done? -> %{state | cursor: cursor}
+      true -> more(%{state | cursor: cursor}, sent + length(events))
     end
   end
 
