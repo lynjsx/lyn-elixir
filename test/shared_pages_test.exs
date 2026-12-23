@@ -22,6 +22,13 @@ defmodule Lyn.SharedPagesTest do
     "admin-forbidden.html" => "0bed1b8ecdfe8ff33415ce8d042afc007ca486075eadeed1a5bd02b8ab32e16a"
   }
 
+  # Cases of test/js/pages.js that look for the tables, mails, tasks and roles of the app Lyn for PHP tests them with
+  @of_another_app ~w(
+    everyStudioView sectionsAPortDoesNotHave adminSaysWhatWentWrong roleAndGroupIdsComeBackAsTheyWere bigNumbersKeepTheirDigits pagesOfATable
+    aDatabaseThatFailsIsNotNoDatabase linksAreOnlyWebLinks namesOfAnObject aDemoRunsSomeonesCode activityWithData liveHub runNow runsOfATask aMail
+    aMailThatNeverSettles oneConnectionIsNotNamed checkedFiles portsWithOtherFeatures
+  )
+
   setup do
     {_dir, app, client} = make()
     {:ok, app: app, client: client}
@@ -159,6 +166,13 @@ defmodule Lyn.SharedPagesTest do
       pages = Map.new(answers, fn {area, answers} -> {area, %{"html" => html(client, "/_lyn/" <> area), "answers" => answers}} end)
       assert {access, 0} = node.([Path.expand("js/access.mjs", __DIR__), file.("access.json", pages), ui])
       assert access =~ ~r/^\d\d cases/
+
+      # The checks every port shares, clicked through with this app's answers. (They ask for a mail kept in memory.)
+      answers = put_in(answers, ["studio", "mail", "messages", Access.at(0), "transport"], "memory")
+      {cases, _} = node.([Path.expand("js/pages.js", __DIR__), ui, file.("answers.json", answers)])
+      cases = cases |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
+      assert length(cases) > 70
+      assert for(%{"ok" => false, "name" => name, "message" => why} <- cases, name not in @of_another_app, do: {name, why}) == []
 
       # An app with nothing in it
       {_, _, client} = make(%{"lyn.json" => "{}"})

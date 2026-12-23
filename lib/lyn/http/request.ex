@@ -358,10 +358,11 @@ defmodule Lyn.Http.Request do
           else
             split_part =
               case String.split(trimmed, "\r\n\r\n", parts: 2) do
-                [h, b] -> {h, String.trim_trailing(b, "\r\n")}
+                # (only the line break before the boundary: a file may end in some of its own)
+                [h, b] -> {h, String.replace_suffix(b, "\r\n", "")}
                 _ ->
                   case String.split(trimmed, "\n\n", parts: 2) do
-                    [h, b] -> {h, String.trim_trailing(b, "\n")}
+                    [h, b] -> {h, String.replace_suffix(b, "\n", "")}
                     _ -> nil
                   end
               end
