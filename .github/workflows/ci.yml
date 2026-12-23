@@ -5,23 +5,57 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   elixir:
-    runs-on: ubuntu-latest
+    name: Elixir ${{ matrix.elixir }}, OTP ${{ matrix.otp }}${{ matrix.on == 'ubuntu-24.04-arm' && ' on ARM' || '' }}
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest ones Lyn supports, one in the middle, and the newest
+          - {elixir: '1.18', otp: '27', on: ubuntu-24.04}
+          - {elixir: '1.19', otp: '28', on: ubuntu-24.04}
+          - {elixir: '1.20', otp: '29', on: ubuntu-24.04}
+          # (Linux's sandbox for Studio's demos is a list of system calls, and ARM has its own numbers for them)
+          - {elixir: '1.20', otp: '29', on: ubuntu-24.04-arm}
     steps:
       - uses: actions/checkout@v4
       - uses: erlef/setup-beam@v1
         with:
-          elixir-version: "1.18"
-          otp-version: "27"
+          elixir-version: ${{ matrix.elixir }}
+          otp-version: ${{ matrix.otp }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Install sqlite3 dev library
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - name: Compile the C program, warnings are errors
+        run: cc -O2 -Wall -Wextra -Werror -o /dev/null c_src/lyn_sqlite_port.c -lsqlite3
       - name: Compile
         run: mix compile --warnings-as-errors
       - name: Run Elixir test suite, with the line coverage of lib/ (at least the threshold in mix.exs)
         run: mix test --cover
       - name: Click through the pages with conditions
         run: node test/js/test_conditions.mjs
+
+  # What macOS does in its own way: its sandbox for Studio's demos, file locks, and programs of their own for tasks
+  macos:
+    name: macOS
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Elixir
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install elixir
+      - name: Compile the C program, warnings are errors
+        run: cc -O2 -Wall -Wextra -Werror -o /dev/null c_src/lyn_sqlite_port.c -lsqlite3
+      - name: Test
+        run: mix test test/remote_demo_test.exs test/studio_contract_test.exs test/shared_pages_test.exs
 
   browser-runtime:
     runs-on: ubuntu-latest
