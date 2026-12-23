@@ -154,6 +154,9 @@ A folder at the end names another app: `lynx make:model Note ../shop`.
 
 `make:crud` takes a table that is there as it is, with its columns, and the name may be singular or plural (`Person` finds the table `person` or `persons`). For a new one it writes a migration by `--fields`, and you run `lynx migrate`. The table needs a column `id`. The page validates what is typed by the types of the columns; change it as you like, it is your file. Columns that hold secrets by their names (`password_hash`, `remember_token`) or decide who may do what (`role`, `is_admin`, `permissions`) are left out, and a comment in the page names them; `--fields` can name them.
 
+**Make pages again that a version before 0.4.2 wrote** (`--force`, with the same options), or add `Query.select(["id", "name"])` to the query of their `list_` function. They send
+every column of the table to the browser, also a password's hash that the page doesn't show, and delete the wrong row when ids are larger than 9007199254740991.
+
 | Option of `make:crud` | |
 | --- | --- |
 | `--fields=title:string,price:float:nullable` | The columns, when there is no table yet: `string`, `text`, `int`, `float`, `bool` or `email`. All are required, except with `:nullable` |
