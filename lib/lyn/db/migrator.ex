@@ -152,9 +152,9 @@ defmodule Lyn.Db.Migrator do
     end
   end
 
-  # What goes wrong in a migration names its file
+  # What goes wrong in a migration names its file. It may take as long as it needs: a large table's index does
   defp run_migration_file(file, direction, connection) do
-    run_file(file, direction, connection)
+    Db.without_time_limit(fn -> run_file(file, direction, connection) end)
   rescue
     e ->
       message = "Migration #{Path.basename(file)} failed: #{Exception.message(e)}"

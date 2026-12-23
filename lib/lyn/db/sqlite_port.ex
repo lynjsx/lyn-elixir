@@ -19,6 +19,9 @@ defmodule Lyn.Db.SqlitePort do
   # Milliseconds that a statement waits for the transaction of another process
   @max_wait 30_000
 
+  # Milliseconds that a statement may take, unless whoever asks says otherwise; 0 is no limit
+  @statement_ms 30_000
+
   @gone "The connection to the database was closed: its program ended or didn't answer. The next statement opens another"
 
   @type_null 0
@@ -32,8 +35,8 @@ defmodule Lyn.Db.SqlitePort do
   end
 
   # The server answers within its own time limits, so callers don't need one
-  def exec_raw(pid, sql), do: call(pid, {:exec_raw, sql})
-  def query(pid, sql, bindings \\ []), do: call(pid, {:query, sql, bindings})
+  def exec_raw(pid, sql, ms \\ @statement_ms), do: call(pid, {:exec_raw, sql, ms})
+  def query(pid, sql, bindings \\ [], ms \\ @statement_ms), do: call(pid, {:query, sql, bindings, ms})
 
   @doc """
   One statement that only reads: SQLite refuses it when it writes. Keeps the first `keep` rows, each a list of values,
@@ -163,18 +166,18 @@ defmodule Lyn.Db.SqlitePort do
 
   defp next(state), do: state
 
-  defp run({:exec_raw, sql}, _who, state), do: {send_and_recv(state.port, raw_frame(sql)), state}
+  defp run({:exec_raw, sql, ms}, _who, state), do: {send_and_recv(state.port, raw_frame(sql, ms), ms), state}
 
-  defp run({:query, sql, bindings}, _who, state) do
+  defp run({:query, sql, bindings, ms}, _who, state) do
     frame =
       IO.iodata_to_binary([
-        <<@op_query, byte_size(sql)::big-unsigned-32>>,
+        <<@op_query, ms::big-unsigned-32, byte_size(sql)::big-unsigned-32>>,
         sql,
         <<length(bindings)::big-unsigned-32>>,
         encode_bindings(bindings)
       ])
 
-    {send_and_recv(state.port, frame), state}
+    {send_and_recv(state.port, frame, ms), state}
   end
 
   defp run({:read, sql, keep, ms}, _who, state) do
@@ -210,7 +213,7 @@ defmodule Lyn.Db.SqlitePort do
     end
   end
 
-  defp raw_frame(sql), do: <<@op_exec_raw, byte_size(sql)::big-unsigned-32, sql::binary>>
+  defp raw_frame(sql, ms \\ @statement_ms), do: <<@op_exec_raw, ms::big-unsigned-32, byte_size(sql)::big-unsigned-32, sql::binary>>
 
   @impl true
   def terminate(_reason, %{port: port}) do
@@ -226,10 +229,10 @@ defmodule Lyn.Db.SqlitePort do
     _, _ -> :ok
   end
 
-  defp send_and_recv(port, frame) do
+  # (the program counts the statement's time itself, and answers soon after)
+  defp send_and_recv(port, frame, ms \\ @statement_ms) do
     tell(port, frame)
-    # (a statement has 30 seconds, which its program counts: see STATEMENT_MS)
-    await(port, 35_000, &decode_response/1)
+    await(port, if(ms == 0, do: :infinity, else: ms + 5_000), &decode_response/1)
   end
 
   # (a port that is gone has left a message, which `await/3` finds)

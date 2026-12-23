@@ -183,7 +183,7 @@ defmodule Lyn.Db do
     check_no_nul!(sql, "SQL")
     t0 = System.monotonic_time(:microsecond)
 
-    case ask(to_string(connection), &SqlitePort.exec_raw(&1, sql)) do
+    case ask(to_string(connection), &SqlitePort.exec_raw(&1, sql, statement_ms())) do
       {:ok, res} ->
         record_query_log(to_string(connection), sql, [], t0, res.changes)
         res
@@ -235,13 +235,27 @@ defmodule Lyn.Db do
   @doc false
   def left_open, do: -4
 
+  @doc "Runs `fun` without the 30 seconds that a statement may take otherwise: for work such as an index of a large table."
+  def without_time_limit(fun) when is_function(fun, 0) do
+    before = State.pget(:lyn_db_statement_ms)
+    State.pput(:lyn_db_statement_ms, 0)
+
+    try do
+      fun.()
+    after
+      if before == nil, do: State.pdelete(:lyn_db_statement_ms), else: State.pput(:lyn_db_statement_ms, before)
+    end
+  end
+
+  defp statement_ms, do: State.pget(:lyn_db_statement_ms, 30_000)
+
   defp execute_query(sql, bindings, connection) when is_binary(sql) and is_list(bindings) do
     check_no_nul!(sql, "SQL")
     clean_bindings = check_bindings!(bindings)
     conn_name = to_string(connection)
     t0 = System.monotonic_time(:microsecond)
 
-    case ask(conn_name, &SqlitePort.query(&1, sql, clean_bindings)) do
+    case ask(conn_name, &SqlitePort.query(&1, sql, clean_bindings, statement_ms())) do
       {:ok, res} ->
         row_count = if res.columns != [], do: length(res.rows), else: res.changes
         record_query_log(conn_name, sql, clean_bindings, t0, row_count)

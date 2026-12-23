@@ -128,9 +128,9 @@ defmodule Lyn.StudioConnectionsTest do
     typed = fn sql -> refused(client, :studio, "db/query", %{"sql" => sql, "allowWrite" => true}) end
 
     cases = [
-      {"BEGIN", 422, "it was rolled back"},
-      {"BEGIN; INSERT INTO people VALUES (50, 'lost')", 422, "it was rolled back"},
-      {"SAVEPOINT s; INSERT INTO people VALUES (50, 'lost')", 422, "it was rolled back"},
+      {"BEGIN", 422, "was rolled back"},
+      {"BEGIN; INSERT INTO people VALUES (50, 'lost')", 422, "was rolled back"},
+      {"SAVEPOINT s; INSERT INTO people VALUES (50, 'lost')", 422, "was rolled back"},
       {"BEGIN; INSERT INTO people VALUES (50, 'lost'); INSERT INTO people VALUES (1, 'twice')", 500, "UNIQUE"},
       {"INSERT INTO people VALUES (1, 'twice')", 500, "UNIQUE"}
     ]
@@ -155,6 +155,24 @@ defmodule Lyn.StudioConnectionsTest do
     Db.transaction(fn -> assert Db.typed("INSERT INTO people VALUES (301, 'kept')") == 1 end)
     assert {seen.(300), seen.(301), seen.(50)} == {[%{"name" => "kept"}], [%{"name" => "kept"}], []}
     Lyn.Db.SqlitePort.close(other)
+  end
+
+  test "a statement of the app is stopped when it takes too long, a migration never: an index of a large table takes its time" do
+    %{dir: dir} = app()
+    slow = "INSERT INTO people WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000000) SELECT max(i), 'slow' FROM n"
+    folder = Path.join(dir, "slow")
+    File.mkdir_p!(folder)
+    File.write!(Path.join(folder, "001_sql.sql"), slow <> ";\n-- down\nDELETE FROM people WHERE name = 'slow';")
+    File.write!(Path.join(folder, "002_code.exs"), "%{up: fn -> Lyn.Db.statement(#{inspect(String.replace(slow, "max(i)", "max(i) + 1"))}) end, down: fn -> :ok end}")
+    File.write!(Path.join(folder, "003_wrong.exs"), "%{up: fn -> raise \"wrong\" end}")
+    Process.put(:lyn_db_statement_ms, 20)
+    too_long = "Stopped: it ran longer than 0.02 second(s)"
+
+    assert_raise Db.Error, too_long, fn -> Db.statement(slow) end
+    assert_raise Db.Error, too_long, fn -> Db.exec_raw(slow) end
+    assert_raise RuntimeError, ~r/003_wrong/, fn -> folder |> Lyn.Db.Migrator.new() |> Lyn.Db.Migrator.migrate() end
+    assert Db.select("SELECT id FROM people WHERE name = 'slow' ORDER BY id") == [%{"id" => 3_000_000}, %{"id" => 3_000_001}]
+    assert_raise Db.Error, too_long, fn -> Db.statement(slow) end
   end
 
   test "migrations in SQL run where they are asked for, and the other database stays as it is" do

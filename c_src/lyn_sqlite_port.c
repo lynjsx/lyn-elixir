@@ -281,11 +281,8 @@ static void handle_open(sqlite3 **db_ptr, const uint8_t *req, size_t len) {
 
 /*
  * A limit on how long a statement may run. It is kept here, where the statement runs: a caller that only stopped
- * waiting would leave it running, with the database locked, and get its late answer for the next statement. The app's own
- * statements have STATEMENT_MS.
+ * waiting would leave it running, with the database locked, and get its late answer for the next statement. 0 is no limit.
  */
-#define STATEMENT_MS 30000
-
 static double deadline = 0;
 static int timed_out = 0;
 
@@ -324,26 +321,26 @@ static void send_db_error(sqlite3 *db, int rc, uint32_t ms) {
 
 static void handle_exec_raw(sqlite3 *db, const uint8_t *req, size_t len) {
     if (!db) { send_error(SQLITE_MISUSE, "Database not open"); return; }
-    if (len < 4) { send_error(SQLITE_MISUSE, "Invalid EXEC_RAW frame"); return; }
-    uint32_t slen = rd_u32(req);
-    if (4 + (size_t)slen > len) { send_error(SQLITE_MISUSE, "Truncated SQL"); return; }
-    if (memchr(req + 4, 0, slen) != NULL) {
+    if (len < 8) { send_error(SQLITE_MISUSE, "Invalid EXEC_RAW frame"); return; }
+    uint32_t ms = rd_u32(req), slen = rd_u32(req + 4);
+    if (8 + (size_t)slen > len) { send_error(SQLITE_MISUSE, "Truncated SQL"); return; }
+    if (memchr(req + 8, 0, slen) != NULL) {
         send_error(SQLITE_MISUSE, "SQL contains NUL byte");
         return;
     }
     char *sql = (char *)malloc(slen + 1);
     if (!sql) exit(1);
-    memcpy(sql, req + 4, slen);
+    memcpy(sql, req + 8, slen);
     sql[slen] = '\0';
 
     char *errmsg = NULL;
     int before = sqlite3_total_changes(db);
-    limit_time(db, STATEMENT_MS);
+    limit_time(db, ms);
     int rc = sqlite3_exec(db, sql, NULL, NULL, &errmsg);
     lift_limit(db);
     free(sql);
     if (rc != SQLITE_OK) {
-        if (timed_out) send_db_error(db, rc, STATEMENT_MS);
+        if (timed_out) send_db_error(db, rc, ms);
         else send_error(rc, errmsg ? errmsg : sqlite3_errmsg(db));
         if (errmsg) sqlite3_free(errmsg);
         return;
@@ -382,7 +379,7 @@ static void handle_typed(sqlite3 *db, const uint8_t *req, size_t len) {
     } else if (rc != SQLITE_OK) {
         send_error(rc, errmsg ? errmsg : sqlite3_errmsg(db));
     } else if (left_open) {
-        send_error(LEFT_OPEN, "Nothing was kept: this began a transaction and didn't end it, so it was rolled back");
+        send_error(LEFT_OPEN, "This began a transaction and didn't end it, so what it did since then was rolled back");
     } else {
         send_empty_ok(db, before);
     }
@@ -440,8 +437,9 @@ static void buf_row(Buf *rows, sqlite3_stmt *stmt, int col_count) {
 
 static void handle_query(sqlite3 *db, const uint8_t *req, size_t len) {
     if (!db) { send_error(SQLITE_MISUSE, "Database not open"); return; }
-    if (len < 8) { send_error(SQLITE_MISUSE, "Invalid QUERY frame"); return; }
+    if (len < 12) { send_error(SQLITE_MISUSE, "Invalid QUERY frame"); return; }
     size_t pos = 0;
+    uint32_t ms = rd_u32(req + pos); pos += 4;
     uint32_t slen = rd_u32(req + pos); pos += 4;
     if (pos + slen + 4 > len) { send_error(SQLITE_MISUSE, "Truncated SQL"); return; }
     const char *sql_bytes = (const char *)(req + pos);
@@ -509,7 +507,7 @@ static void handle_query(sqlite3 *db, const uint8_t *req, size_t len) {
 
     int before = sqlite3_total_changes(db);
 
-    limit_time(db, STATEMENT_MS);
+    limit_time(db, ms);
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         row_count++;
         buf_row(&rows, stmt, col_count);
@@ -518,7 +516,7 @@ static void handle_query(sqlite3 *db, const uint8_t *req, size_t len) {
 
     if (rc != SQLITE_DONE) {
         buf_free(&rows);
-        send_db_error(db, rc, STATEMENT_MS);
+        send_db_error(db, rc, ms);
         sqlite3_finalize(stmt);
         return;
     }

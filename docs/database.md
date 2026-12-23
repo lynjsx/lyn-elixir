@@ -137,6 +137,9 @@ All processes share one connection, and a transaction has it for itself. Other r
 Waited 30 seconds for the transaction of another process
 ```
 
+A statement on SQLite is stopped after 30 seconds, and nothing of it stays. A migration takes as long as it needs; for other long work, put it into
+`Lyn.Db.without_time_limit(fn -> ... end)`.
+
 A `Task` that you start inside a transaction works in that transaction. It can't start one of its own. Any other process, such as a `GenServer` that you call, waits like everyone else, so don't have a transaction wait for one that uses the database.
 
 ## Migrations
