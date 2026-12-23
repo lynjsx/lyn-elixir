@@ -45,7 +45,8 @@ defmodule Lyn.RedisServerTest do
     assert length(events) == 5 and Enum.sort(channels) == ["news", "other"]
 
     forget.()
-    Process.sleep(2)
+    # (31 events in less than 31 milliseconds are ahead of the clock)
+    Process.sleep(max(0, last - System.system_time(:millisecond)) + 2)
     again = Live.publish("news", "after")
     assert again > last
     assert %{"cursor" => ^again, "events" => [%{"payload" => "after"}]} = Live.since(["news"], last)

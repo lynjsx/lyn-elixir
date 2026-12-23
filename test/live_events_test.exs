@@ -41,7 +41,7 @@ defmodule Lyn.LiveEventsTest do
 
     Db.reset()
     add("default", Path.join(dir, "new.sqlite"))
-    Process.sleep(2)
+    Process.sleep(5)
     insert("first of the new one")
     assert [%{"id" => id}] = news(seen)
     assert id > seen
@@ -65,7 +65,7 @@ defmodule Lyn.LiveEventsTest do
     emptied = FakeRedis.start()
     on_exit(fn -> FakeRedis.stop(emptied) end)
     Live.use_redis(emptied.url)
-    Process.sleep(2)
+    Process.sleep(5)
     Live.publish("tasks", 2)
     assert [%{"payload" => 2}] = news(seen)
   end

@@ -159,7 +159,7 @@ defmodule Lyn.Db.Migrator do
     e ->
       message = "Migration #{Path.basename(file)} failed: #{Exception.message(e)}"
       # (of its own kind where that has a message to change: who asks for a database's error gets one)
-      reraise if(is_map_key(e, :message), do: %{e | message: message}, else: RuntimeError.exception(message)), __STACKTRACE__
+      reraise if(is_map_key(e, :message), do: Map.put(e, :message, message), else: RuntimeError.exception(message)), __STACKTRACE__
   end
 
   defp run_file(file, direction, connection) do
