@@ -64,4 +64,13 @@ defmodule Lyn.BulkWritesTest do
     assert rows() |> Query.delete() == 2
     assert Db.table("bulk_rows") |> Query.count() == 1
   end
+
+  test "emptying the trash deletes only the rows in it, also with an OR" do
+    assert Row.where("kind", "b") |> ModelQuery.delete() == 1
+    assert Row.where("kind", "a") |> ModelQuery.or_where("kind", "b") |> ModelQuery.count() == 3
+    assert Row.only_trashed() |> ModelQuery.where("kind", "a") |> ModelQuery.or_where("kind", "b") |> ModelQuery.force_delete() == 1
+    assert Row.only_trashed() |> ModelQuery.force_delete() == 0
+    assert unchanged() == [1, 1, 1]
+    assert Row.where("kind", "a") |> ModelQuery.force_delete() == 3
+  end
 end
