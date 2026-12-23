@@ -227,12 +227,19 @@ defmodule Lyn.Http.Server do
   # Digits only: "+20" is no length, and another server would read it differently
   defp parse_content_length(s), do: if(s =~ ~r/\A[0-9]{1,18}\z/, do: {:ok, String.to_integer(s)}, else: :error)
 
-  defp read_exact_body(_sock, _buf, 0), do: {:ok, ""}
-  defp read_exact_body(_sock, buf, target) when byte_size(buf) >= target, do: {:ok, binary_part(buf, 0, target)}
-
   defp read_exact_body(sock, buf, target) do
+    with {:ok, body, _} <- read_at_least(sock, buf, target), do: {:ok, body}
+  end
+
+  # ...and what came with it: the next piece may be in the same packet
+  defp read_at_least(_sock, buf, target) when byte_size(buf) >= target do
+    <<body::binary-size(^target), more::binary>> = buf
+    {:ok, body, more}
+  end
+
+  defp read_at_least(sock, buf, target) do
     case :gen_tcp.recv(sock, 0, 15_000) do
-      {:ok, chunk} -> read_exact_body(sock, buf <> chunk, target)
+      {:ok, chunk} -> read_at_least(sock, buf <> chunk, target)
       {:error, r} -> {:error, r}
     end
   end
@@ -250,17 +257,16 @@ defmodule Lyn.Http.Server do
 
         case if(hex =~ ~r/\A[0-9a-fA-F]{1,15}\z/, do: Integer.parse(hex, 16), else: :error) do
           {0, ""} ->
-            {:ok, IO.iodata_to_binary(Enum.reverse(acc))}
+            with :ok <- read_trailers(sock, rest), do: {:ok, IO.iodata_to_binary(Enum.reverse(acc))}
 
           {len, ""} when len > max_bytes ->
             {:error, :too_large}
 
           {len, ""} ->
-            case read_exact_body(sock, rest, len + 2) do
-              {:ok, chunk_with_crlf} ->
+            case read_at_least(sock, rest, len + 2) do
+              {:ok, chunk_with_crlf, more} ->
                 data = binary_part(chunk_with_crlf, 0, len)
-                leftover = if byte_size(rest) > len + 2, do: binary_part(rest, len + 2, byte_size(rest) - len - 2), else: ""
-                read_chunked_body(sock, leftover, max_bytes - len, [data | acc])
+                read_chunked_body(sock, more, max_bytes - len, [data | acc])
 
               err ->
                 err
@@ -275,6 +281,20 @@ defmodule Lyn.Http.Server do
           {:ok, chunk} -> read_chunked_body(sock, buf <> chunk, max_bytes, acc)
           {:error, r} -> {:error, r}
         end
+    end
+  end
+
+  # The body ends with an empty line, after headers that nobody asked for. An answer before all of it is there could be lost
+  defp read_trailers(_sock, buf) when byte_size(buf) > 65_536, do: {:error, :bad_request}
+  defp read_trailers(_sock, "\r\n" <> _), do: :ok
+
+  defp read_trailers(sock, buf) do
+    with :nomatch <- :binary.match(buf, "\r\n\r\n"),
+         {:ok, chunk} <- :gen_tcp.recv(sock, 0, 10_000) do
+      read_trailers(sock, buf <> chunk)
+    else
+      {:error, r} -> {:error, r}
+      {_, 4} -> :ok
     end
   end
 

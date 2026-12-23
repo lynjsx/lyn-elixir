@@ -38,11 +38,8 @@ defmodule Lyn.Mail.Message do
         rendered
         |> String.replace(~r/<br\s*\/?>|<\/(?:p|div|tr|li|h[1-6])>/i, "\n")
         |> String.replace(~r/<[^>]+>/, "")
-        |> String.replace("&amp;", "&")
-        |> String.replace("&lt;", "<")
-        |> String.replace("&gt;", ">")
-        |> String.replace("&quot;", "\"")
-        |> String.replace("&#039;", "'")
+        # (in one go: "&amp;lt;" is the text "&lt;")
+        |> String.replace(~r/&(?:amp|lt|gt|quot|#039);/, &%{"&amp;" => "&", "&lt;" => "<", "&gt;" => ">", "&quot;" => "\"", "&#039;" => "'"}[&1])
         |> String.split("\n")
         |> Enum.map_join("\n", &String.trim_trailing/1)
         |> String.trim()

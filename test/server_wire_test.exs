@@ -18,6 +18,7 @@ defmodule Lyn.ServerWireTest do
 
     assert {200, _, "got:abc"} = post(address, ["Content-Length: 3"], "abc")
     assert {200, _, "got:abc"} = post(address, ["Transfer-Encoding: Chunked"], "3\r\nabc\r\n0\r\n\r\n")
+    assert {200, _, "got:abc"} = post(address, ["Transfer-Encoding: chunked"], "3\r\nabc\r\n0\r\nX-Sum: 1\r\nX-More: 2\r\n\r\n")
     assert {200, _, "got:abcde"} = post(address, ["Transfer-Encoding: chunked"], "3;x=1\r\nabc\r\n2\r\nde\r\n0\r\n\r\n")
 
     for {lines, body} <- [
@@ -41,6 +42,59 @@ defmodule Lyn.ServerWireTest do
     end
 
     assert {400, _, _} = Http.raw(address, "GET /\r\n\r\n")
+  end
+
+  test "a body in pieces is read whole, wherever the network cuts it" do
+    address = serve(&Response.text("got:" <> &1.body))
+    whole = "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabcde\r\n3\r\nfgh\r\n0\r\n\r\n"
+    %{port: port} = URI.parse(address)
+
+    # (after "abc", in the length, in the line break behind a piece, and byte by byte)
+    for cuts <- [[69], [66], [74], [80], Enum.to_list(1..(byte_size(whole) - 1))] do
+      {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false, nodelay: true])
+
+      for {from, to} <- Enum.zip([0 | cuts], cuts ++ [byte_size(whole)]) do
+        :ok = :gen_tcp.send(socket, binary_part(whole, from, to - from))
+        Process.sleep(2)
+      end
+
+      assert {:ok, answer} = :gen_tcp.recv(socket, 0, 2000)
+      assert answer =~ ~r/\AHTTP\/1\.1 200 OK\r\n/
+      assert answer |> String.split("\r\n\r\n") |> List.last() =~ "got:abcdefgh" or :gen_tcp.recv(socket, 0, 2000) == {:ok, "got:abcdefgh"}
+      :gen_tcp.close(socket)
+    end
+  end
+
+  test "a visitor who leaves in the middle, or never ends the headers, takes nobody along" do
+    address = serve(&Response.text("got:" <> &1.body))
+    %{port: port} = URI.parse(address)
+
+    for part <- ["", "GET / HT", "POST / HTTP/1.1\r\nContent-Length: 9\r\n\r\nabc", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nabc", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n9"] do
+      {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false])
+      :ok = :gen_tcp.send(socket, part)
+      :ok = :gen_tcp.shutdown(socket, :write)
+      assert :gen_tcp.recv(socket, 0, 2000) == {:error, :closed}
+    end
+
+    assert {400, _, _} = Http.raw(address, "GET / HTTP/1.1\r\nX: " <> String.duplicate("x", 70_000))
+    assert {200, _, "got:"} = Http.ask(address, "/")
+  end
+
+  test "each status goes out with its name" do
+    address = serve(&Response.text("", String.to_integer(String.trim_leading(&1.path, "/"))))
+
+    for {status, name} <- [{204, "No Content"}, {301, "Moved Permanently"}, {304, "Not Modified"}, {308, "Permanent Redirect"}, {405, "Method Not Allowed"}, {415, "Unsupported Media Type"}, {502, "Bad Gateway"}, {206, "OK"}, {418, "Status 418"}] do
+      {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, URI.parse(address).port, [:binary, active: false, packet: :line])
+      :ok = :gen_tcp.send(socket, "GET /#{status} HTTP/1.1\r\nHost: x\r\n\r\n")
+      assert :gen_tcp.recv(socket, 0, 2000) == {:ok, "HTTP/1.1 #{status} #{name}\r\n"}
+      :gen_tcp.close(socket)
+    end
+
+    for host <- ["localhost", "0.0.0.0", "no address"] do
+      {:ok, server} = Server.start(&Response.text(&1.path), port: 0, host: host)
+      assert {200, _, "/x"} = Http.ask("http://127.0.0.1:#{server.port}", "/x")
+      Server.stop(server)
+    end
   end
 
   test "a body that is too large is refused, in one piece or in many" do
