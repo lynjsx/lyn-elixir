@@ -441,20 +441,27 @@ defmodule Lyn.Cli.UiScaffold do
     table = plural
     _ = Db.quote_identifier!(table)
 
-    fields =
+    {fields, kept} =
       case parse_fields(Keyword.get(opts, :fields)) do
         [] ->
           if Db.has_connection?() and Schema.has_table?(table) do
-            Schema.columns(table)
-            |> Enum.reject(&(&1["pk"] or &1["name"] in ["id", "created_at", "updated_at", "deleted_at"]))
-            |> Enum.map(&%{"name" => &1["name"], "type" => "string", "required" => not &1["nullable"]})
+            {kept, shown} =
+              Schema.columns(table)
+              |> Enum.reject(&(&1["pk"] or &1["name"] in ["id", "created_at", "updated_at", "deleted_at"]))
+              |> Enum.split_with(&kept_off?(&1["name"]))
+
+            {Enum.map(shown, &%{"name" => &1["name"], "type" => "string", "required" => not &1["nullable"]}), kept}
           else
-            [%{"name" => "name", "type" => "string", "required" => true}, %{"name" => "status", "type" => "string", "required" => false}]
+            {[%{"name" => "name", "type" => "string", "required" => true}, %{"name" => "status", "type" => "string", "required" => false}], []}
           end
 
         parsed ->
-          parsed
+          {parsed, []}
       end
+
+    if fields == [] and kept != [] do
+      raise ArgumentError, "The columns of '#{table}' hold secrets or rights by their names (#{Enum.map_join(kept, ", ", & &1["name"])}): name the one the page shows with --fields"
+    end
 
     auth_attr = if Keyword.get(opts, :auth, false), do: "@auth\n", else: ""
     virtual? = Keyword.get(opts, :virtual, false)
@@ -470,23 +477,31 @@ defmodule Lyn.Cli.UiScaffold do
     #{auth_attr}def list_#{plural}(search \\\\ "", page \\\\ 1) do
       q = db("#{table}")
       q = if search != "", do: Query.where(q, "#{first_col}", "LIKE", "%\#{search}%"), else: q
-      Query.order_by(q, "id", "DESC") |> Query.paginate(#{if virtual?, do: 500, else: 15}, page)
+      # The browser gets every column that is selected here
+      found = q |> Query.select(["id", "#{first_col}"]) |> Query.order_by("id", "DESC") |> Query.paginate(#{if virtual?, do: 500, else: 15}, page)
+
+      # (a browser rounds whole numbers beyond 9007199254740991: they go as text, and an id comes back as that)
+      exact = fn value -> if is_integer(value) and abs(value) > 9_007_199_254_740_991, do: Integer.to_string(value), else: value end
+      %{found | "items" => Enum.map(found["items"], fn row -> Map.new(row, fn {name, value} -> {name, exact.(value)} end) end)}
     end
 
     #{auth_attr}@rate_limit max: 60, decay: 60
     def save_#{singular}(payload) do
       clean = validate!(payload, %{"#{first_col}" => "required|string"})
-      if payload["id"] do
-        db("#{table}") |> Query.where("id", payload["id"]) |> Query.update(clean)
+    #{left_out(kept, singular)}  if payload["id"] do
+        changed = db("#{table}") |> Query.where("id", payload["id"]) |> Query.update(clean)
+        if changed == 0, do: raise(RpcError.new("This row is gone, or the database keeps it", 404))
       else
-        db("#{table}") |> Query.insert(clean)
+        added = db("#{table}") |> Query.insert(clean)
+        if added == 0, do: raise(RpcError.new("The database didn't take this row", 422))
       end
       list_#{plural}()
     end
 
     #{auth_attr}@rate_limit max: 30, decay: 60
-    def delete_#{singular}(id :: integer) do
-      db("#{table}") |> Query.where("id", id) |> Query.delete()
+    def delete_#{singular}(id :: any) do
+      deleted = db("#{table}") |> Query.where("id", id) |> Query.delete()
+      if deleted == 0, do: raise(RpcError.new("This row is gone, or the database keeps it", 404))
       list_#{plural}()
     end
 
@@ -495,14 +510,24 @@ defmodule Lyn.Cli.UiScaffold do
       data = state(list_#{plural}())
       search = state("")
       draft = state("")
+      error = state("")
 
       <main style="max-width:900px;margin:24px auto;font-family:system-ui,sans-serif">
         <h1>#{comp_name}</h1>
         <div style="display:flex;gap:8px;margin-bottom:16px">
           <input value={search} placeholder="Search..." onInput={fn e -> search = e.target.value; data = list_#{plural}(search, 1) end} />
           <input value={draft} placeholder="New #{singular}..." onInput={fn e -> draft = e.target.value end} />
-          <button onClick={fn -> data = save_#{singular}(%{"#{first_col}" => draft}); draft = "" end}>Add</button>
+          <button onClick={fn ->
+            try do
+              data = save_#{singular}(%{"#{first_col}" => draft})
+              draft = ""
+              error = ""
+            rescue e ->
+              error = e.message
+            end
+          end}>Add</button>
         </div>
+        {if error != "", do: <p role="alert" style="color:#dc2626">{error}</p>, else: nil}
         <table style="width:100%;border-collapse:collapse">
           <thead><tr><th>ID</th><th>#{Lyn.Runtime.Helpers.humanize(first_col)}</th><th>Actions</th></tr></thead>
           <tbody>
@@ -510,7 +535,15 @@ defmodule Lyn.Cli.UiScaffold do
               <tr key={row["id"]}>
                 <td>{row["id"]}</td>
                 <td>{row["#{first_col}"]}</td>
-                <td><button onClick={fn -> data = delete_#{singular}(row["id"]) end}>Delete</button></td>
+                <td><button onClick={fn ->
+                  try do
+                    data = delete_#{singular}(row["id"])
+                    error = ""
+                  rescue e ->
+                    error = e.message
+                    data = list_#{plural}(search, 1)
+                  end
+                end}>Delete</button></td>
               </tr>
             end)}
           </tbody>
@@ -521,6 +554,24 @@ defmodule Lyn.Cli.UiScaffold do
 
     File.write!(out_file, code)
     %{"path" => out_file, "component" => comp_name, "table" => table, "route" => "/#{plural}", "mode" => if(virtual?, do: "virtual", else: "paginated")}
+  end
+
+  # Whether a page made from a table leaves this column out: it holds a secret by its name (a password's hash, a token), or
+  # decides who may do what, which a form mustn't change. --fields can name it.
+  defp kept_off?(name) do
+    Lyn.Config.Env.is_secret_key?(name) or
+      name =~ ~r/(?:\A|_)(?:salt|otp|pwd|pin|ssn|cvv|session_?id|credit_?card|card_?number)(?:_|\z)|\Aroles?\z|\Ais_(?:admin|staff|superuser)\z|\Aadmin\z|permissions?\z/i
+  end
+
+  # A comment in the page that names them. (A name can hold anything, so only what is safe in a comment is written)
+  defp left_out([], _singular), do: ""
+
+  defp left_out(kept, singular) do
+    needed? = fn column -> not column["nullable"] and column["default"] == nil end
+    names = Enum.map_join(kept, ", ", fn c -> String.replace(c["name"], ~r/[^A-Za-z0-9_ ]+/, "_") <> if(needed?.(c), do: " (can't be empty)", else: "") end)
+
+    "  # Left out, as they hold secrets or rights: #{names}.\n" <>
+      if(Enum.any?(kept, needed?), do: "  # A new row needs a value for what can't be empty: set it in save_#{singular}.\n", else: "")
   end
 end
 
