@@ -178,6 +178,12 @@ These rules became stricter. An app that relied on the old ones has to change so
 - An OAuth profile without an id is refused with an error. `user.id` was `""` then, so all such visitors were one user.
 - `Lyn.Http.Outbound.request` looks a host name up and refuses one that leads to this machine or a private network. Name such a server of
   your own with `allow_hosts:`.
+- A text with a value in it, such as `"C:\\#{name}"`, keeps all its backslashes: half of them were lost, and a value written as text
+  (`\#{name}`) beside one that isn't was worked out all the same. Take out backslashes that were doubled to make up for it.
+- On a model with soft deletes, `where(...) |> or_where(...)` leaves deleted rows out, for reading, changing and deleting. The second
+  condition let them in.
+- A name that stands twice in a pattern has to be the same value both times, in code for the browser too.
+- An uploaded file keeps the line breaks at its end. All of them were removed.
 - The rules `numeric` and `date` refuse a line break at the end of a value.
 - A `HEAD` request gets no body, whatever the handler gives. A header set by hand that holds a line break is an error with status 500.
 - `Response.redirect` refuses an address of another site, as `Page.redirect` did: it raises an `ArgumentError`. Where you mean

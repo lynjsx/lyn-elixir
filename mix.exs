@@ -12,7 +12,7 @@ defmodule Lyn.MixProject do
       elixirc_paths: elixirc_paths(Mix.env()),
       test_ignore_filters: [~r"^test/fixtures/"],
       # `mix test --cover` (CI) fails when the line coverage of lib/ is under this
-      test_coverage: [summary: [threshold: 82]],
+      test_coverage: [summary: [threshold: 92]],
       compilers: [:lyn_sqlite] ++ Mix.compilers(),
       deps: deps(),
       aliases: aliases(),
