@@ -96,7 +96,7 @@ defmodule Lyn.Admin.AdminPanel do
   defp known(fun) do
     {:ok, fun.()}
   rescue
-    e in Db.Error -> {:unreachable, e}
+    e in [Db.Error, Auth.Store.Unreachable] -> {:unreachable, e}
   end
 
   defp unreachable(e, req, answer) do

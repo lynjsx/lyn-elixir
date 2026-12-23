@@ -24,19 +24,23 @@ defmodule Lyn.Config.Env do
 
   def min_secret_bytes, do: @min_secret_bytes
 
-  @doc "Loads a `.env` file into Lyn's env store (returns `%{}` if file doesn't exist)."
+  @doc """
+  Loads a `.env` file into Lyn's env store (returns `%{}` if file doesn't exist). One that is there and can't be read is an
+  error, and then this is production until a setting says otherwise: nobody knows what it would have said.
+  """
   def load(path, opts \\ []) do
     override = Keyword.get(opts, :override, false)
 
-    cond do
-      not File.exists?(path) ->
+    case File.read(path) do
+      {:error, reason} when reason in [:enoent, :enotdir] ->
         %{}
 
-      not File.regular?(path) ->
-        raise RuntimeError, "Cannot read .env file: #{path}"
+      {:error, reason} ->
+        State.put_global(:env_unreadable, :file, path)
+        raise RuntimeError, "Cannot read .env file: #{path} (#{:file.format_error(reason)})"
 
-      true ->
-        content = File.read!(path)
+      {:ok, content} ->
+        State.delete_global(:env_unreadable, :file)
         parsed = parse(content, override: override)
 
         Enum.each(parsed, fn {k, v} ->
@@ -49,17 +53,13 @@ defmodule Lyn.Config.Env do
     end
   end
 
-  @doc "Parses `.env` text into a map with multiline quote, escape, and `${VAR:-fallback}` interpolation support."
+  @doc """
+  Parses `.env` text into a map with multiline quote, escape, and `${VAR:-fallback}` interpolation support. The text is UTF-8,
+  or UTF-16 with a byte order mark as some Windows programs write it. A line that is neither is read as Latin-1.
+  """
   def parse(content, opts \\ []) when is_binary(content) do
     override = Keyword.get(opts, :override, false)
-
-    content =
-      case content do
-        <<0xEF, 0xBB, 0xBF, rest::binary>> -> rest
-        other -> other
-      end
-
-    lines = Regex.split(~r/\r\n|\n|\r/, content)
+    lines = for line <- Regex.split(~r/\r\n|\n|\r/, without_mark(content)), do: if(String.valid?(line), do: line, else: :unicode.characters_to_binary(line, :latin1))
     {raw_map, order} = parse_lines(lines, 0, length(lines), %{}, [])
 
     Enum.reduce(order, %{}, fn key, acc ->
@@ -74,6 +74,18 @@ defmodule Lyn.Config.Env do
 
       Map.put(acc, key, val)
     end)
+  end
+
+  defp without_mark(content) do
+    case :unicode.bom_to_encoding(content) do
+      # (that is its answer for a text without a mark too)
+      {:latin1, 0} ->
+        content
+
+      {encoding, size} ->
+        text = binary_part(content, size, byte_size(content) - size)
+        with text when not is_binary(text) <- if(encoding == :utf8, do: text, else: :unicode.characters_to_binary(text, encoding)), do: raise(RuntimeError, "The .env file isn't whole: its text is UTF-16, and a part of a character is missing")
+    end
   end
 
   defp parse_lines(_lines, idx, total, acc, order) when idx >= total, do: {acc, Enum.reverse(order)}
@@ -175,7 +187,6 @@ defmodule Lyn.Config.Env do
   defp strip_comment_loop(<<"#", _rest::binary>>, true, out),
     do: IO.iodata_to_binary(Enum.reverse(out))
 
-  # (byte by byte: the file may be in another encoding than UTF-8)
   defp strip_comment_loop(<<c, rest::binary>>, _prev_space, out) do
     space? = c in [?\s, ?\t, ?\r, ?\n]
     strip_comment_loop(rest, space?, [<<c>> | out])
@@ -286,12 +297,14 @@ defmodule Lyn.Config.Env do
 
   def reset do
     State.clear_global(@ns)
+    State.clear_global(:env_unreadable)
   end
 
   @doc """
   H-02: Explicit production detection.
   Checks `LYN_ENV` first, then `APP_ENV`; returns true if the first non-empty
-  value is `"production"` or `"prod"` (case-insensitive).
+  value is `"production"` or `"prod"` (case-insensitive). When neither is set and a `.env` file couldn't be read, it is
+  production too.
   """
   def is_production? do
     val =
@@ -301,7 +314,7 @@ defmodule Lyn.Config.Env do
       end
 
     case val do
-      nil -> false
+      nil -> State.get_global(:env_unreadable, :file) != nil
       s -> String.downcase(String.trim(s)) in ["production", "prod"]
     end
   end

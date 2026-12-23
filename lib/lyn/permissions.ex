@@ -9,6 +9,7 @@ defmodule Lyn.Permissions do
   alias Lyn.Db
   alias Lyn.Db.{Query, Schema, Table}
   alias Lyn.State
+  require Logger
 
   @ns :permissions
   @table_permissions "lyn_permission_objects"
@@ -146,7 +147,9 @@ defmodule Lyn.Permissions do
   def has_tables?(connection \\ "default") do
     tables_there?(connection)
   rescue
-    _ -> false
+    e ->
+      missing(e)
+      false
   end
 
   # ...and an error when it can't be: a list that is shown mustn't say that nobody has a role
@@ -155,12 +158,33 @@ defmodule Lyn.Permissions do
       (fn tables -> @table_roles in tables and @table_role_permissions in tables end).(Schema.tables(connection))
   end
 
+  # Who is asking, or nobody while the place that sessions are kept in can't be reached: a page that needs no database is still
+  # there then, and what needs a permission isn't
+  defp visitor do
+    Auth.user()
+  rescue
+    e in [Db.Error, Auth.Store.Unreachable] ->
+      missing(e)
+      nil
+  end
+
+  # (once a minute, not with every page)
+  defp missing(e) do
+    now = System.monotonic_time(:second)
+    told = State.get_global(@ns, :told_missing)
+
+    if told == nil or now - told >= 60 do
+      State.put_global(@ns, :told_missing, now)
+      Logger.warning("[lyn] Visitors have no permissions for now, because they can't be read: #{Lyn.Dev.Mask.reason(e)}")
+    end
+  end
+
   def active? do
     State.get_global(@ns, :granted_override) != nil or
       State.get_global(@ns, :custom_resolver) != nil or
       map_size(defined()) > 0 or
       has_tables?() or
-      (case Auth.user() do
+      (case visitor() do
          %{"permissions" => perms} when is_list(perms) -> true
          _ -> false
        end)
@@ -249,7 +273,7 @@ defmodule Lyn.Permissions do
         override
 
       true ->
-        target = if user == :__current__, do: Auth.user(), else: user
+        target = if user == :__current__, do: visitor(), else: user
 
         cond do
           resolver = State.get_global(@ns, :custom_resolver) ->
@@ -760,7 +784,15 @@ defmodule Lyn.Permissions do
     |> Enum.sort_by(&{String.downcase(&1["category"]), &1["key"]})
   end
 
+  # (in production the files don't change, see Lyn.Project.ready/1)
   defp from_files(project) do
+    kept = if Lyn.Project.read_once?(project), do: State.get_global(:project_permissions, project.root)
+    found = kept || read_files(project)
+    if kept == nil and Lyn.Project.read_once?(project), do: State.put_global(:project_permissions, project.root, found)
+    found
+  end
+
+  defp read_files(project) do
     for file <- Lyn.Project.source_files(project), {:ok, source} <- [File.read(file)], entry <- named_in(source, Lyn.Project.display(project, file)), do: entry
   end
 

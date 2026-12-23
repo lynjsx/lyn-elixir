@@ -231,7 +231,7 @@ App.admin/2 without guard, ability, authenticate, or LYN_ADMIN_PASSWORD* is refu
 
 People sign in at `/_lyn/admin/login`, with their email and password from the [users table](auth-and-middleware.md#sign-in). After ten attempts in a minute from one address, or twenty in five minutes for one account, it makes them wait. An address that has signed in to an account before isn't held up by what others try with it.
 
-While the database with the users can't be read, nobody gets in, in development neither: pages answer 403 with the reason, the API 503, and the server's log has the error. With `LYN_ADMIN_PASSWORD_HASH`, a `guard` or `require_login: false` the console goes on.
+While the database with the users can't be read, nobody gets in, in development neither: pages answer 403 with the reason, the API 503, and the server's log has the error. With a `guard` or `require_login: false` the console goes on; behind a guard, people get only the functions that ask for no ability while nobody can tell who they are. With `LYN_ADMIN_PASSWORD_HASH` it goes on when sessions are kept elsewhere, not in that same database.
 
 A login is checked again at every request. When an account loses its role, is deleted or gets another password, it is out at once, and so is everyone who used `LYN_ADMIN_PASSWORD*` when that changes. A session that was ended stays ended: when the account gets its role back, it has to sign in again.
 

@@ -103,8 +103,8 @@ defmodule Lyn.Dev.Profiler do
       },
       "headers" => Redact.headers(req.headers, secrets),
       "context" => %{
-        "user" => user(secrets),
-        "isImpersonating" => Auth.impersonating?(),
+        "user" => asked(fn -> user(secrets) end),
+        "isImpersonating" => asked(&Auth.impersonating?/0) == true,
         "values" => Redact.value(Context.snapshot(), secrets)
       },
       "response" => %{
@@ -215,6 +215,13 @@ defmodule Lyn.Dev.Profiler do
     else
       _ -> nil
     end
+  end
+
+  # (nil while sessions or accounts can't be read: the page itself may not need them)
+  defp asked(question) do
+    question.()
+  rescue
+    _ -> nil
   end
 
   # --- Files ------------------------------------------------------------------------------------------------------------

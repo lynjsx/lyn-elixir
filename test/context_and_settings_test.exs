@@ -136,6 +136,16 @@ defmodule Lyn.ContextAndSettingsTest do
       Env.load(Path.join(dir, ".env"), override: true)
       assert {Env.get("LYN_T_A"), Env.get("LYN_T_B")} == {"new", "new"}
 
+      # In any encoding a program on Windows writes, and with a comment after a tab or a quoted value
+      text = "\nAPP_ENV=\"production\" # live\nNAME=café\t# the shop\n"
+      utf16 = fn endian -> :unicode.encoding_to_bom({:utf16, endian}) <> :unicode.characters_to_binary(text, :utf8, {:utf16, endian}) end
+
+      for bytes <- [text, "\uFEFF" <> text, utf16.(:little), utf16.(:big), String.replace(text, "é", <<0xE9>>), String.replace(text, "\n", "\r\n")] do
+        assert Env.parse(bytes) == %{"APP_ENV" => "production", "NAME" => "café"}
+      end
+
+      assert_raise RuntimeError, ~r/isn't whole/, fn -> Env.parse(utf16.(:little) <> "x") end
+
       for {raw, value} <- [{"(true)", true}, {" FALSE ", false}, {"(false)", false}, {"null", nil}, {"(null)", nil}, {"empty", ""}, {"(empty)", ""}, {"0", "0"}] do
         Env.set("LYN_T_A", raw)
         assert {raw, value} == {raw, Env.get("LYN_T_A", :none)}

@@ -191,6 +191,37 @@ static void send_empty_ok(sqlite3 *db, int before) {
     buf_free(&out);
 }
 
+static int replaced = 0;
+
+/*
+ * Whether the file at the path is still the one that is open. A backup that is moved into its place leaves the connection
+ * with the old file, which nobody can find any more: what is written there is lost. Asked before each statement outside of a
+ * transaction. When there is another file, the answer is REPLACED, and the caller opens a new connection. When there is none,
+ * the statement fails: nothing is written, and no empty database is made in its place.
+ */
+#define REPLACED (-3)
+
+static int still_there(sqlite3 **db_ptr) {
+    int moved = 0;
+    if (!replaced) {
+        if (!*db_ptr || !sqlite3_get_autocommit(*db_ptr)) return 1;
+        if (sqlite3_file_control(*db_ptr, "main", SQLITE_FCNTL_HAS_MOVED, &moved) != SQLITE_OK || !moved) return 1;
+        const char *path = sqlite3_db_filename(*db_ptr, "main");
+        struct stat st;
+        if (!path || stat(path, &st) != 0) {
+            send_error(SQLITE_CANTOPEN, "The database file isn't there any more");
+            return 0;
+        }
+        /* The old file's -wal has the name that the new one's gets. Emptied, it can't be taken for that */
+        sqlite3_wal_checkpoint_v2(*db_ptr, NULL, SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
+        sqlite3_close(*db_ptr);
+        *db_ptr = NULL;
+        replaced = 1;
+    }
+    send_error(REPLACED, "The database file was replaced by another one");
+    return 0;
+}
+
 static void handle_open(sqlite3 **db_ptr, const uint8_t *req, size_t len) {
     if (len < 5) {
         send_error(SQLITE_MISUSE, "Invalid OPEN frame");
@@ -225,6 +256,7 @@ static void handle_open(sqlite3 **db_ptr, const uint8_t *req, size_t len) {
     }
     int rc = sqlite3_open_v2(path, db_ptr, flags, NULL);
     free(path);
+    replaced = 0;
     if (rc != SQLITE_OK) {
         const char *err = *db_ptr ? sqlite3_errmsg(*db_ptr) : "Failed to open SQLite database";
         send_error(rc, err);
@@ -769,11 +801,11 @@ int main(int argc, char **argv) {
         if (op == OP_OPEN) {
             handle_open(&db, req + 1, len - 1);
         } else if (op == OP_EXEC_RAW) {
-            handle_exec_raw(db, req + 1, len - 1);
+            if (still_there(&db)) handle_exec_raw(db, req + 1, len - 1);
         } else if (op == OP_QUERY) {
-            handle_query(db, req + 1, len - 1);
+            if (still_there(&db)) handle_query(db, req + 1, len - 1);
         } else if (op == OP_READ) {
-            handle_read(db, req + 1, len - 1);
+            if (still_there(&db)) handle_read(db, req + 1, len - 1);
         } else if (op == OP_CLOSE) {
             if (db) {
                 sqlite3_close(db);

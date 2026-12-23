@@ -9,6 +9,8 @@ defmodule Lyn.Db do
   alias Lyn.Db.{Query, SqlitePort}
 
   @ns :db
+  # The code of priv/lyn_sqlite_port for a database file that another one took the place of
+  @replaced -3
   @max_query_log 500
   @max_logged_sql 420_000
   @max_logged_text 65_536
@@ -179,10 +181,9 @@ defmodule Lyn.Db do
 
   def exec_raw(sql, connection \\ "default") when is_binary(sql) do
     check_no_nul!(sql, "SQL")
-    conn = ensure_connected!(to_string(connection))
     t0 = System.monotonic_time(:microsecond)
 
-    case SqlitePort.exec_raw(conn.pid, sql) do
+    case ask(to_string(connection), &SqlitePort.exec_raw(&1, sql)) do
       {:ok, res} ->
         record_query_log(to_string(connection), sql, [], t0, res.changes)
         res
@@ -200,10 +201,9 @@ defmodule Lyn.Db do
   def read(sql, opts \\ []) when is_binary(sql) do
     check_no_nul!(sql, "SQL")
     conn_name = opts |> Keyword.get(:connection, "default") |> to_string()
-    conn = ensure_connected!(conn_name)
     t0 = System.monotonic_time(:microsecond)
 
-    case SqlitePort.read(conn.pid, sql, Keyword.get(opts, :keep, 200), Keyword.get(opts, :timeout, 10_000)) do
+    case ask(conn_name, &SqlitePort.read(&1, sql, Keyword.get(opts, :keep, 200), Keyword.get(opts, :timeout, 10_000))) do
       {:ok, res} ->
         record_query_log(conn_name, sql, [], t0, res.count)
         res
@@ -217,10 +217,9 @@ defmodule Lyn.Db do
     check_no_nul!(sql, "SQL")
     clean_bindings = check_bindings!(bindings)
     conn_name = to_string(connection)
-    conn = ensure_connected!(conn_name)
     t0 = System.monotonic_time(:microsecond)
 
-    case SqlitePort.query(conn.pid, sql, clean_bindings) do
+    case ask(conn_name, &SqlitePort.query(&1, sql, clean_bindings)) do
       {:ok, res} ->
         row_count = if res.columns != [], do: length(res.rows), else: res.changes
         record_query_log(conn_name, sql, clean_bindings, t0, row_count)
@@ -367,13 +366,12 @@ defmodule Lyn.Db do
 
   # BEGIN, COMMIT and ROLLBACK go to the port as such: it keeps other processes out in between
   defp control(send, sql, conn_name) do
-    conn = ensure_connected!(conn_name)
     t0 = System.monotonic_time(:microsecond)
 
-    case send.(conn.pid, sql) do
-      {:ok, res} ->
+    case ask(conn_name, fn pid -> with({:ok, res} <- send.(pid, sql), do: {:ok, {pid, res}}) end) do
+      {:ok, {pid, res}} ->
         record_query_log(conn_name, sql, [], t0, res.changes)
-        conn.pid
+        pid
 
       {:error, {code, msg}} ->
         raise Error, message: msg, code: code
@@ -593,6 +591,21 @@ defmodule Lyn.Db do
 
       _ ->
         open_once!(name)
+    end
+  end
+
+  # Another file in the place of the database's, such as a backup: the connection has ended with the old one, and what was asked
+  # is asked of the new one
+  defp ask(name, fun) do
+    pid = ensure_connected!(name).pid
+
+    case fun.(pid) do
+      {:error, {@replaced, _}} ->
+        SqlitePort.close(pid)
+        fun.(ensure_connected!(name).pid)
+
+      answer ->
+        answer
     end
   end
 

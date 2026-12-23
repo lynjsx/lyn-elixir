@@ -11,6 +11,7 @@ defmodule Lyn.Admin.Access do
   alias Lyn.Db.Schema
   alias Lyn.Dev.Gate
   alias Lyn.Http.{LocalVisitor, Request}
+  alias Lyn.Runtime.ServerRegistry
 
   @hosts_env "LYN_ADMIN_HOSTS"
   @roles ~w(admin super superadmin super_admin owner)
@@ -50,16 +51,36 @@ defmodule Lyn.Admin.Access do
   `:need_login` or `{:forbidden, reason}`. `full` is an administrator of the whole console.
   """
   def check(%AdminPanel{} = panel, %Request{} = req) do
-    session = SignIn.current(panel, req)
-
     cond do
       Env.is_production?() and not explicit?(panel) ->
         {:forbidden, "In production, the console needs a guard, an ability, an authenticator or LYN_ADMIN_PASSWORD_HASH."}
 
       is_function(panel.guard, 1) ->
-        user = (session && session.user) || Auth.user()
-        if panel.guard.(req) === true, do: {:ok, %{user: user, full: user == nil or administrator?(user)}}, else: {:forbidden, "Your request was rejected by the configured admin guard."}
+        if panel.guard.(req) === true, do: {:ok, let_in(panel, req)}, else: {:forbidden, "Your request was rejected by the configured admin guard."}
 
+      # (require_login: false, on the developer's computer: nobody is asked for)
+      panel.require_login == false and open?(panel) ->
+        {:ok, %{let_in(panel, req) | full: true}}
+
+      true ->
+        signed_in(panel, SignIn.current(panel, req))
+    end
+  end
+
+  # Whom the guard let in. It decides alone, so the console is there too while sessions or accounts can't be read. Then nobody
+  # knows whether it is an administrator, or what else they may do: they get what asks for no ability
+  defp let_in(panel, req) do
+    session = SignIn.current(panel, req)
+    user = (session && session.user) || Auth.user()
+    %{user: user, full: user == nil or administrator?(user)}
+  rescue
+    e in [Db.Error, Auth.Store.Unreachable] ->
+      ServerRegistry.report(e, "The admin console: who is signed in")
+      %{user: nil, full: false}
+  end
+
+  defp signed_in(panel, session) do
+    cond do
       panel.ability != nil ->
         user = (session && session.user) || Auth.user()
 

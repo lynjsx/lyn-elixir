@@ -202,7 +202,7 @@ defmodule Lyn.AuthStoreTest do
       assert {500, body, _, false} = visit(app, "/who", sid)
       refute inspect(body) =~ "Redis"
       assert {500, _, _, false} = visit(app, "/in", nil)
-      assert_raise RuntimeError, fn -> Store.first_use?("x", System.system_time(:second) + 9) end
+      assert_raise Store.Unreachable, fn -> Store.first_use?("x", System.system_time(:second) + 9) end
       assert {:ok, _} = RateLimiter.attempt("k", 1, 60)
       assert {:error, _} = RateLimiter.attempt("k", 1, 60)
     end)
