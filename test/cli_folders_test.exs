@@ -38,7 +38,7 @@ defmodule Lyn.CliFoldersTest do
       State.reset_all()
       assert {0, _, _} = run(["new", preset, "--#{preset}"] |> Enum.reject(&(&1 == "--default")))
       assert {0, out, _} = File.cd!(base, fn -> run(["migrate:status", preset]) end)
-      assert out =~ "ran"
+      assert out =~ "pending"
       assert Path.wildcard(Path.join(base, "#{preset}/database/*.sqlite")) != []
       refute File.exists?(Path.join(base, "database"))
     end

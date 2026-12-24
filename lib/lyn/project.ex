@@ -104,6 +104,34 @@ defmodule Lyn.Project do
     }
   end
 
+  @doc """
+  Whether the app is started to answer requests: by `lynx serve`, `lynx start`, a test or a server of your own, and not by another
+  command. The bootstrap file asks before it migrates, so that `lynx migrate:rollback` isn't undone by the next command.
+  """
+  def serving?, do: State.get_global(:project, :serving, true)
+
+  @doc false
+  def serving(yes?, fun) do
+    State.put_global(:project, :serving, yes?)
+    fun.()
+  after
+    State.put_global(:project, :serving, true)
+  end
+
+  @doc "The app's name for people: of lyn.json, else `APP_NAME`, else its folder's (`my-shop` is My Shop)."
+  def title(%__MODULE__{} = proj) do
+    case proj.name || Env.raw("APP_NAME") do
+      name when is_binary(name) and name != "" -> name
+      _ -> title_of(proj.root)
+    end
+  end
+
+  @doc "A name made of a folder's: `my-shop` is My Shop."
+  def title_of(dir) do
+    words = dir |> Path.basename() |> String.split(~r/[^\p{L}\p{N}]+/u, trim: true)
+    with "" <- Enum.map_join(words, " ", &(String.upcase(String.first(&1)) <> String.slice(&1, 1..-1//1))), do: "Lyn App"
+  end
+
   def run_bootstrap(%__MODULE__{} = proj) do
     # Relative paths in the app's settings are meant from its folder, wherever the command was started
     State.put_global(:project, :root, proj.root)
@@ -290,6 +318,11 @@ defmodule Lyn.Project do
     Enum.any?(mentioned(message), &(not Code.ensure_loaded?(Module.concat([&1])) and (elsewhere == :any or &1 in elsewhere)))
   end
 
+  @doc "Whether the compiler's `message` only says that a command such as `lynx cache` doesn't run the bootstrap file, which loads the module."
+  def loaded_later?(proj, message) do
+    not serving?() and with(elsewhere when elsewhere != :any <- modules_elsewhere(proj), do: about_module_elsewhere?(message, elsewhere), else: (_ -> false))
+  end
+
   defp mentioned(message) do
     ~r/(?:\A|\bmodule |\bstruct )([A-Z]\w*(?:\.[A-Z]\w*)*)/
     |> Regex.scan(message, capture: :all_but_first)
@@ -388,7 +421,7 @@ defmodule Lyn.Project do
     try do
       unit = FileCompiler.compile_source(File.read!(file), file: file, namespace: namespace_for_file(proj, file))
       path = write_compiled_ex(compiled_dir, proj.root, file, unit.elixir_code)
-      load!(unit)
+      load!(proj, unit)
       if old, do: forget_names(old, unit)
       %{sig: sig, unit: unit, compiled_path: path}
     rescue
@@ -400,11 +433,11 @@ defmodule Lyn.Project do
   end
 
   # Loads a compiled file, and says what the Elixir compiler has against it, which it only logs otherwise
-  defp load!(unit) do
+  defp load!(proj, unit) do
     {result, diagnostics} =
       Code.with_diagnostics([log: true], fn ->
         try do
-          {:ok, FileCompiler.load_compiled!(unit)}
+          {:ok, FileCompiler.load_compiled!(unit, &loaded_later?(proj, &1))}
         rescue
           e -> {:error, e}
         end

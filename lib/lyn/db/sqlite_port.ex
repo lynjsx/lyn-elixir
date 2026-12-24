@@ -363,9 +363,14 @@ defmodule Lyn.Db.SqlitePort do
     folders |> Enum.map(&(&1 |> Path.join("lyn_sqlite_port") |> Path.expand())) |> Enum.find(&File.regular?/1)
   end
 
-  defp port_binary do
-    program() ||
-      raise RuntimeError,
-            "priv/lyn_sqlite_port binary not found. It is built by `mix compile`, which needs a C compiler and SQLite's headers (libsqlite3-dev)."
+  @doc "Whether the program is there that talks to SQLite."
+  def available?, do: program() != nil
+
+  @doc "What to do when it isn't."
+  def missing do
+    "priv/lyn_sqlite_port binary not found: SQLite needs a C compiler and SQLite's headers. sudo apt install build-essential libsqlite3-dev " <>
+      "(Ubuntu, Debian) or xcode-select --install (macOS), then run `mix compile` in Lyn's folder"
   end
+
+  defp port_binary, do: program() || raise(RuntimeError, missing())
 end

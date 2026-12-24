@@ -61,6 +61,11 @@ defmodule Lyn.Auth do
   def password_column, do: State.get_global(@ns, :password_column, "password")
   def login_redirect, do: State.get_global(@ns, :login_redirect, "/login")
 
+  @doc "Where the app of these routes has its sign-in: what `configure(login_redirect: ...)` says, else `/login` when it has that, or nil."
+  def login_page(routes) do
+    State.get_global(@ns, :login_redirect) || if(Enum.any?(routes.pages ++ routes.endpoints, &(&1.path == "/login")), do: "/login")
+  end
+
   # --- Password Hashing (H-15, H-16)
   @doc "Hashes a password with PBKDF2-HMAC-SHA256 (600,000 iterations, 16-byte CSPRNG salt)."
   def hash(password, opts \\ []) when is_binary(password) do
@@ -292,6 +297,9 @@ defmodule Lyn.Auth do
     gates = State.get_global(@ns, :gates, %{})
     State.put_global(@ns, :gates, Map.put(gates, to_string(ability), callback))
   end
+
+  @doc "Whether `define_gate/2` was called for the ability."
+  def gate?(ability), do: is_map_key(State.get_global(@ns, :gates, %{}), to_string(ability))
 
   def can?(ability, args \\ []), do: user_can?(user(), ability, args)
 

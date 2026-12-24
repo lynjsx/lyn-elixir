@@ -1,14 +1,36 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The folder of this program, also when it is called by a link to it
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  LINK="$(readlink "$SOURCE")"
+  case "$LINK" in
+    /*) SOURCE="$LINK" ;;
+    *) SOURCE="$(dirname "$SOURCE")/$LINK" ;;
+  esac
+done
+SCRIPT_DIR="$(cd "$(dirname "$SOURCE")" && pwd -P)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 CALLER_CWD="$(pwd)"
+
+if ! command -v elixir >/dev/null 2>&1; then
+  echo "lynx needs Elixir 1.18 or newer, with Erlang/OTP 27 or newer: https://elixir-lang.org/install.html has them for every system (apt's Elixir can be older)" >&2
+  exit 1
+fi
 
 # Compile when there is nothing compiled yet, or when a source is newer (after an update of the repository)
 EBIN="$ROOT_DIR/_build/dev/lib/lyn/ebin"
 STAMP="$ROOT_DIR/_build/dev/.lynx-compiled"
 if [ ! -d "$EBIN" ] || [ ! -x "$ROOT_DIR/priv/lyn_sqlite_port" ]; then
+  if ! elixir -e 'if Version.match?(System.version(), ">= 1.18.0") and String.to_integer(System.otp_release()) >= 27, do: :ok, else: System.halt(3)' </dev/null; then
+    echo "lynx needs Elixir 1.18 or newer, with Erlang/OTP 27 or newer, and this is $(elixir --short-version 2>/dev/null || echo older): https://elixir-lang.org/install.html has them for every system" >&2
+    exit 1
+  fi
+  if ! printf '#include <sqlite3.h>\n' | "${CC:-cc}" -E - >/dev/null 2>&1; then
+    echo "lynx needs a C compiler and SQLite's headers: sudo apt install build-essential libsqlite3-dev (Ubuntu, Debian) or xcode-select --install (macOS)" >&2
+    exit 1
+  fi
   (cd "$ROOT_DIR" && MIX_ENV=dev mix compile >&2)
   touch "$STAMP"
 elif [ ! -f "$STAMP" ] || [ -n "$(find "$ROOT_DIR/lib" "$ROOT_DIR/c_src" "$ROOT_DIR/mix.exs" -newer "$STAMP" -print -quit)" ]; then
@@ -18,6 +40,7 @@ fi
 
 export LYN_CALLER_CWD="$CALLER_CWD"
 export LYN_PACKAGE_ROOT="$ROOT_DIR"
+export LYN_LAUNCHER="$ROOT_DIR/bin/lynx"
 
 # The language server reads bytes. Erlang 27 decodes what it reads ahead, before the server can ask for bytes itself
 IO_ENCODING=()

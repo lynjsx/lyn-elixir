@@ -37,7 +37,7 @@ A source file ends in `.lynx` or in `.lex`: `card.lynx` and `card.lex` are the s
 both in one project; components, pages, layouts and hot reloading work across them. To switch, rename the files: nothing
 in them changes, and addresses and module names stay the same (`ui/pages/about.lex` is still `/about`).
 
-`"extension"` in lyn.json says which one the generators write (`lynx make`, `lynx make:crud`, `lynx ui:add`, Studio's UI
+`"extension"` in lyn.json says which one the generators write (`lynx make:component`, `lynx make:page`, `lynx make:crud`, `lynx ui:add`, Studio's UI
 kit). `lynx new my-app --ext=lex` starts an app with it. `card.lynx` beside `card.lex` is an error that names both files, and
 so is a component that two files of a folder have; the generators replace or refuse the file that is there, whichever
 extension it has.
@@ -71,7 +71,7 @@ doesn't know are ignored, and one that looks like a misspelled one is named.
 
 | Key | Meaning | Default |
 | --- | --- | --- |
-| `name` | The app's name: the Admin Console's title (`<name> Admin`) | none (`Lyn Admin`) |
+| `name` | The app's name: the title of pages without one, and of the Admin Console (`<name> Admin`) | `APP_NAME`, or the folder's name (`Lyn Admin`) |
 | `sources` | The source folders and the module prefix each one maps to. A list (`["src"]`) names each prefix after its folder (`App.Src`) | `{"ui": "App.Ui"}` when a `ui/` folder exists |
 | `pages` | The pages folder; `false` for none (`@route` endpoints still work) | `pages` (or `Pages`) in the first source folder |
 | `components` | The components folder: where `lynx ui:add`, Studio's UI kit and the generators put components | `components` (or `Components`) in the first source folder |
@@ -119,15 +119,15 @@ Projects made before this layout keep working unchanged:
 ## What `lynx new` writes
 
 Every preset (`--minimal`, `--api`, `--saas`, and the default) writes the same base: `lyn.json` with every key
-above, `.env` with a random `APP_KEY`, `.gitignore`, `app/boot.exs`, `ui/pages/`, `ui/components/`, `public/`,
+above, `.env` with a random `APP_KEY` that only you can read, `.gitignore`, `app/boot.exs`, `ui/pages/`, `ui/components/`, `public/`,
 `database/migrations/` (empty folders get a `.gitkeep`). The presets differ in what is in them:
 
 | Preset | ui/pages | ui/components | Other |
 | --- | --- | --- | --- |
-| default | layout, index, login, dashboard | counter | users migration, auth in the bootstrap |
+| default | layout, index, login, register, dashboard | counter | users migration, auth in the bootstrap |
 | `--minimal` | layout, index | counter | no database code (`database` still works) |
 | `--api` | (empty) | (empty) | `ui/api/` endpoints, items migration |
-| `--saas` | default + projects, settings | counter | projects migration, `app/models/project_record.ex` |
+| `--saas` | default + projects, settings | counter | projects migration; everybody sees and changes only their own |
 
 The app's name comes from its folder: `lynx new my-shop` names it "My Shop" in `lyn.json` and `.env`.
 
@@ -135,6 +135,20 @@ The app's name comes from its folder: `lynx new my-shop` names it "My Shop" in `
 stay as they are; `.gitignore` gets the lines it lacks.
 
 ## Upgrading an existing project
+
+### From 0.5.0
+
+- `lynx` refuses an option, a word or a command it doesn't know; it ignored unknown options. `lynx queue:work --config=...` was never read: name the app's folder.
+- In a folder without an app, commands end with one line and exit code 1. `lynx check` said OK there.
+- `lynx make:crud` makes a page for people who are signed in; it was open to everybody unless `--auth` was given. `--public` makes an open one. A page over the table with
+  the accounts is for admins, from Studio too. Pages that are there stay as they are: look at yours, as those without `@auth` are open.
+- `--fields` refuses a type that isn't known, which became `string`, and a name that a column can't have.
+- A new migration's time is a second after the newest one's when that is later than now.
+- In new apps the bootstrap file migrates only in a server, so that `lynx migrate:rollback` isn't undone by the next command. For the same in yours, put
+  `if Lyn.Project.serving?(), do:` before its line with `Migrator.migrate()`. `lynx migrate` does the work then, and `lynx start` still migrates.
+- A page without a title has the app's name. It was "Lyn App".
+
+### To the standard layout
 
 Nothing has to change. To use the standard layout:
 

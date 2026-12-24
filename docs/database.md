@@ -205,8 +205,8 @@ ALTER TABLE notes DROP COLUMN color;
 | `lynx migrate:status` | Lists the migrations |
 | `lynx migrate:rollback --steps=2` | Undoes the last two batches. One batch is what one `migrate` ran |
 
-These commands run the bootstrap file first. If that migrates by itself, as in the default app, `lynx migrate` has nothing left to do, and what you
-roll back is back at the next command. Take the migration out of the bootstrap file to run it by hand.
+These commands run the bootstrap file first. That of a new app migrates too, but only when a server starts (`if Lyn.Project.serving?()`), so what you roll back stays that way until
+then. A bootstrap file without that condition migrates at every command.
 
 A migration isn't wrapped in a transaction. When one fails halfway, what it did before stays.
 
