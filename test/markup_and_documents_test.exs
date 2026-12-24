@@ -15,6 +15,15 @@ defmodule Lyn.MarkupAndDocumentsTest do
 
   defp html(tag, attrs, children \\ []), do: to_string(Html.element(tag, attrs, children))
 
+  test "a name for a character is that character once, between tags and in quotes" do
+    src = ~S|def Names() do
+  <p title="a &amp; b &amp;lt;">&copy; &amp; &amp;lt; &nope;</p>
+end
+|
+    FileCompiler.compile_and_load!(src, file: "t.lynx", namespace: "Md")
+    assert ComponentRegistry.render("Md.Names", %{}).html == ~S(<p title="a &amp; b &amp;lt;">© &amp; &amp;lt; &amp;nope;</p>)
+  end
+
   test "an attribute is written as the browser would write it" do
     for {attrs, written} <- [
           {%{"className" => "a", "key" => "k"}, ~s( class="a")},

@@ -591,7 +591,6 @@ defmodule Lyn.Compiler.JsxParser do
 
   defp decode_html_entities(str) do
     str
-    |> String.replace("&amp;", "&")
     |> String.replace("&lt;", "<")
     |> String.replace("&gt;", ">")
     |> String.replace("&quot;", "\"")
@@ -607,6 +606,8 @@ defmodule Lyn.Compiler.JsxParser do
     |> String.replace("&mdash;", "—")
     |> String.replace("&ndash;", "–")
     |> String.replace("&copy;", "©")
+    # (last: `&amp;lt;` is the text `&lt;`)
+    |> String.replace("&amp;", "&")
   end
 
   defp scan_jsx_text(src, pos, len) do
