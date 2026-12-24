@@ -92,6 +92,9 @@ end
 | `increment(q, "stock", 5)`, `decrement` | The number of rows |
 | `upsert(q, rows, ["sku"], ["price"])` | Inserts, or updates `price` where `sku` is there already. It needs a unique index on `sku` |
 
+`update`, `increment`, `decrement` and `delete` change every row that the `where` conditions match. After `limit`, `offset`, `join` or `group_by` they raise
+an `ArgumentError` and change nothing: pick the ids first (`ids = Query.pluck(q, "id")`), then `where_in("id", ids)`. The same holds for a model's query.
+
 ### SQL
 
 For what the builder can't say, write it. Question marks stand for the values:

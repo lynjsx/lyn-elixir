@@ -387,6 +387,8 @@ defmodule Lyn.Db.Query do
   end
 
   def update(%__MODULE__{} = q, data) when is_map(data) do
+    only_wheres!(q, "update")
+
     if map_size(data) == 0 do
       0
     else
@@ -409,6 +411,7 @@ defmodule Lyn.Db.Query do
   end
 
   def increment(%__MODULE__{} = q, column, amount \\ 1) when is_number(amount) do
+    only_wheres!(q, "increment")
     col_q = Db.quote_identifier!(to_string(column), q.connection)
     table_q = Db.quote_identifier!(q.table, q.connection)
     {where_sql, where_bindings} = compile_wheres(q.wheres, q.connection)
@@ -428,10 +431,12 @@ defmodule Lyn.Db.Query do
   end
 
   def decrement(%__MODULE__{} = q, column, amount \\ 1) when is_number(amount) do
+    only_wheres!(q, "decrement")
     increment(q, column, -amount)
   end
 
   def delete(%__MODULE__{} = q) do
+    only_wheres!(q, "delete")
     table_q = Db.quote_identifier!(q.table, q.connection)
     {where_sql, where_bindings} = compile_wheres(q.wheres, q.connection)
     affected = Db.statement("DELETE FROM #{table_q}#{where_sql}", where_bindings, q.connection)
@@ -482,6 +487,25 @@ defmodule Lyn.Db.Query do
       end
 
     Db.statement("INSERT INTO #{table_q} (#{cols_sql}) VALUES #{values_sql}#{conflict_sql}", bindings, q.connection)
+  end
+
+  # An UPDATE or DELETE has only the where conditions: a limit, offset, join or group left out without a word would
+  # change every matching row
+  defp only_wheres!(q, name) do
+    part =
+      cond do
+        q.joins != [] -> "join"
+        q.groups != [] -> "group_by"
+        q.limit_val != nil -> "limit"
+        q.offset_val != nil -> "offset"
+        true -> nil
+      end
+
+    if part do
+      raise ArgumentError,
+            "#{name} can't follow #{part}, which it would leave out: pick the rows first, for example " <>
+              "ids = Query.pluck(q, \"id\"), then Query.where_in(\"id\", ids) |> Query.#{name}"
+    end
   end
 
   defp compile_wheres([], _conn), do: {"", []}
