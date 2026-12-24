@@ -3,6 +3,8 @@ alias Lyn.Auth.Session
 
 Code.compiler_options(ignore_module_conflict: true)
 
+root = Path.expand("..", __DIR__)
+
 app_files =
   [
     "app/format.ex",
@@ -17,11 +19,11 @@ app_files =
     "app/seed.ex",
     "app/auth.ex"
   ]
-  |> Enum.map(&Path.join(__DIR__, &1))
+  |> Enum.map(&Path.join(root, &1))
 
 {:ok, _mods, _diagnostics} = Kernel.ParallelCompiler.compile(app_files, return_diagnostics: true)
 
-Forum.App.Db.ensure_ready(__DIR__)
+Forum.App.Db.ensure_ready(root)
 
 Auth.configure(
   table: "users",

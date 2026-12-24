@@ -178,21 +178,27 @@ defmodule Lyn.RpcCallableTest do
     assert unknown?(later.(), "Call.Ui.Actions.Orders.pay")
   end
 
-  test "the console runs what it found, also when no page calls it", %{app: app} do
+  test "the console runs what is marked @admin, also when no page calls it, and finds nothing else by its name", %{app: app} do
     hot = App.hot(app)
     console = AppTester.new(hot)
     headers = %{"x-lyn-admin" => "1", "sec-fetch-site" => "same-origin", "content-type" => "application/json"}
     schema = console |> AppTester.get("/_lyn/admin/api/schema", headers) |> TestResponse.assert_ok!() |> TestResponse.json()
 
-    for name <- ["purge", "admin_ping"] do
-      item = Enum.find(schema["items"], &(&1["fn"] == "Call.Ui.Pages.#{name}" or &1["function"] == "Call.Ui.Pages.#{name}"))
-      # (what isn't "admin_rpc" the console's page would ask for at /_lyn/rpc)
-      assert item["kind"] == "admin_rpc"
-      ran = AppTester.post(console, "/_lyn/admin/api/invoke", %{"id" => item["id"], "args" => %{}}, headers)
-      assert %{"ok" => true, "result" => ^name} = TestResponse.json(ran)
-      assert_received {:ran, ^name}
-      assert unknown?(console, "Call.Ui.Pages.#{name}")
+    # (what isn't "admin_rpc" the console's page would ask for at /_lyn/rpc)
+    assert [%{"kind" => "admin_rpc", "id" => id}] = Enum.filter(schema["items"], &(&1["fn"] == "Call.Ui.Pages.purge"))
+    ran = AppTester.post(console, "/_lyn/admin/api/invoke", %{"id" => id, "args" => %{}}, headers)
+    assert %{"ok" => true, "result" => "purge"} = TestResponse.json(ran)
+    assert_received {:ran, "purge"}
+    assert unknown?(console, "Call.Ui.Pages.purge")
+
+    # A helper with neither an address nor a page that calls it stays a helper, whatever its name
+    refute Enum.any?(schema["items"], &(&1["fn"] == "Call.Ui.Pages.admin_ping"))
+
+    for id <- ["admin_rpc:Call.Ui.Pages.admin_ping", "rpc:Call.Ui.Pages.admin_ping"] do
+      assert console |> AppTester.post("/_lyn/admin/api/invoke", %{"id" => id, "args" => %{}}, headers) |> TestResponse.status() == 404
     end
+
+    assert unknown?(console, "Call.Ui.Pages.admin_ping")
 
     refused = AppTester.post(AppTester.with_ip(console, "203.0.113.9"), "/_lyn/admin/api/invoke", %{"id" => "admin_rpc:Call.Ui.Pages.purge", "args" => %{}}, headers)
     assert TestResponse.status(refused) in [401, 403]

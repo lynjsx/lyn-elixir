@@ -55,8 +55,9 @@ defmodule Lyn.DevServerTest do
       assert app |> AppTester.new() |> AppTester.post_multipart("/api/files", %{}, %{"file" => file}) |> TestResponse.status() == 400
 
       [second, first] = Profiler.entries(app.profiler)
-      assert first["params"]["files"] == [%{"field" => "file", "name" => "cat.png", "size" => byte_size(@png), "type" => "image/png"}]
-      assert second["params"]["files"] == first["params"]["files"]
+      # (the page of the Studio shows what is in "body")
+      assert first["params"]["body"]["file"] == ["cat.png (image/png, #{byte_size(@png)} bytes)"]
+      assert second["params"]["body"] == %{"file" => first["params"]["body"]["file"]}
       assert first["params"]["body"]["title"] == "Cat"
       refute inspect(first) =~ "hunter2"
       assert Enum.any?(first["queries"], &(&1["bindings"] == ["(#{byte_size(@png)} bytes)"]))
@@ -126,8 +127,9 @@ defmodule Lyn.DevServerTest do
           assert see(app, "/") =~ "undefined variable"
         end)
 
-      # Compiled once, not at every request
-      assert length(String.split(log, "undefined variable \"missing\"")) == 2
+      # Compiled once, not at every request: the compiler says it once, and each request says why it has no page
+      assert length(String.split(log, "error: undefined variable \"missing\"")) == 2
+      assert length(String.split(log, "[lyn] GET /: ")) == 3
       # Without the development tools, visitors get the last version that worked
       ExUnit.CaptureIO.capture_io(:stderr, fn -> assert see(%{app | hmr: nil}, "/") =~ "<b>first</b>" end)
       write(dir, "ui/parts/card.lynx", "def Card() do\n  <b>second one</b>\nend\n")

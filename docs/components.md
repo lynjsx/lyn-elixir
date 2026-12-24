@@ -92,6 +92,8 @@ def Menu(items) do
 end
 ```
 
+A comment is `{/* … */}`, or braces with nothing but Elixir comments (`# …`, the `}` on the next line).
+
 `{...}` holds one Elixir expression:
 
 | Value | Shows |
@@ -173,6 +175,9 @@ end
 - A variable computed from state, like `double`, follows it. It is computed in the browser, so it can use what is in
   [Elixir in the Browser](browser-stdlib.md).
 - Only the server runs the component's body. The browser runs the handlers and the expressions that read state.
+- What a visitor typed, ticked or chose in an `<input>` or `<textarea>` before the page's JavaScript ran stays when it starts. The next
+  change of state that renders the field shows the state again, so give the field a handler that stores what it holds. A
+  `<select>` shows the state from the start.
 
 State holds what JSON can hold: strings, numbers, booleans, `nil`, lists, and maps. Maps arrive in the browser with string
 keys, so use string keys from the start: `task["title"]`. Atoms become strings. Tuples, dates and other structs are refused:
@@ -519,7 +524,7 @@ the newest one counts.
 
 ### Functions in another file
 
-Each file becomes a module named after it, with `Lynx` at the end: `ui/actions/todos.lynx` is `App.Ui.Actions.TodosLynx`. Alias it, and
+Each file becomes a module named after it, with `Lynx` at the end: `ui/actions/todos.lynx` is `App.Ui.Actions.TodosLynx`, and so is `ui/actions/todos.lex`. Alias it, and
 call its functions in handlers and on the server alike:
 
 ```elixir

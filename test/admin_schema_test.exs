@@ -3,11 +3,11 @@ defmodule Lyn.AdminSchemaTest do
   use ExUnit.Case, async: false
 
   alias Lyn.{Admin, Project, State}
-  alias Lyn.Http.App
+  alias Lyn.Http.{App, Request}
   alias Lyn.Testing.{AppTester, TestResponse}
 
   @headers %{"x-lyn-admin" => "1"}
-  @page File.read!(Path.expand("../priv/admin_main.html", __DIR__))
+  @page File.read!(Path.expand("../priv/ui/admin.html", __DIR__))
 
   setup do
     State.reset_all()
@@ -41,6 +41,19 @@ defmodule Lyn.AdminSchemaTest do
     def admin_ping(text :: string \\\\ "hi") do
       text
     end
+
+    def admin_total(numbers :: list), do: Enum.sum(numbers)
+    """)
+
+    # A page that calls the function opens it to RPC, and so to the console
+    File.mkdir_p!(Path.join(dir, "ui/pages"))
+
+    File.write!(Path.join(dir, "ui/pages/ping.lynx"), """
+    alias SchemaTest.Ui.Admin
+
+    def Ping() do
+      <button onClick={fn -> Admin.admin_ping("a") end}>Ping</button>
+    end
     """)
 
     on_exit(fn ->
@@ -56,12 +69,28 @@ defmodule Lyn.AdminSchemaTest do
   defp item(schema, id), do: Enum.find(schema["items"], &(&1["id"] == id)) || flunk("no #{id}")
   defp param(item, name), do: Enum.find(item["params"], &(&1["name"] == name))
 
+  test "a group doesn't get the address of one of the page's own tabs", %{client: client} do
+    for name <- ["Overview", "RBAC", "Docs", "R&D", "R D"], do: Admin.register("in #{name}", fn _ -> :ok end, group: name)
+    slugs = Map.new(schema(client)["groups"], &{&1["name"], &1["slug"]})
+    assert %{"Overview" => "overview-2", "RBAC" => "rbac-2", "Docs" => "docs-2", "Orders" => "orders"} = slugs
+    assert Enum.sort([slugs["R&D"], slugs["R D"]]) == ["r-d", "r-d-2"]
+  end
+
+  test "JSON that is more than 64 levels deep is refused", %{client: client} do
+    ask = fn levels -> client |> AppTester.request("POST", "/_lyn/admin/api/rbac/roles", String.duplicate("[", levels) <> String.duplicate("]", levels), Map.put(@headers, "content-type", "application/json")) end
+    nested = fn levels -> ~s({"id":"x","args":) <> String.duplicate("[", levels - 1) <> String.duplicate("]", levels - 1) <> "}" end
+    for levels <- [2, 65, 5000], do: assert(TestResponse.status(ask.(levels)) == 400)
+    assert %Lyn.Http.JsonBody{} = Lyn.Http.JsonBody.of(Request.new(body: nested.(64)))
+    for levels <- [65, 5000], do: assert_raise(Lyn.Http.JsonBody.Error, fn -> Lyn.Http.JsonBody.of(Request.new(body: nested.(levels))) end)
+  end
+
   test "has every field that the page uses", %{client: client} do
     Admin.register("flush", fn _ -> :ok end, fields: %{"tag" => %{"options" => ["all", "routes"]}})
     schema = schema(client)
     used = fn name -> ~r/\b#{name}\??\.([a-zA-Z]+)/ |> Regex.scan(@page, capture: :all_but_first) |> List.flatten() |> Enum.uniq() end
 
-    missing = used.("schema") -- (Map.keys(schema) ++ ["luaVersion"])
+    # (a language version of one port, which the framework's runtimeVersion took over)
+    missing = used.("schema") -- (Map.keys(schema) ++ ["phpVersion", "luaVersion"])
     assert missing == [], "schema lacks #{inspect(missing)}"
     assert used.("schema\\.counts") -- Map.keys(schema["counts"]) == []
     for item <- schema["items"], do: assert(used.("it") -- Map.keys(item) == [], "#{item["id"]} lacks #{inspect(used.("it") -- Map.keys(item))}")
@@ -74,19 +103,19 @@ defmodule Lyn.AdminSchemaTest do
 
   test "counts", %{client: client} do
     Admin.register("flush", fn _ -> :ok end)
-    assert %{"total" => 5, "endpoints" => 2, "rpcs" => 0, "adminRpcs" => 3, "groups" => 2, "byType" => %{"form" => _}} = schema(client)["counts"]
+    assert %{"total" => 5, "endpoints" => 2, "rpcs" => 1, "adminRpcs" => 2, "groups" => 2, "byType" => %{"form" => _}} = schema(client)["counts"]
   end
 
   test "parameters say how the page should send them", %{client: client} do
     form = client |> schema() |> item("admin_rpc:SchemaTest.Ui.Admin.create_order")
     assert form["submitLabel"] == "Submit"
     assert form["fn"] == "SchemaTest.Ui.Admin.create_order"
-    assert %{"phpType" => "float", "required" => true, "min" => 1, "step" => "any", "options" => [%{"value" => "5", "label" => "Five"}]} = param(form, "total")
-    assert %{"phpType" => "int", "step" => "1", "input" => "number"} = param(form, "count")
+    assert %{"valueType" => "float", "required" => true, "min" => 1, "step" => "any", "options" => [%{"value" => "5", "label" => "Five"}]} = param(form, "total")
+    assert %{"valueType" => "int", "step" => "1", "input" => "number"} = param(form, "count")
     assert %{"required" => true, "nullable" => false} = param(form, "note")
     assert %{"input" => "select", "options" => [%{"value" => "open", "label" => "open"}, %{"value" => "paid", "label" => "paid"}]} = param(form, "status")
     assert %{"options" => [%{"value" => "de", "label" => "Germany"}], "nullable" => false, "default" => "de"} = param(form, "place")
-    assert %{"phpType" => "array", "input" => "json"} = param(form, "tags")
+    assert %{"valueType" => "array", "input" => "json"} = param(form, "tags")
     assert %{"input" => "checkbox"} = param(form, "vip")
     assert %{"nullable" => true} = param(form, "city")
   end
@@ -97,15 +126,18 @@ defmodule Lyn.AdminSchemaTest do
     assert schema["mode"] == "dev-loopback"
     assert item(schema, "endpoint:DELETE:/api/orders/{id}/lines/{line}")["placeholders"] == ["id", "line"]
     assert item(schema, "endpoint:POST:/api/orders/import")["hasUpload"] == true
-    # (no page calls it, so the console runs it itself)
     ping = item(schema, "rpc:SchemaTest.Ui.Admin.admin_ping")
-    assert %{"kind" => "admin_rpc", "fn" => "SchemaTest.Ui.Admin.admin_ping", "hasUpload" => false} = ping
+    assert %{"kind" => "rpc", "fn" => "SchemaTest.Ui.Admin.admin_ping", "hasUpload" => false, "discovery" => "convention"} = ping
+  end
+
+  test "a helper that no page calls is never guessed from its name", %{client: client} do
+    refute client |> schema() |> Map.fetch!("items") |> Enum.any?(&(&1["fn"] =~ "admin_total"))
   end
 
   test "registered functions may describe their arguments with fields", %{client: client} do
     Admin.register("flush", fn args -> args end, submit_label: "Go", fields: [{"tag", %{"options" => ["all"], "default" => "all"}}, {"days", %{"type" => "number"}}])
     flush = client |> schema() |> item("registered:flush")
     assert flush["submitLabel"] == "Go"
-    assert [%{"name" => "tag", "label" => "Tag", "input" => "select", "default" => "all"}, %{"name" => "days", "phpType" => "float"}] = flush["params"]
+    assert [%{"name" => "tag", "label" => "Tag", "input" => "select", "default" => "all"}, %{"name" => "days", "valueType" => "float"}] = flush["params"]
   end
 end

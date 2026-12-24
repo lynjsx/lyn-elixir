@@ -12,7 +12,7 @@ defmodule Lyn.Runtime.BrowserFunctions do
   def manifest do
     case State.get_global(@ns, :elixir_json) do
       nil ->
-        path = find_dist_file!("elixir.json")
+        path = file!("elixir.json")
         data = path |> File.read!() |> JSON.decode!()
         State.put_global(@ns, :elixir_json, data)
         data
@@ -68,7 +68,7 @@ defmodule Lyn.Runtime.BrowserFunctions do
     end
   end
 
-  def find_dist_file!(filename) do
+  def file!(filename) do
     candidates = [
       Path.join([System.get_env("LYN_PACKAGE_ROOT") || "", "runtime", "dist", filename]),
       Path.expand("../../../runtime/dist/#{filename}", __DIR__),
@@ -109,7 +109,7 @@ defmodule Lyn.Runtime.BrowserRuntime do
 
     case State.get_global(@ns, {:script, name}) do
       nil ->
-        code = BrowserFunctions.find_dist_file!("#{name}.js") |> File.read!()
+        code = BrowserFunctions.file!("#{name}.js") |> File.read!()
         State.put_global(@ns, {:script, name}, code)
         code
 
@@ -126,7 +126,7 @@ defmodule Lyn.Runtime.BrowserRuntime do
     case State.get_global(@ns, :version) do
       nil ->
         names = ["lyn.js", "nav.js", "hmr.js"] ++ Enum.map(@optional_modules, fn {n, _} -> "#{n}.js" end) ++ ["elixir.json"]
-        raw = Enum.map(names, fn n -> [n, 0, BrowserFunctions.find_dist_file!(n) |> File.read!(), 0] end)
+        raw = Enum.map(names, fn n -> [n, 0, BrowserFunctions.file!(n) |> File.read!(), 0] end)
         v = :crypto.hash(:sha256, raw) |> Base.encode16(case: :lower) |> binary_part(0, 12)
         State.put_global(@ns, :version, v)
         v

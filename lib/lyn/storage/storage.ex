@@ -222,8 +222,11 @@ defmodule Lyn.Storage.S3Disk do
   def put(%__MODULE__{} = d, path, contents, metadata \\ %{}) do
     key = LocalDisk.sanitize!(path)
     extra = Map.put_new(metadata, "Content-Type", "application/octet-stream")
-    {:ok, %{status: status}} = signed_request(d, :put, key, "", extra, contents)
-    status in 200..299
+
+    case signed_request(d, :put, key, "", extra, contents) do
+      {:ok, %{status: status}} -> status in 200..299
+      {:error, reason} -> raise RuntimeError, "S3 PUT error: #{inspect(reason)}"
+    end
   end
 
   def get(%__MODULE__{} = d, path) do
@@ -423,12 +426,8 @@ defmodule Lyn.Storage.S3Disk do
   end
 
   defp decode_xml(s) do
-    s
-    |> String.replace("&amp;", "&")
-    |> String.replace("&lt;", "<")
-    |> String.replace("&gt;", ">")
-    |> String.replace("&quot;", "\"")
-    |> String.replace("&apos;", "'")
+    # (in one go: "&amp;lt;" is the text "&lt;")
+    Regex.replace(~r/&(?:amp|lt|gt|quot|apos);/, s, &%{"&amp;" => "&", "&lt;" => "<", "&gt;" => ">", "&quot;" => "\"", "&apos;" => "'"}[&1])
   end
 end
 

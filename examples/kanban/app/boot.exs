@@ -6,23 +6,26 @@ alias Lyn.Schedule.Task, as: ScheduleTask
 alias Lyn.Storage.LocalDisk
 
 Code.compiler_options(ignore_module_conflict: true)
-Code.compile_file(Path.join(__DIR__, "app/models.ex"))
-Code.compile_file(Path.join(__DIR__, "app/board_engine.ex"))
+Code.compile_file(Path.join(__DIR__, "models.ex"))
+Code.compile_file(Path.join(__DIR__, "board_engine.ex"))
 
 alias Kanban.App.BoardEngine
 
-data_dir =
+root = Path.expand("..", __DIR__)
+
+# KANBAN_DATA_DIR keeps all of it in one folder, somewhere else
+{data_dir, files_dir} =
   case System.get_env("KANBAN_DATA_DIR") do
-    d when is_binary(d) and d != "" -> d
-    _ -> Path.join(__DIR__, "data")
+    d when is_binary(d) and d != "" -> {d, Path.join(d, "storage")}
+    _ -> {Path.join(root, "database"), Path.join(root, "storage")}
   end
 
 File.mkdir_p!(data_dir)
-File.mkdir_p!(Path.join(data_dir, "storage"))
+File.mkdir_p!(files_dir)
 
 if not Db.has_connection?() do
   Db.connect("sqlite:" <> Path.join(String.trim_trailing(data_dir, "/"), "kanban.sqlite"))
-  Migrator.new(Path.join(__DIR__, "database/migrations")) |> Migrator.migrate()
+  Migrator.new(Path.join(root, "database/migrations")) |> Migrator.migrate()
   BoardEngine.seed_if_empty()
 end
 
@@ -31,7 +34,7 @@ Storage.configure(
   %{
     "local" =>
       LocalDisk.new(
-        Path.join(String.trim_trailing(data_dir, "/"), "storage"),
+        files_dir,
         base_url: "/storage",
         signing_key: System.get_env("APP_KEY") || "sprintflow-dev-signing-key-0123456789abcdef"
       )
@@ -41,7 +44,7 @@ Storage.configure(
 
 # Configure Mailer (writes to local dev log; switch to Mailer.use_smtp() or Mailer.use_resend() in prod)
 Mailer.configure(default_from: {"digest@sprintflow.io", "SprintFlow Digest"})
-Mailer.use_log(Path.join(String.trim_trailing(data_dir, "/"), "mail.log"))
+Mailer.use_log(BoardEngine.mail_log())
 
 # Configure Auth + Role Gates + Lyn Studio Account Impersonation
 Auth.configure(

@@ -9,6 +9,8 @@
 # except in those under `shown_to_all`.
 
 defmodule Lyn.Fixtures.Conditions do
+  alias Lyn.Testing.{AppTester, TestResponse}
+
   @buttons ~S(<button id="inc" onClick={fn -> n = n + 1 end}>+</button><button id="dec" onClick={fn -> n = n - 1 end}>-</button>)
 
   def values do
@@ -52,6 +54,330 @@ defmodule Lyn.Fixtures.Conditions do
       {"cons", "xs = [0 | Enum.take([1, 2], n)]", "Enum.join([n, 9 | xs], \",\")"},
       {"exact_text", "", "if n > 0, do: \"n\", else: \"1 + 1\""}
     ]
+  end
+
+  # What Elixir can say in a value: a name, the lines before it, and what is shown as the last line
+  def language do
+    code = ~S"""
+    lists
+    [h | t] = [n, 7, 8]
+    [a, b] = Enum.map([n, 5], fn x -> x + 1 end)
+    json_encode([h, tl([1, n, 3]), a, b, [n, 1, 2] -- [1], [1] ++ [n], length(t)])
+    -----
+    nested_pattern
+    %{"a" => %{"b" => [x, y]}, "c" => {p, q}} = if n > 1, do: %{"a" => %{"b" => [1, n]}, "c" => {3, 4}}, else: %{"a" => %{"b" => [5, 6]}, "c" => {n, 8}}
+    "#{x} #{y} #{p} #{q}"
+    -----
+    case_whole
+    m = if n > 1, do: %{"k" => "big", "n" => n}, else: %{"k" => "small", "n" => -1}
+    case m do
+      %{"n" => -1} = all -> "minus #{all["k"]}"
+      %{"k" => k, "n" => x} = all when x in [2, 3] -> "#{k} #{all["n"]}"
+      _ -> "?"
+    end
+    -----
+    case_deep
+    r = cond do
+      n == 0 -> {:ok, [1]}
+      n == 1 -> {:ok, [1, 2, 3]}
+      n == 2 -> {:error, %{why: "two"}}
+      true -> :none
+    end
+    case r do
+      {:ok, [x]} -> "one #{x}"
+      {:ok, [x, _ | more]} -> "#{x} and #{length(more)} more"
+      {:error, %{why: why}} -> why
+      :none -> "nothing"
+    end
+    -----
+    case_pin_tuple
+    two = 2
+    case {n, "x"} do
+      {^two, x} -> "two #{x}"
+      {_, "y"} -> "y"
+      {m, _} when is_integer(m) and m < 2 -> "less #{m}"
+      _ -> "more"
+    end
+    -----
+    case_prefix
+    s = Enum.at(["id:7", "name:x", "", "id:"], n)
+    case s do
+      "id:" <> "" -> "empty id"
+      "id:" <> id -> "id #{id}"
+      "" -> "empty"
+      other -> String.upcase(other)
+    end
+    -----
+    case_nil
+    v = Enum.at([nil, false, true, "x"], n)
+    case v do
+      nil -> "nil"
+      false -> "false"
+      true -> "true"
+      _ -> "text"
+    end
+    -----
+    case_float
+    case n / 2 + 0.25 do
+      0.75 -> "half"
+      x when x >= 1.0 -> "one or more: #{x}"
+      _ -> "less"
+    end
+    -----
+    fn_two
+    size = fn
+      0, _ -> "zero"
+      x, y when x > y -> "over"
+      x, x -> "same"
+      _, y -> "under #{y}"
+    end
+    size.(n, 2)
+    -----
+    fn_tuples
+    name = fn
+      {:ok, v} -> "ok #{v}"
+      {:error, _} -> "error"
+      nil -> "nil"
+    end
+    Enum.map_join([{:ok, n}, {:error, 1}, nil], ",", name)
+    -----
+    fn_pairs
+    Enum.map_join(Enum.with_index(["a", "b"], n), " ", fn {x, i} -> "#{x}#{i}" end)
+    -----
+    fn_maps
+    rows = [%{"id" => 1, "t" => "a"}, %{"id" => 2, "t" => "b"}]
+    Enum.map_join(rows, " ", fn %{"id" => id, "t" => t} -> "#{id + n}#{t}" end)
+    -----
+    fn_chosen
+    f = if n > 1, do: fn x -> x * 2 end, else: fn x -> x + 1 end
+    "#{f.(n)} #{Enum.join(Enum.map([1, 2], f), ",")}"
+    -----
+    fn_of_fn
+    add = fn a -> fn b -> a + b end end
+    "#{add.(n).(3)}"
+    -----
+    fn_closure
+    base = n * 10
+    plus = fn x -> x + base end
+    base = 1
+    "#{plus.(1)} #{base}"
+    -----
+    fn_block
+    f = fn x ->
+      y = x + n
+      z = y * 2
+      if z > 4, do: "big #{z}", else: "small #{z}"
+    end
+    f.(1) <> f.(2)
+    -----
+    captures
+    Enum.reduce(["a", "b"], "#{n}", &(&2 <> &1)) <> Enum.map_join([1, 2], "", &"#{&1 + n};") <> Enum.join(Enum.map(["x", "y"], &String.pad_leading(&1, n + 1, ".")), "")
+    -----
+    captures_kernel
+    json_encode([Enum.map([n, "a"], &to_string/1), Enum.filter([1, nil, n], &is_nil/1), Enum.map([[1], []], &length/1), Enum.map([n], &[&1, 1]), Enum.sort_by([1, 2, 3], &rem(&1 + n, 3))])
+    -----
+    capture_own
+    shout = fn s -> s <> "!" end
+    Enum.join(Enum.map(["a#{n}", "b"], &shout.(&1)), "")
+    -----
+    for_two
+    Enum.join(for(x <- [1, 2, 3], y <- [n, 1], x > y, z = x * 10 + y, do: "#{z}"), ",")
+    -----
+    for_pattern
+    pairs = [{:ok, 1}, {:error, 2}, {:ok, n}]
+    Enum.join(for({:ok, v} <- pairs, v < 3, do: v), ",")
+    -----
+    for_maps
+    rows = [%{"id" => 1}, %{"id" => 2}]
+    Enum.join(for(%{"id" => id} when id > n <- rows, do: id), ",")
+    -----
+    pipes
+    n |> Kernel.+(1) |> to_string() |> String.pad_leading(3, "0") |> String.duplicate(2) |> String.reverse
+    -----
+    pipe_fn
+    twice = fn x -> x * 2 end
+    [n, 4] |> Enum.map(twice) |> Enum.sum() |> twice.() |> to_string()
+    -----
+    pipe_if
+    n > 1 |> if(do: "many", else: "few")
+    -----
+    pipe_access
+    m = %{a: [n, 9], b: %{"c" => "x#{n}"}}
+    "#{m.a |> List.last()} #{m[:b]["c"]} #{hd(m.a)} #{m |> Map.get(:b) |> is_nil()}"
+    -----
+    maps_built
+    k = "k#{n}"
+    m = %{k => 1, "x" => 2}
+    m = %{m | "x" => n}
+    m = Map.merge(m, %{"y" => [n]})
+    json_encode([m[k], m["x"], m["y"], map_size(m), Map.has_key?(m, "k1"), m |> Map.delete("x") |> Map.keys() |> length()])
+    -----
+    map_parts
+    m = cond do
+      n > 2 -> %{a: 1, b: {n, "x"}}
+      n > 0 -> %{a: 2, b: {0, "y"}}
+      true -> %{a: 3, b: {0, "z"}}
+    end
+    {i, s} = m.b
+    "#{m.a} #{i} #{s} #{elem(m.b, 1)}"
+    -----
+    map_parts_case
+    m = case n do
+      0 -> %{a: "none", on: false}
+      _ -> %{a: "some", on: n > 1}
+    end
+    if m.on, do: m.a <> " on", else: m.a <> " off"
+    -----
+    map_parts_block
+    m = if n > 1 do
+      x = n * 2
+      %{v: x, w: "even"}
+    else
+      %{v: n, w: "?"}
+    end
+    m = %{m | w: m.w <> "!"}
+    "#{m.v}#{m.w}"
+    -----
+    map_put_all
+    m = %{a: 1} |> Map.put(:b, n) |> Map.update(:b, 0, fn x -> x + 1 end) |> Map.drop([:a])
+    json_encode([m[:b], m[:a], Map.get(m, :c, "none"), Map.values(m), Map.take(%{"p" => 1, "q" => n}, ["q"])])
+    -----
+    tuple_three
+    {a, b, c} = if n > 1, do: {1, n, "x"}, else: {n, 0, "y"}
+    t = {a, b, c}
+    "#{elem(t, 0)}#{elem(t, 1)}#{elem(t, 2)}"
+    -----
+    keywords
+    opts = [size: n, "with space": 1]
+    "#{opts[:size]} #{opts[:none] || "none"} #{length(opts)}"
+    -----
+    equal
+    a = [1, %{"x" => n}]
+    json_encode([a == [1, %{"x" => 1}], a != [1, %{"x" => 1}], n === 1, n !== 1, {n, 1} == {1, 1}, n == 1.0, (n > 1) == (n < 3), nil == false])
+    -----
+    ordered
+    json_encode([n < 2, n <= 2, n >= 2, "b" > "a", -n, +n, -(n - 2), 7 / 2, n + 0.5, div(7, 2), rem(-7, 3), abs(1 - n), min(n, 1), max(n, 2)])
+    -----
+    truth
+    v = Enum.at([nil, false, 0, ""], n)
+    json_encode([if(v, do: "yes", else: "no"), v || "or", v && "and", !v, is_nil(v), !!v])
+    -----
+    truth_words
+    a = n > 0
+    b = n < 2
+    json_encode([a and b, a or b, not a, a and not b, (a or b) and not (a and b), a == b, a != b])
+    -----
+    unless_plain
+    json_encode([unless(n > 1, do: "low"), unless(n > 1, do: "low", else: "high")])
+    -----
+    if_pattern
+    if a = Enum.find([1, 2], fn i -> i == max(n, 1) and i < 3 end), do: "found #{a}", else: "none"
+    -----
+    if_nested
+    if n > 0 do
+      if n > 1 do
+        if n > 2, do: "three", else: "two"
+      else
+        "one"
+      end
+    else
+      "zero"
+    end
+    -----
+    block
+    (
+      a = n + 1
+      b = a * 2
+      "#{a}#{b}"
+    )
+    -----
+    cond_values
+    cond do
+      x = Enum.find([2, 3], fn x -> x == n end) -> "found #{x}"
+      n == 0 || n == 9 -> "zero"
+      true -> "one"
+    end
+    -----
+    cond_in_cond
+    cond do
+      n > 1 -> cond do
+        n > 2 -> "c"
+        true -> "b"
+      end
+      true -> "a"
+    end
+    -----
+    with_plain
+    m = %{"a" => %{"b" => n}}
+    with %{"a" => a} <- m, %{"b" => b} when b > 1 <- a, c = b + 1 do
+      "deep #{c}"
+    else
+      _ -> "shallow"
+    end
+    -----
+    with_values
+    with {:ok, a} <- (if n > 0, do: {:ok, n}, else: {:error, "none"}), {:ok, b} <- (if a > 1, do: {:ok, a * 2}, else: :low) do
+      "#{a} #{b}"
+    else
+      {:error, why} -> why
+      :low -> "low"
+    end
+    -----
+    sigils
+    json_encode([~w(a b)a == [:a, :b],  ~s(it's), ~S(#{n}), ~w(x y z) |> Enum.at(n), ?a + n])
+    -----
+    text_joined
+    "a#{n}" <> "b" <> to_string(nil) <> to_string(:ok) <> to_string(1.5) <> "#{nil}#{true}"
+    -----
+    heredocs
+    s = "line #{n}\n  two\ttab \\ \"q\" é 😀"
+    "#{String.length(s)} #{s}"
+    -----
+    strings
+    s = Enum.at(["  Ab c ", "éa,b", "", "x-y-z"], n)
+    json_encode([String.trim(s), String.trim_leading(s), String.trim_trailing(s), String.upcase(s), String.downcase(s), String.capitalize(s), String.length(s), String.contains?(s, "b"), String.starts_with?(s, ["é", "x"]), String.ends_with?(s, "z"), String.replace(s, "-", "+"), String.reverse(s), String.first(s), String.last(s), String.at(s, 1), String.at(s, -1)])
+    -----
+    strings_cut
+    s = Enum.at(["abcdef", "a b  c", "x,y,,z", "żółć"], n)
+    json_encode([String.slice(s, 1, 2), String.slice(s, 1..-1//1), String.slice(s, 0..1), String.split(s), String.split(s, ","), String.split(s, ",", trim: true), String.split(s, ",", parts: 2), String.pad_leading(s, 8), String.pad_trailing(s, 8, "*"), String.duplicate(s, n)])
+    -----
+    numbers
+    json_encode([String.to_integer("#{n}7"), String.to_float("#{n}.5"), round(n + 0.5), trunc(n + 0.9), floor(-n - 0.5), ceil(n + 0.1), Integer.to_string(n), Float.round((n + 0.5) / 3, 2), to_string(n + 0.5), number_format(1234.5 * n, 1)])
+    -----
+    lists_more
+    xs = [3, 1, n, 1]
+    json_encode([Enum.sort(xs), Enum.sort(xs, :desc), Enum.uniq(xs), Enum.reverse(xs), Enum.sum(xs), Enum.min(xs), Enum.max(xs), Enum.count(xs), Enum.count(xs, fn x -> x == 1 end), Enum.member?(xs, 2), Enum.empty?(xs), Enum.take(xs, 2), Enum.drop(xs, 2), Enum.take(xs, -1), Enum.slice(xs, 1, 2), Enum.slice(xs, -2..-1//1), Enum.slice(xs, 0..n), Enum.at(xs, 9), Enum.at(xs, 9, "d"), Enum.concat(xs, [n])])
+    -----
+    lists_by
+    xs = [%{"g" => "a", "v" => n}, %{"g" => "b", "v" => 1}, %{"g" => "a", "v" => 2}]
+    json_encode([Enum.sort_by(xs, fn x -> x["v"] end), Enum.group_by(xs, fn x -> x["g"] end), Enum.uniq_by(xs, & &1["g"]), Enum.find_index(xs, &(&1["v"] == 2)), Enum.any?(xs, &(&1["v"] > 2)), Enum.all?(xs, &(&1["v"] > 0)), Enum.reject(xs, &(&1["g"] == "a")), Enum.flat_map(xs, &[&1["v"], 0]), Enum.reduce(xs, 0, fn x, sum -> sum + x["v"] end), Enum.chunk_every([1, 2, n], 2), Enum.frequencies(["a", "b", "a"])])
+    -----
+    lists_own
+    xs = [1, [2, [n]], nil]
+    json_encode([List.first(xs), List.last([n]), List.flatten(xs), List.insert_at([1, 2], 1, n), List.delete_at([1, 2, 3], n), List.replace_at([1, 2, 3], n, "x"), List.wrap(nil), List.wrap(n), List.wrap([n])])
+    -----
+    ranges
+    json_encode([Enum.to_list(1..3), Enum.map(n..3, & &1), Enum.sum(1..(n + 1)), n in 1..2, Enum.count(0..n)])
+    -----
+    kinds
+    v = Enum.at([1, 1.5, "x", [1]], n)
+    json_encode([is_integer(v), is_float(v), is_number(v), is_binary(v), is_list(v), is_map(v), is_boolean(v)])
+    -----
+    escaped
+    json_encode([escape_html("<b>#{n}</b>"), slugify("Hello Wörld #{n}"), humanize("first_name"), sprintf("%05.1f|%-4s|%x", [n / 2, "a", 255]), URI.encode_www_form("a b&c=#{n}")])
+    -----
+    map_keys_order
+    m = %{"z" => n, "a" => 1}
+    json_encode([Enum.map(m, fn {k, v} -> "#{k}#{v}" end) |> Enum.sort(), Enum.count(m), Enum.empty?(%{})])
+    """
+
+    for part <- String.split(code, "-----\n") do
+      [name | lines] = part |> String.trim() |> String.split("\n")
+      # A value of one line is shown as it is, and one of several lines is given a name first
+      starts = Enum.find_index(Enum.reverse(lines), &(&1 =~ ~r/\A(if|cond|case|with|\()\b|\A\(\z/)) || 0
+      {before, value} = Enum.split(lines, length(lines) - 1 - starts)
+      {"l_" <> name, Enum.join(before ++ ["shown = " <> Enum.join(value, "\n")], "\n"), "shown"}
+    end
   end
 
   def markup do
@@ -315,7 +641,7 @@ defmodule Lyn.Fixtures.Conditions do
   def all do
     plain = for {name, body, out, _} <- handlers(), do: {name, body, out}
 
-    for {group, cases} <- [values: values(), markup: markup(), guarded: guarded(), shown_to_all: shown_to_all(), handlers: plain], c <- cases do
+    for {group, cases} <- [values: values(), language: language(), markup: markup(), guarded: guarded(), shown_to_all: shown_to_all(), handlers: plain], c <- cases do
       {group, elem(c, 0), source(c)}
     end
   end
@@ -364,17 +690,39 @@ defmodule Lyn.Fixtures.Conditions do
 
   def path(name), do: name |> String.replace("_", "-") |> then(&"/#{&1}/#{&1}")
 
+  defp app(dir, cases) do
+    write(dir, cases)
+    proj = Lyn.Project.from_dir(dir)
+    errors = Lyn.Project.boot(proj).errors
+    if errors != [], do: raise(Enum.map_join(errors, "\n", &"#{Path.basename(&1.file)}:#{&1.line}: #{&1.message}"))
+    AppTester.new(Lyn.Http.App.new(proj))
+  end
+
   @doc "Writes a page per case into an app folder, each in a folder of its own, as they share the names of their helpers."
-  def write_app(dir, groups \\ [:values, :markup, :guarded, :shown_to_all, :handlers]) do
+  def write_app(dir, groups), do: write(dir, for({group, _, _} = c <- all(), group in groups, do: c))
+
+  defp write(dir, cases) do
     File.mkdir_p!(dir)
     File.write!(Path.join(dir, "lyn.json"), ~s({"sources": {"ui": "App.Ui"}, "cache": ".lyn-cache", "navigation": "ssr"}))
 
-    for {group, name, src} <- all(), group in groups do
+    for {_, name, src} <- cases do
       page = Path.join(dir, "ui/pages/#{name}")
       File.mkdir_p!(page)
       File.write!(Path.join(page, "#{name}.lynx"), src)
     end
 
     :ok
+  end
+
+  @doc "Writes the pages into a folder and gives each page as the server renders it, for a guest and an admin with n from 0 to 3."
+  def rendered(dir, only \\ []) do
+    clicks = for {name, _, _, want} <- handlers(), into: %{}, do: {name, want}
+    cases = for {_, name, _} = c <- all(), only == [] or name in only, do: c
+
+    # Several small apps, as an app looks at all its files for each page
+    for {cases, i} <- cases |> Enum.chunk_every(20) |> Enum.with_index(), t = app(Path.join(dir, "#{i}"), cases), {group, name, _} <- cases do
+      page = &(t |> AppTester.get("#{path(name)}?admin=#{&1}&start=#{&2}") |> TestResponse.assert_ok!() |> TestResponse.body())
+      %{name: name, group: group, guest: Enum.map(0..3, &page.(false, &1)), admin: Enum.map(0..3, &page.(true, &1)), click: clicks[name]}
+    end
   end
 end

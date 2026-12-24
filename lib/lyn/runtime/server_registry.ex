@@ -11,8 +11,9 @@ defmodule Lyn.Runtime.ServerRegistry do
   alias Lyn.Admin.AdminPanel
   alias Lyn.Auth
   alias Lyn.Config.Env
+  alias Lyn.Dev.{ErrorPage, Profiler}
   alias Lyn.Http.{Attributes, Request, Response}
-  alias Lyn.Runtime.RpcError
+  alias Lyn.Runtime.{Failure, RpcError}
   alias Lyn.Service.{Mesh, ServiceAuth}
   alias Lyn.State
   alias Lyn.Validation.ValidationError
@@ -96,26 +97,32 @@ defmodule Lyn.Runtime.ServerRegistry do
   end
 
   @doc """
-  Says which server functions the browser code of a compiled file calls: `[{name, number of arguments}]`. It replaces
-  what the same file said before, so a function that lost its last caller is closed again.
+  Says which server functions the browser code of a compiled file calls: `[{name, number of arguments, line}]` (the line
+  may be left out). It replaces what the same file said before, so a function that lost its last caller is closed again.
   """
   def register_calls(module, file, calls) when is_atom(module) and is_list(calls) do
     State.put_global(@calls, module, %{file: file, on_disk: File.regular?(file), calls: calls})
     :ok
   end
 
-  @doc "The files whose browser code calls a function."
+  @doc "Where browser code calls a function: `[{file, line or nil}]`, in order."
   def callers(entry) do
     names = names_of(entry)
     params = Map.get(entry, :params) || []
     given = Enum.count(params, &(not Map.get(&1, :optional, false)))..length(params)
 
     for {_, %{calls: calls} = from} <- State.list_global(@calls),
-        Enum.any?(calls, fn {name, n} -> name in names and n in given end),
+        lines = for(call <- calls, elem(call, 0) in names, elem(call, 1) in given, do: line_of(call)),
+        lines != [],
         # (a file that is gone calls nothing)
         not from.on_disk or File.regular?(from.file),
-        do: from.file
+        line <- lines,
+        uniq: true,
+        do: {from.file, line}
   end
+
+  defp line_of({_, _, line}), do: line
+  defp line_of({_, _}), do: nil
 
   # The names browser code has for a function: by its folder, and by its module where that is aliased
   defp names_of(entry) do
@@ -235,6 +242,8 @@ defmodule Lyn.Runtime.ServerRegistry do
   end
 
   defp dispatch_payload(%{"batch" => items}, req) when is_list(items) do
+    Profiler.note_route("rpc", "batch", "batch")
+
     cond do
       items == [] ->
         Response.json(%{"ok" => false, "error" => "Batch cannot be empty"}, 400)
@@ -266,6 +275,7 @@ defmodule Lyn.Runtime.ServerRegistry do
   end
 
   defp dispatch_payload(%{"fn" => fn_name} = payload, req) when is_binary(fn_name) do
+    Profiler.note_route("rpc", fn_name, fn_name)
     args = Map.get(payload, "args", [])
 
     case invoke(fn_name, args, req) do
@@ -303,18 +313,7 @@ defmodule Lyn.Runtime.ServerRegistry do
   end
 
   defp do_invoke(entry, args, req) do
-    # Check global RPC guard
-    case State.get_global(@ns, :guard) do
-      guard when is_function(guard, 2) ->
-        if guard.(entry.fqn, args) !== true do
-          {:error, 403, "Forbidden", nil}
-        else
-          execute_entry(entry, args, req)
-        end
-
-      _ ->
-        execute_entry(entry, args, req)
-    end
+    if guard_allows?(entry.fqn, args), do: execute_entry(entry, args, req), else: {:error, 403, "Forbidden", nil}
   end
 
   defp execute_entry(entry, args, req) do
@@ -345,18 +344,22 @@ defmodule Lyn.Runtime.ServerRegistry do
           {:error, e.status, e.message, e.data}
 
         e ->
-          mapped = map_exception(e)
-
-          case mapped do
-            %RpcError{} = re ->
-              {:error, re.status, re.message, re.data}
-
-            _ ->
-              report(e, "RPC #{entry.fqn}")
-              msg = if debug?(), do: Exception.message(e), else: "Server function #{entry.fqn}() failed"
-              {:error, 500, msg, nil}
-          end
+          failed(entry, e, req)
+      catch
+        # (an exit, as of a call to a process that took too long, or a throw)
+        kind, reason -> failed(entry, Failure.of(kind, reason, __STACKTRACE__), req)
       end
+    end
+  end
+
+  defp failed(entry, e, req) do
+    case map_exception(e) do
+      %RpcError{} = re ->
+        {:error, re.status, re.message, re.data}
+
+      _ ->
+        report(e, "RPC #{entry.fqn}")
+        {:error, 500, ErrorPage.told(e, req, "Server function #{entry.fqn}() failed"), nil}
     end
   end
 
@@ -461,7 +464,16 @@ defmodule Lyn.Runtime.ServerRegistry do
   defp normalize_rpc_result(a) when is_atom(a) and a not in [nil, true, false], do: Atom.to_string(a)
   defp normalize_rpc_result(other), do: other
 
-  defp map_exception(e) do
+  @doc "Whether the app's own guard for RPC lets this function be called with these arguments."
+  def guard_allows?(fqn, args) do
+    case State.get_global(@ns, :guard) do
+      guard when is_function(guard, 2) -> guard.(fqn, args) === true
+      _ -> true
+    end
+  end
+
+  @doc "The `RpcError` that the app's exception mapper makes of an error, or nil."
+  def map_exception(e) do
     case State.get_global(@ns, :exception_mapper) do
       fun when is_function(fun, 1) -> fun.(e)
       _ -> nil

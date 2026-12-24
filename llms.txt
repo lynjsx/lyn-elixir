@@ -1,4 +1,4 @@
-# Lyn Elixir (.lynx · v0.4.3)
+# Lyn Elixir (.lynx · v0.5.0)
 
 > Server-first web framework for Elixir 1.18+ / OTP 27+. Pages, components and server functions are written in `.lynx` files: Elixir with JSX markup. The server renders HTML; only interactive components ship JavaScript. No Hex dependencies; SQLite through a small C port. Preview: see docs/limits.md for what doesn't work.
 
@@ -65,7 +65,7 @@ end
 - Attributes: `class` takes a list or a map, `style` a map, `html={...}` raw HTML, `key={...}` for rows. Events are camel case: `onClick`, `onInput`, `onSubmit`, `onMount`. Handler props must be named `onSomething`. No spread.
 - Errors for the visitor: `raise RpcError.new("message", 409, data)`. In pages use `Page.not_found()` and `Page.redirect("/path")`.
 - `@route "/api/x", method: :post` makes an endpoint. `@route "/products/{slug}"` on a component makes a page. Other attributes: `@rate_limit max: 5, decay: 60, by: :email`, `@middleware Mod`, `@service "name"`, `@admin group: "Orders", type: :table`.
-- `lyn.json`: `{"sources": {"ui": "App.Ui"}, "bootstrap": "app/boot.exs"}`. The bootstrap file connects the database and registers channels, jobs, gates and schedules. It runs once; `.ex` files must be compiled there with `Code.compile_file`.
+- `lyn.json`: `name`, `sources` (`{"ui": "App.Ui"}`), `pages`, `components`, `public`, `cache`, `navigation` (`"spa"` or `"mpa"`), `bootstrap` (`"app/boot.exs"`), `database`, `migrations`, `port`; each has a default (docs/project-structure.md). The bootstrap file connects the database and registers channels, jobs, gates and schedules. It runs once; `.ex` files must be compiled there with `Code.compile_file`.
 
 ## In browser code (handlers, and expressions that read state)
 
@@ -85,7 +85,7 @@ end
 
 ## Production
 
-`lynx build` makes a self-contained folder, `./start` in it runs the server, and `lynx start` runs a project without building. Both need `APP_KEY` (32 bytes or more) in the environment and read `lyn.json`: `"server": {"host": "127.0.0.1", "port": 8080}`, `"middleware": ["MyApp.RequestId", {"use": "cors", "allowed_origins": ["https://..."]}]`, `"admin": {"ability": "admin"}`. Modules named there have to be loaded by the bootstrap file. Databases and uploads belong outside the folder.
+`lynx build` makes a self-contained folder, `./start` in it runs the server, and `lynx start` runs a project without building. Both need `APP_KEY` (32 bytes or more) in the environment and read `lyn.json`: `"port": 8080`, `"server": {"host": "127.0.0.1"}`, `"middleware": ["MyApp.RequestId", {"use": "cors", "allowed_origins": ["https://..."]}]`, `"admin": {"ability": "admin"}`. Modules named there have to be loaded by the bootstrap file. Databases and uploads belong outside the folder.
 
 - Sessions, rate limits and used one-time tokens: `Lyn.Auth.keep_in(:database)` in the bootstrap file, or `SESSION_STORE=memory|database|redis`.
 - Cache: `Cache.remember("key", 60, fn -> ... end)`, `get`, `put`, `forget`, `flush`. Values are JSON. `CACHE_STORE=memory|file|redis`, `REDIS_URL`.
@@ -94,6 +94,7 @@ end
 ## Guides
 
 - [Getting Started](docs/getting-started.md): install, first page, lyn.json, bootstrap, .env, production
+- [Project Structure](docs/project-structure.md): the folders, every key of lyn.json, upgrading
 - [Snippets](docs/snippets.md): forms, search, dialogs, tabs, downloads
 - [Command Line](docs/cli.md): every command
 - [Components and State](docs/components.md): markup, props, state, events, server functions, call()

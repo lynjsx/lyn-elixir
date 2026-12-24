@@ -52,6 +52,14 @@ defmodule Lyn.ProductionTest do
     end
   end
 
+  defp sign_in(url, email, password) do
+    body = JSON.encode!(%{"email" => email, "password" => password})
+    headers = [{~c"X-Lyn-Admin", ~c"1"}]
+    {:ok, {{_, 200, _}, headers, _}} = :httpc.request(:post, {String.to_charlist(url), headers, ~c"application/json", body}, [autoredirect: false], [])
+    {_, cookie} = List.keyfind(headers, ~c"set-cookie", 0)
+    cookie |> to_string() |> String.split(";") |> hd()
+  end
+
   describe "lyn.json" do
     @middleware """
     defmodule ProdMw do
@@ -100,7 +108,10 @@ defmodule Lyn.ProductionTest do
 
       File.rm_rf!(root)
       {url, _} = base |> app(%{"admin" => %{"ability" => "admin", "title" => "Tea"}}) |> start()
-      assert {status, _, _} = OsProcess.get(url <> "/_lyn/admin")
+      # (nobody is signed in: the page asks, and tells nothing)
+      assert {200, _, page} = OsProcess.get(url <> "/_lyn/admin")
+      assert page =~ "<title>Sign In — Tea"
+      assert {status, _, _} = OsProcess.get(url <> "/_lyn/admin/api/schema")
       assert status in [302, 401, 403]
       assert {404, _, _} = OsProcess.get(url <> "/_lyn/studio")
     end
@@ -122,6 +133,25 @@ defmodule Lyn.ProductionTest do
       write(root, ".env", "APP_KEY=#{@key}\nAPP_ENV=local\n")
       start(root)
       assert Lyn.Config.Env.is_production?()
+    end
+
+    test "reads the app once: a file that changes afterwards counts from the next start on", %{base: base} do
+      root = app(base, %{}, %{"ui/pages/now.lynx" => "def Now() do\n  <p>first</p>\nend\n"})
+      {url, _} = start(root)
+      now = fn -> url |> Kernel.<>("/now") |> OsProcess.get() |> elem(2) end
+      assert now.() =~ "first"
+      write(root, "ui/pages/now.lynx", "def Now() do\n  <p>second</p>\nend\n")
+      write(root, "ui/pages/more.lynx", "def More() do\n  <p>{nothing_here}</p>\nend\n")
+      assert now.() =~ "first"
+      assert {404, _, _} = OsProcess.get(url <> "/more")
+
+      # (not even when they are gone)
+      File.rename!(Path.join(root, "ui"), Path.join(root, "away"))
+      assert now.() =~ "first"
+      File.rename!(Path.join(root, "away"), Path.join(root, "ui"))
+      File.rm!(Path.join(root, "ui/pages/more.lynx"))
+      {url, _} = start(root)
+      assert url |> Kernel.<>("/now") |> OsProcess.get() |> elem(2) =~ "second"
     end
 
     test "refuses a project with a broken file", %{base: base} do
@@ -168,7 +198,7 @@ defmodule Lyn.ProductionTest do
     @tag timeout: 300_000
     test "makes a folder that runs anywhere, without Elixir in the PATH", %{base: base} do
       root =
-        app(base, %{"middleware" => ["ProdMw"]}, %{
+        app(base, %{"middleware" => ["ProdMw"], "admin" => true, "name" => "Rows & Co", "port" => 1}, %{
           "boot.exs" => "Code.require_file(Path.join(__DIR__, \"app/mw.ex\"))\nLyn.Db.connect(Lyn.Config.Env.get(\"DB_DSN\"))\n",
           "app/mw.ex" => "defmodule ProdMw do\n  def call(r, next), do: next.(r) |> Lyn.Http.Response.with_header(\"X-Mw\", \"yes\")\nend\n",
           "ui/pages/rows.lynx" => "def Rows() do\n  <p>{hd(Db.select(\"SELECT 40 + 2 AS n\"))[\"n\"]} in {Lyn.version()}</p>\nend\n",
@@ -178,6 +208,7 @@ defmodule Lyn.ProductionTest do
           "database/app.sqlite" => "x",
           "database/app.sqlite-wal" => "x",
           "storage/a.txt" => "x",
+          "tests/a_test.exs" => "x",
           "public/.well-known/security.txt" => "x",
           "public/logo.svg" => "<svg/>",
           "node_modules/a/index.js" => "x"
@@ -191,7 +222,11 @@ defmodule Lyn.ProductionTest do
       assert printed =~ "Left out: .env, database/app.sqlite, database/app.sqlite-wal, keys/server.pem, public/hosts"
 
       names = Path.wildcard(Path.join(out, "app/**"), match_dot: true) |> Enum.reject(&File.dir?/1) |> Enum.map(&Path.relative_to(&1, Path.join(out, "app"))) |> Enum.sort()
-      assert names == ~w(app/mw.ex boot.exs lyn.json public/.well-known/security.txt public/logo.svg ui/pages/index.lynx ui/pages/layout.lynx ui/pages/rows.lynx)
+
+      assert names ==
+               ~w(app/boot.exs app/mw.ex boot.exs lyn.json public/.well-known/security.txt public/logo.svg ui/components/counter.lynx
+                  ui/pages/index.lynx ui/pages/layout.lynx ui/pages/rows.lynx)
+
       refute File.exists?(Path.join(out, "releases/COOKIE"))
 
       # Somewhere else, with nothing of this computer's Elixir
@@ -206,12 +241,23 @@ defmodule Lyn.ProductionTest do
       assert {:exit, 1, why} = OsProcess.start(Path.join(moved, "start"), [], env: env) |> OsProcess.output(:exit)
       assert why =~ "APP_KEY is not configured"
 
-      os = OsProcess.start(Path.join(moved, "start"), [], env: Map.put(env, "APP_KEY", @key))
+      env = Map.put(env, "APP_KEY", @key)
+      assert {:exit, 1, why} = OsProcess.start(Path.join(moved, "start"), [], env: env) |> OsProcess.output(:exit)
+      assert why =~ "App.admin/2 without guard, ability, authenticate, or LYN_ADMIN_PASSWORD* is refused in production"
+
+      os = OsProcess.start(Path.join(moved, "start"), [], env: Map.put(env, "LYN_ADMIN_PASSWORD_HASH", Lyn.Auth.hash("open sesame")))
       assert OsProcess.output(os, "Listening on http://127.0.0.1:#{port}") =~ "Listening"
       assert {200, headers, body} = OsProcess.get("http://127.0.0.1:#{port}/rows")
       assert headers["x-mw"] == "yes"
       assert body =~ "42"
       assert {200, _, _} = OsProcess.get("http://127.0.0.1:#{port}/_lyn/lyn.js")
+      # The console's pages and its documentation came along, and Studio stays out
+      assert {200, _, login} = OsProcess.get("http://127.0.0.1:#{port}/_lyn/admin")
+      assert login =~ "Rows &amp; Co Admin"
+      cookie = sign_in("http://127.0.0.1:#{port}/_lyn/admin/api/login", "admin", "open sesame")
+      assert {200, _, docs} = OsProcess.get("http://127.0.0.1:#{port}/_lyn/admin/api/docs", [{"X-Lyn-Admin", "1"}, {"Cookie", cookie}])
+      assert %{"sections" => [_ | _]} = JSON.decode!(docs)
+      for path <- ["", "/api/overview", "/graph.js"], do: assert({404, _, _} = OsProcess.get("http://127.0.0.1:#{port}/_lyn/studio#{path}"))
       # What was compiled at the build is what runs
       refute File.exists?(Path.join(moved, "app/.lyn-cache/compiled"))
       OsProcess.signal(os, "TERM")

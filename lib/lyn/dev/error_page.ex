@@ -1,21 +1,71 @@
 defmodule Lyn.Dev.ErrorPage do
   @moduledoc """
-  Ignition-style dark dev error page mapping compiled paths back to `.lynx` source lines
+  Ignition-style dark dev error page mapping compiled paths back to the source lines
   (±8 line snippet, stack trace, SQL queries, redacted request headers).
   NEVER rendered in production (H-02).
+
+  Only a visitor at this computer sees it (`Lyn.Http.LocalVisitor`). `lynx serve --host=0.0.0.0` and tunnels let others in
+  too: they get a plain page, and the details are in the terminal. Passwords and keys in it are masked for everybody.
   """
 
+  alias Lyn.Config.Env
   alias Lyn.Db
-  alias Lyn.Dev.Profiler
-  alias Lyn.Http.{Request, Response}
+  alias Lyn.Dev.{Mask, Redact}
+  alias Lyn.Http.{LocalVisitor, Request, Response}
   alias Lyn.Project
-  alias Lyn.Runtime.Html
+  alias Lyn.Runtime.{Html, ServerRegistry}
+
+  @doc """
+  Whether this visitor may read what an error says: the developer, at this computer. A call from another service of the app
+  comes from this computer too, for a visitor who may be anywhere.
+  """
+  def tells?(%Request{} = req) do
+    not Env.is_production?() and Request.header(req, "x-lyn-hop") == nil and LocalVisitor.local?(req.raw_peer, req.headers)
+  end
+
+  @doc "What a JSON answer says about an error: its message for the developer while developing, otherwise `plain`."
+  def told(exception, %Request{} = req, plain) do
+    if ServerRegistry.debug?() and tells?(req), do: Mask.secrets(Exception.message(exception)), else: plain
+  end
+
+  @doc "Sends errors to the terminal, with their place, unless the app has said where they go."
+  def log_to_terminal do
+    if not ServerRegistry.logs?(), do: ServerRegistry.configure(logger: &__MODULE__.log/2)
+    :ok
+  end
+
+  @doc false
+  def log(exception, context) do
+    # (a compile error's message doesn't name its file)
+    where = if is_struct(exception, Lyn.Compiler.CompileError), do: " in #{exception.file}:#{exception.line}", else: ""
+    IO.puts(:stderr, "[lyn] #{context}: (#{inspect(exception.__struct__)}) #{Mask.secrets(Exception.message(exception))}#{where}")
+  end
+
+  defp plain(true), do: Response.json(%{"error" => "Internal Server Error"}, 500)
+
+  # (the title and the line breaks: a page that is open shows this text over itself, see errorText() in hmr.js)
+  defp plain(false) do
+    Response.html(
+      "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Lyn error</title></head>\n" <>
+        "<body>\n<h1>Something went wrong</h1>\n<p>The details are in the terminal of the development server, and in a browser" <>
+        " on the developer's own computer.</p>\n</body>\n</html>\n",
+      500,
+      %{"Cache-Control" => "no-store"}
+    )
+  end
 
   def render(exception, stacktrace, %Request{} = req, project \\ nil) do
-    class_name = inspect(exception.__struct__)
-    message = Exception.message(exception)
-
+    # (the call of a function without a name has one part less)
+    stacktrace = Enum.filter(stacktrace, &(tuple_size(&1) == 4))
     {file, line} = locate_source(exception, stacktrace, project)
+    place = if file in [nil, "", "unknown"] or is_struct(exception, Lyn.Compiler.CompileError), do: "", else: " at #{file}:#{line}"
+    ServerRegistry.report(exception, "#{req.method} #{req.path}#{place}")
+    if tells?(req), do: details(exception, stacktrace, req, project, {file, line}), else: plain(Request.expects_json?(req))
+  end
+
+  defp details(exception, stacktrace, req, project, {file, line}) do
+    class_name = inspect(exception.__struct__)
+    message = Mask.secrets(Exception.message(exception))
 
     if Request.expects_json?(req) do
       Response.json(%{"error" => message, "exception" => class_name, "file" => file, "line" => line}, 500)
@@ -23,7 +73,7 @@ defmodule Lyn.Dev.ErrorPage do
       snippet_html = render_snippet(file, line)
       trace_html = render_trace(stacktrace, project)
       queries_html = render_queries(Db.query_log())
-      headers_html = render_headers(Profiler.redact_headers(req.headers))
+      headers_html = render_headers(Redact.headers(req.headers, []))
 
       html = """
       <!doctype html>
@@ -55,7 +105,7 @@ defmodule Lyn.Dev.ErrorPage do
           <a class="studio" href="/_lyn/studio">Open Lyn Studio</a>
           <span class="badge">#{Html.escape(class_name)}</span>
           <h1>#{Html.escape(message)}</h1>
-          <div class="loc">#{Html.escape(file || "unknown")}:#{line || 1} &middot; #{Html.escape(req.method)} #{Html.escape(req.uri)}</div>
+          <div class="loc">#{Html.escape(file || "unknown")}:#{line || 1} &middot; #{Html.escape(req.method)} #{req.uri |> Redact.text([]) |> Html.escape()}</div>
         </div>
         #{snippet_html}
         <div class="card"><h2>Stack Trace</h2><pre>#{trace_html}</pre></div>
@@ -82,7 +132,7 @@ defmodule Lyn.Dev.ErrorPage do
       cond do
         f == "" -> nil
         mapped != nil -> {mapped, l}
-        String.ends_with?(f, ".lynx") -> {f, l}
+        Lyn.Compiler.SourceFile.source?(f) -> {f, l}
         true -> nil
       end
     end)
@@ -137,7 +187,7 @@ defmodule Lyn.Dev.ErrorPage do
   defp render_queries(qs) do
     rows =
       Enum.map_join(qs, "", fn q ->
-        "<tr><td>#{Html.escape(q["sql"])}</td><td>#{q["durationMs"]} ms</td><td>#{q["rows"]}</td></tr>"
+        "<tr><td>#{(q["sql"] |> to_string() |> Mask.secrets() |> Html.escape())}</td><td>#{q["durationMs"]} ms</td><td>#{q["rows"]}</td></tr>"
       end)
 
     "<div class=\"card\"><h2>SQL Queries (#{length(qs)})</h2><table><tr><th>SQL</th><th>Time</th><th>Rows</th></tr>#{rows}</table></div>"

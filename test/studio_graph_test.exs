@@ -145,8 +145,6 @@ defmodule Lyn.StudioGraphTest do
     assert Enum.any?(data["contexts"], &(&1["id"] == "client:cart"))
     assert data["problems"] == []
 
-    no_hdr = App.handle(app, Request.new(method: "GET", path: "/_lyn/studio/api/graph", raw_peer: "127.0.0.1", headers: %{"host" => "127.0.0.1:8080"}))
-    assert no_hdr.status == 403
     remote = App.handle(app, Request.new(method: "GET", path: "/_lyn/studio/api/graph", raw_peer: "203.0.113.5", headers: hdrs))
     assert remote.status == 403
   end

@@ -204,7 +204,7 @@ Lyn.Auth.keep_in(:database)
 - Signing out removes the session from the store, so a copy of the cookie opens nothing any more.
 - The store has a hash of each id. Who reads it can't sign in with that.
 - Outside of memory, values are kept as JSON: maps come back with text as keys, and atoms as text.
-- If the database or Redis can't be reached, nobody is signed in and requests that need the session fail. If a list of used tokens can't be read, the token is refused.
+- If the database or Redis can't be reached, nobody is signed in and requests that need the session fail. A page that doesn't ask who the visitor is, and needs no database itself, is still there, without the parts that need a permission. If a list of used tokens can't be read, the token is refused.
 
 ## Tokens
 

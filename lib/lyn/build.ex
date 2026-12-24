@@ -18,7 +18,7 @@ defmodule Lyn.Build do
 
   @manifest "lynx-build.json"
   @left_out_dirs ~w(node_modules _build deps)
-  @left_out_at_top ~w(storage test tmp)
+  @left_out_at_top ~w(storage test tests tmp)
   @left_out_files ~r/(\.(pem|key|p12|pfx|db|log)|\.db-\w+|\.sqlite3?(-\w+)?|\Aerl_crash\.dump)\z/i
 
   @doc "Makes the folder. Returns `%{files: n, left_out: [paths]}`, or raises a RuntimeError that says what is wrong."

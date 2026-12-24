@@ -19,7 +19,7 @@ defmodule Lyn.Runtime.PageRenderer do
     has_js? = comp_js != "" or hmr_url != nil
 
     perm_meta =
-      if Permissions.active?() do
+      if ComponentRegistry.asks_for_permissions?() do
         perms_json = JSON.encode!(Permissions.effective_permissions())
         "<meta name=\"lyn-permissions\" content=\"#{Html.escape(perms_json)}\">"
       else

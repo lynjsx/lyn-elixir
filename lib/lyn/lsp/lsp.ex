@@ -63,7 +63,7 @@ defmodule Lyn.Lsp.Analyzer do
   def completions(_uri, text, _pos) do
     local_comps =
       Regex.scan(~r/\b(?:def|defcomponent)\s+([A-Z][A-Za-z0-9_]*)/, text)
-      |> Enum.map(fn [_, name] -> %{"label" => name, "kind" => 7, "detail" => ".lynx Component"} end)
+      |> Enum.map(fn [_, name] -> %{"label" => name, "kind" => 7, "detail" => "Component of this file"} end)
 
     local_fns =
       Regex.scan(~r/\bdef\s+([a-z_][A-Za-z0-9_]*)/, text)
@@ -173,8 +173,6 @@ defmodule Lyn.Lsp.Server do
 
   alias Lyn.Lsp.{Analyzer, HostCheck}
 
-  @version "0.4.3"
-
   def handle_message(msg, state) when is_map(msg) do
     method = msg["method"]
     id = msg["id"]
@@ -190,7 +188,7 @@ defmodule Lyn.Lsp.Server do
             "definitionProvider" => true,
             "documentSymbolProvider" => true
           },
-          "serverInfo" => %{"name" => "lyn-elixir-lsp", "version" => @version}
+          "serverInfo" => %{"name" => "lyn-elixir-lsp", "version" => Lyn.version()}
         }
 
         {[rpc_result(id, res)], state}

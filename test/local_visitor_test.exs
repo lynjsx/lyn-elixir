@@ -6,10 +6,11 @@ defmodule Lyn.LocalVisitorTest do
   use ExUnit.Case, async: false
 
   alias Lyn.{Admin, Auth, Db, Project, State}
-  alias Lyn.Auth.Session
+  alias Lyn.Auth.{RateLimiter, Session}
   alias Lyn.Config.Env
   alias Lyn.Db.{Query, Schema, Table}
   alias Lyn.Http.{App, LocalVisitor, Request, Response, Server}
+  alias Lyn.Runtime.ComponentRegistry
   alias Lyn.Test.OsProcess
   alias Lyn.Testing.{AppTester, TestResponse}
 
@@ -36,6 +37,10 @@ defmodule Lyn.LocalVisitorTest do
     {"an address after the quotes", %{"host" => "localhost", "forwarded" => "for=\"127.0.0.1\"203.0.113.9"}},
     {"an address after empty quotes", %{"host" => "localhost", "forwarded" => "proto=http;for=\"\" 203.0.113.9"}},
     {"a separator in quotes", %{"host" => "localhost", "forwarded" => "for=\",\""}},
+    {"an address after a space", %{"host" => "localhost", "forwarded" => "proto=https for=203.0.113.9"}},
+    {"text without a name", %{"host" => "localhost", "forwarded" => "for=127.0.0.1, 203.0.113.9"}},
+    {"a proxy's own name for it", %{"host" => "localhost", "x-original-real-ip" => "203.0.113.9"}},
+    {"a cloud's name for it", %{"host" => "localhost", "x-edge-connecting-ip" => "203.0.113.9"}},
     {"a quote that doesn't end", %{"host" => "localhost", "forwarded" => "for=\"127.0.0.1"}},
     {"a quote left open before it", %{"host" => "localhost", "forwarded" => "by=\"x, For=203.0.113.9"}},
     {"Forwarded that hides the address", %{"host" => "localhost", "forwarded" => "for=_hidden"}},
@@ -48,6 +53,10 @@ defmodule Lyn.LocalVisitorTest do
     {"a NUL", %{"host" => "localhost", "x-forwarded-for" => "127.0.0.1\0"}},
     {"another spelling of the header", %{"host" => "localhost", "x_forwarded.for" => "203.0.113.9"}},
     {"only the name", %{"host" => "localhost", "x-forwarded-host" => "abc.example-tunnel.dev"}},
+    {"only the name, in Forwarded", %{"host" => "localhost", "forwarded" => "proto=https;Host=\"abc.example-tunnel.dev:443\""}},
+    {"the name in Forwarded, after a local address", %{"host" => "localhost", "forwarded" => "for=127.0.0.1;host=abc.example-tunnel.dev"}},
+    {"a name that begins like a local one", %{"host" => "localhost", "x-forwarded-host" => "[::1].evil.example"}},
+    {"no name", %{"host" => "localhost", "x-forwarded-host" => "localhost:80@evil.example"}},
     {"the name after a local one", %{"host" => "localhost", "x-forwarded-host" => "localhost, abc.example-tunnel.dev"}}
   ]
 
@@ -59,12 +68,15 @@ defmodule Lyn.LocalVisitorTest do
     {"no Host", %{"host" => ""}},
     {"a proxy that says 127.0.0.1", %{"host" => "localhost:8080", "x-forwarded-for" => "127.0.0.1", "x-forwarded-host" => "localhost:8080", "x-forwarded-proto" => "http"}},
     {"two local proxies", %{"host" => "localhost", "x-forwarded-for" => "127.0.0.1, ::1"}},
-    {"a proxy with other headers", %{"host" => "localhost", "forwarded" => "for=\"[::1]:4711\";proto=http", "x-real-ip" => "::1"}},
+    {"a proxy with other headers", %{"host" => "localhost", "forwarded" => "for=\"[::1]:4711\";proto=http;host=localhost:8080", "x-real-ip" => "::1"}},
     {"a proxy that writes spaces", %{"host" => "localhost", "forwarded" => "for = \"127.0.0.1\" ; proto=http , For=127.0.0.1 ;by=\"203.0.113.1\""}},
     {"another proxy's header with 127.0.0.1", %{"host" => "localhost", "x-original-forwarded-for" => "127.0.0.1"}},
-    {"a name that only looks alike", %{"host" => "localhost", "x-forwarded-for-count" => "2", "xx-real-ip" => "no address", "x-not-forwarded" => "for=203.0.113.9"}},
+    {"a name that only looks alike", %{"host" => "localhost", "x-forwarded-for-count" => "2", "x-realip" => "no address", "x-not-forwarded" => "for=203.0.113.9"}},
     {"an empty header", %{"host" => "localhost", "x-forwarded-for" => "", "x-forwarded-host" => " "}}
   ]
+
+  # What a browser never sends as a Host, and a server in between may read another way than this one
+  @no_names ["[::1].evil.example", "[::1]evil.example", "[::1]:80x", "[127.0.0.1]", "localhost:80evil.example", "localhost:80:80", "localhost:80@evil.example", "127.0.0.1:80@evil.example", "user:pw@localhost", "localhost:abc", "localhost/x", "localhost.", ".localhost", "*.localhost", "a b.localhost", "localhost\n", "[::1]]", "[[::1]]"]
 
   @admin_call %{"x-lyn-admin" => "1"}
   @studio_call %{"x-lyn-studio" => "1"}
@@ -127,7 +139,7 @@ defmodule Lyn.LocalVisitorTest do
 
       for host <- ["localhost", "LOCALHOST:8080", "a.localhost", "127.0.0.1:80", "[::1]", "[::1]:80", "::1"], do: assert(LocalVisitor.local_host?(host), host)
 
-      for host <- ["", ":80", "[]", "[::1", "evil.test", "localhost.evil.test", "127.evil.example", "127.evil.example:8080", "127.0.0.1.evil.test", "[127.evil.example]", "127.1", "0177.0.0.1", "0x7f.0.0.1", "evillocalhost", "localhost@evil.test", "192.168.1.5", "0.0.0.0", "[2001:db8::1]", "localhost\0", nil],
+      for host <- ["", ":80", "[]", "[::1", "evil.test", "localhost.evil.test", "127.evil.example", "127.evil.example:8080", "127.0.0.1.evil.test", "[127.evil.example]", "127.1", "0177.0.0.1", "0x7f.0.0.1", "evillocalhost", "localhost@evil.test", "192.168.1.5", "0.0.0.0", "[2001:db8::1]", "localhost\0", <<255>>, nil] ++ @no_names,
           do: refute(LocalVisitor.local_host?(host), inspect(host))
     end
 
@@ -141,6 +153,30 @@ defmodule Lyn.LocalVisitorTest do
         assert LocalVisitor.remote_header(headers) == nil, name
         assert LocalVisitor.local?("127.0.0.1", headers) and LocalVisitor.local?("::1", headers), name
         for peer <- ["192.168.1.20", "", "unknown"], do: refute(LocalVisitor.local?(peer, headers), "#{name}, from '#{peer}'")
+      end
+    end
+
+    test "a Host is read to its end" do
+      for {host, name} <- [{"App.Example:8080", "app.example"}, {" localhost ", "localhost"}, {"localhost:", "localhost"}, {"[::1]:", "::1"}, {"192.168.1.5:80", "192.168.1.5"}, {"münchen.example", "münchen.example"}, {"my_app-1.test", "my_app-1.test"}],
+          do: assert(LocalVisitor.host_name(host) == name, host)
+
+      for host <- @no_names -- ["localhost.", ".localhost", "[::1]]"], do: assert(LocalVisitor.host_name(host) == nil, inspect(host))
+      for ip <- ["127.0.0.1", "::1", "2001:db8::1", "::ffff:1.2.3.4"], do: assert(LocalVisitor.ip?(ip), ip)
+      for text <- ["127.1", "localhost", "", "::1%lo0", "1.2.3.4.5"], do: refute(LocalVisitor.ip?(text), text)
+      # (without a Host there is nothing to compare the name with)
+      assert LocalVisitor.remote_header(%{"x-forwarded-host" => "no name"}) != nil
+    end
+
+    test "such a Host opens nothing", %{project: project} do
+      users()
+      client = project |> hot() |> AppTester.new()
+      ComponentRegistry.set_debug(true)
+
+      for host <- @no_names do
+        assert {host, client |> overview(%{"host" => host}) |> status()} == {host, 403}
+        assert {host, client |> quick(%{"host" => host}) |> status()} == {host, 403}
+        assert {host, client |> schema(%{"host" => host}) |> status()} == {host, 403}
+        refute client |> AppTester.get("/", %{"host" => host}) |> TestResponse.body() =~ "sourceMappingURL"
       end
     end
 
@@ -184,7 +220,7 @@ defmodule Lyn.LocalVisitorTest do
         assert client |> AppTester.get("/_lyn/studio", headers) |> status() == 403, name
       end
 
-      assert client |> overview(%{"host" => "localhost", "x-real-ip" => "203.0.113.9"}) |> error() =~ "loopback (127.0.0.1 / ::1). This request is from another computer, or came through a proxy or tunnel (X-Real-Ip: 203.0.113.9)"
+      assert client |> overview(%{"host" => "localhost", "x-real-ip" => "203.0.113.9"}) |> error() =~ "restricted to localhost unless an explicit guard is configured. This request is from another computer, or came through a proxy or tunnel (X-Real-Ip: 203.0.113.9)"
       behind = %{"host" => "myapp.test", "x-forwarded-for" => "127.0.0.1", "x-forwarded-host" => "myapp.test"}
       assert client |> overview(behind) |> status() == 200
       assert client |> hmr(behind) |> status() == 200
@@ -192,6 +228,17 @@ defmodule Lyn.LocalVisitorTest do
 
       lan = AppTester.with_ip(client, "192.168.1.20")
       assert lan |> overview(%{"host" => "192.168.1.5:8080", "x-forwarded-for" => "127.0.0.1"}) |> status() == 403
+    end
+
+    test "compare allowed names whole", %{project: project} do
+      Env.set("LYN_STUDIO_HOSTS", "myapp.test, tunnel.dev")
+      Env.set("LYN_ADMIN_HOSTS", "myapp.test, tunnel.dev")
+      client = project |> hot() |> AppTester.new()
+
+      for {host, answer} <- [{"myapp.test", 200}, {"MyApp.test:8080", 200}, {"myapp.test.", 403}, {"evil-myapp.test", 403}, {"evil.tunnel.dev", 403}, {"myapp.test.evil.example", 403}, {"test", 403}, {"myapp", 403}, {"", 200}] do
+        assert {host, answer} == {host, client |> overview(%{"host" => host}) |> status()}
+        assert {host, answer} == {host, client |> schema(%{"host" => host}) |> status()}
+      end
     end
 
     test "don't take their visitor from a trusted proxy's header", %{project: project} do
@@ -370,7 +417,7 @@ defmodule Lyn.LocalVisitorTest do
     end
 
     test "aren't for others with --no-hot either, or where nobody knows who asks", %{project: project} do
-      Lyn.Runtime.ComponentRegistry.set_debug(true)
+      ComponentRegistry.set_debug(true)
       client = project |> App.new() |> AppTester.new()
       assert client |> page(%{"host" => "localhost"}) |> elem(1) =~ "48151623"
       {_, tunnel} = hd(@tunnels)
@@ -395,12 +442,12 @@ defmodule Lyn.LocalVisitorTest do
       Env.set("LYN_ADMIN_HOSTS", "abc.example-tunnel.dev,myapp.test")
       {_, tunnel} = hd(@tunnels)
       refused = schema(client, tunnel)
-      assert {status(refused), error(refused)} == {403, "Unguarded Admin Console is restricted to loopback in development" <> LocalVisitor.reason(tunnel)}
+      assert {status(refused), error(refused)} == {403, "Lyn Admin is restricted to localhost in dev mode unless an ability, authenticator, or guard is configured" <> LocalVisitor.reason(tunnel)}
       assert client |> AppTester.get("/_lyn/admin", tunnel) |> TestResponse.body() =~ "X-Forwarded-For: 203.0.113.9"
       # A name from /etc/hosts still works, and so does localhost
       assert client |> schema(%{"host" => "myapp.test"}) |> status() == 200
       assert client |> schema(%{"host" => "localhost"}) |> status() == 200
-      assert client |> schema(%{"host" => "other.test"}) |> error() =~ "Host 'other.test' not allowed for Admin Console. Add it to LYN_ADMIN_HOSTS"
+      assert client |> schema(%{"host" => "other.test"}) |> error() =~ "Host 'other.test'. Add LYN_ADMIN_HOSTS=other.test to .env"
       assert client |> AppTester.with_ip("192.168.1.20") |> schema(%{"host" => "localhost", "x-forwarded-for" => "127.0.0.1"}) |> status() == 403
     end
 
@@ -412,6 +459,22 @@ defmodule Lyn.LocalVisitorTest do
         assert client |> schema(%{"host" => "localhost"}) |> status() == 200
         for {name, headers} <- @tunnels, do: assert(client |> schema(headers) |> status() == 403, name)
         assert client |> schema(%{"host" => "evil.test"}) |> status() == 403
+      end
+    end
+
+    test "is nobody's in production, whatever require_login: says", %{project: project} do
+      for {password, opts} <- [{"supersecret", []}, {nil, [authenticate: fn _, _ -> true end]}, {"supersecret", [authenticate: fn _, _ -> true end]}] do
+        Env.reset()
+        Env.set("LYN_ENV", "production")
+        if password, do: Env.set("LYN_ADMIN_PASSWORD", password)
+        client = project |> App.new() |> App.admin([require_login: false] ++ opts) |> AppTester.new()
+
+        for headers <- [%{"host" => "localhost"}, %{"host" => "admin.example.com"}, @tunnels |> hd() |> elem(1)] do
+          assert {opts, client |> schema(headers) |> status()} == {opts, 403}
+          assert client |> AppTester.post("/_lyn/admin/api/invoke", %{"id" => "x"}, Map.merge(@admin_call, headers)) |> status() == 403
+          page = AppTester.get(client, "/_lyn/admin", headers)
+          assert status(page) == 403 and TestResponse.body(page) =~ "require_login: false needs a guard or an ability"
+        end
       end
     end
 
@@ -461,7 +524,7 @@ defmodule Lyn.LocalVisitorTest do
       users()
       Env.set("LYN_ADMIN_HOSTS", "myapp.test,abc.example-tunnel.dev")
       client = project |> hot() |> AppTester.new()
-      hint = "Open this page at localhost"
+      hint = ~s("openAtLocalhost":true)
       assert login_page(client, %{"host" => "myapp.test"}) =~ hint
       for headers <- [%{"host" => "localhost"}, %{"host" => "myapp.test", "x-forwarded-for" => "203.0.113.9"}, @tunnels |> hd() |> elem(1)], do: refute(login_page(client, headers) =~ hint)
       # (and it does work there)
@@ -580,7 +643,12 @@ defmodule Lyn.LocalVisitorTest do
       for app <- [hot(project), project |> App.new() |> App.admin() |> App.hot()] do
         client = AppTester.new(app)
         for headers <- [tunnel, %{"host" => "evil.test"}], do: assert(client |> sign_in.(headers) |> status() == 403)
-        for {name, headers} <- @local, do: assert(client |> sign_in.(headers) |> status() == 200, name)
+
+        for {name, headers} <- @local do
+          RateLimiter.reset()
+          assert client |> sign_in.(headers) |> status() == 200, name
+        end
+
         assert client |> sign_in.(%{"host" => "192.168.1.5"}) |> status() == 200
       end
 
@@ -650,7 +718,8 @@ defmodule Lyn.LocalVisitorTest do
       ways = [
         {"GET", "/_lyn/studio", "200"},
         {"GET", "/_lyn/studio/api/overview", "200"},
-        {"POST", "/_lyn/admin/api/dev-login", "200"},
+        # (let in, but it says for whom)
+        {"POST", "/_lyn/admin/api/dev-login", "422"},
         # (with a users table, the console wants a sign-in)
         {"GET", "/_lyn/admin/api/schema", "401"}
       ]

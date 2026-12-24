@@ -1,6 +1,7 @@
 /_build/
 /deps/
 /doc/
+/tmp/
 /erl_crash.dump
 /priv/lyn_sqlite_port
 /dist/
@@ -22,6 +23,7 @@
 *.sqlite-shm
 *.db
 /storage/
+/examples/*/storage/
 
 # Coverage output
 /cover/

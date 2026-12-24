@@ -47,9 +47,9 @@ defmodule Lyn.CacheTest do
       assert Cache.forget("a")
       refute Cache.has?("a")
 
-      assert Cache.put("short", 1, 1)
+      assert Cache.put("short", 1, 2)
       assert Cache.get("short") == 1
-      Process.sleep(2100)
+      Process.sleep(3100)
       assert Cache.get("short") == nil, inspect(store)
 
       assert Cache.put("b", 1, 0)

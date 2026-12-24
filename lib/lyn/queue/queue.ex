@@ -43,9 +43,12 @@ defmodule Lyn.Queue.Job do
     }
   end
 
+  @doc "Notes how far the job is, for pages that show it. A note that can't be written is logged: the job's work goes on."
   def progress(%__MODULE__{} = job, percent, message \\ nil, result \\ nil) do
-    Lyn.Queue.extend_lease(job)
-    Lyn.Queue.report_progress(job.id, percent, message, result, job.queue, job.name, job.connection)
+    Lyn.Queue.noted("the progress of job #{job.id}", fn ->
+      Lyn.Queue.extend_lease(job)
+      Lyn.Queue.report_progress(job.id, percent, message, result, job.queue, job.name, job.connection)
+    end)
   end
 
   def extend_lease(%__MODULE__{} = job), do: Lyn.Queue.extend_lease(job)
@@ -56,13 +59,18 @@ defmodule Lyn.Queue do
   Database-backed durable job queue with atomic claiming, priority queues, delays,
   savepoint `unique_key` deduplication, crash-safe worker lease fencing, exponential backoff,
   dead-letter recovery, live-streamed `job_progress()`, and owner-scoped `job_guard()` (H-19).
+
+  Each job runs in a process of its own: one that crashes, or is killed by something it started, is a failed job like any
+  other, and the worker goes on with the next.
   """
 
   alias Lyn.Db
   alias Lyn.Db.{Query, Schema, Table}
   alias Lyn.Live
   alias Lyn.Queue.Job
+  alias Lyn.Runtime.Failure
   alias Lyn.State
+  require Logger
 
   @ns :queue
   @jobs_table "_lyn_jobs"
@@ -70,13 +78,19 @@ defmodule Lyn.Queue do
   @failed_table "_lyn_failed_jobs"
   @progress_table "_lyn_job_progress"
   @max_payload_bytes 1_048_576
+  # What pages read of a job that failed
+  @failed "The job failed"
 
   # Jobs of Lyn's own, which every worker knows. An app may register another handler for them.
   @builtin_handlers %{"_lyn_mail_send" => &Lyn.Mail.Mailer.deliver_queued/2}
 
+  # (looked for first, the last one of them: making what is there takes locks, and rights that the app's user may not have)
   def ensure_tables(connection \\ nil) do
     conn = connection || default_connection()
+    if Schema.has_table?(@progress_table, conn), do: :ok, else: create_tables(conn)
+  end
 
+  defp create_tables(conn) do
     Schema.create(
       @jobs_table,
       fn t ->
@@ -309,42 +323,50 @@ defmodule Lyn.Queue do
 
     ensure_tables(conn)
 
-    Db.transaction(
-      fn ->
-        row =
-          Db.table(@jobs_table, conn)
-          |> Query.where("queue", queue)
-          |> Query.where("available_at", "<=", now)
-          |> Query.where(fn q ->
-            q |> Query.where_null("reserved_at") |> Query.or_where("reserved_at", "<=", stale_before)
-          end)
-          |> Query.order_by("priority", "DESC")
-          |> Query.order_by("available_at", "ASC")
-          |> Query.order_by("id", "ASC")
-          |> Query.first()
+    case Db.transaction(fn -> claim(queue, conn, worker_id, now, stale_before) end, connection: conn) do
+      # (one that ended its worker each time: it would never be done, and nothing behind it either)
+      {:used_up, job, _error} ->
+        publish_state(job, %{"status" => "failed", "error" => @failed})
+        reserve(queue, opts)
 
-        case row do
-          nil ->
-            nil
+      job ->
+        job
+    end
+  end
 
-          r ->
-            affected =
-              Db.statement(
-                "UPDATE \"#{@jobs_table}\" SET \"reserved_at\" = ?, \"reserved_by\" = ?, \"attempts\" = \"attempts\" + 1 WHERE \"id\" = ? AND (\"reserved_at\" IS NULL OR \"reserved_at\" <= ?)",
-                [now, worker_id, r["id"], stale_before],
-                conn
-              )
+  defp claim(queue, conn, worker_id, now, stale_before) do
+    row =
+      Db.table(@jobs_table, conn)
+      |> Query.where("queue", queue)
+      |> Query.where("available_at", "<=", now)
+      |> Query.where(fn q ->
+        q |> Query.where_null("reserved_at") |> Query.or_where("reserved_at", "<=", stale_before)
+      end)
+      |> Query.order_by("priority", "DESC")
+      |> Query.order_by("available_at", "ASC")
+      |> Query.order_by("id", "ASC")
+      |> Query.first()
 
-            if affected == 1 do
-              updated = Db.table(@jobs_table, conn) |> Query.find(r["id"])
-              Job.from_row(updated, conn)
-            else
-              nil
-            end
-        end
-      end,
-      connection: conn
-    )
+    affected =
+      if row do
+        Db.statement(
+          "UPDATE \"#{@jobs_table}\" SET \"reserved_at\" = ?, \"reserved_by\" = ?, \"attempts\" = \"attempts\" + 1 WHERE \"id\" = ? AND (\"reserved_at\" IS NULL OR \"reserved_at\" <= ?)",
+          [now, worker_id, row["id"], stale_before],
+          conn
+        )
+      end
+
+    if affected == 1 do
+      job = Db.table(@jobs_table, conn) |> Query.find(row["id"]) |> Job.from_row(conn)
+
+      if job.attempts > job.max_attempts do
+        error = "The worker ended each time it ran this job"
+        move_to_failed(%{job | attempts: job.attempts - 1}, job.attempts, "Lyn.Queue.WorkerEnded", error, "", now)
+        {:used_up, job, error}
+      else
+        job
+      end
+    end
   end
 
   def extend_lease(%Job{} = job, now \\ nil) do
@@ -371,7 +393,8 @@ defmodule Lyn.Queue do
   end
 
   def work(queues \\ "default", opts \\ []) do
-    q_list = queues |> to_string() |> String.split(",") |> Enum.map(&String.trim/1) |> Enum.reject(&(&1 == ""))
+    # (a list for names that may have a comma in them)
+    q_list = if is_list(queues), do: queues, else: queues |> to_string() |> String.split(",") |> Enum.map(&String.trim/1) |> Enum.reject(&(&1 == ""))
     sleep_ms = max(10, trunc(Keyword.get(opts, :sleep_ms, 250)))
     max_jobs = max(0, trunc(Keyword.get(opts, :max_jobs, 0)))
     stop_when_empty = !!Keyword.get(opts, :stop_when_empty, false)
@@ -405,68 +428,141 @@ defmodule Lyn.Queue do
   end
 
   defp run_claimed_job(%Job{} = job, opts) do
-    now = Keyword.get(opts, :now) || System.system_time(:second)
-    handlers = State.get_global(@ns, :handlers, %{})
+    # (within a transaction, as a test may have one open, in this process: it is this process's transaction)
+    run = if Db.in_transaction?(job.connection), do: &caught/1, else: &in_own_process/1
 
-    try do
-      handler =
-        Map.get(handlers, job.name) || Map.get(@builtin_handlers, job.name) ||
-          raise RuntimeError, "No queue handler registered for job '#{job.name}'"
+    case run.(fn -> call_handler(job) end) do
+      {:ok, result} ->
+        # (outside of what can fail the job: its work is done, and mustn't be done again)
+        finish_success(job, result, ended_at(opts))
+        :processed
 
-      res =
-        case :erlang.fun_info(handler, :arity) do
-          {:arity, 2} -> handler.(job.payload, job)
-          {:arity, 1} -> handler.(job.payload)
-          _ -> handler.()
-        end
-
-      finish_success(job, res, now)
-      :processed
-    rescue
-      e ->
-        finish_failure(job, e, __STACKTRACE__, now)
+      {:error, kind, reason, stack} ->
+        finish_failure(job, kind, reason, stack, ended_at(opts))
         :failed
     end
   end
 
-  defp finish_success(%Job{} = job, result, now) do
-    Db.transaction(
-      fn ->
-        deleted =
-          Db.table(@jobs_table, job.connection)
-          |> Query.where("id", job.id)
-          |> Query.where("attempts", job.attempts)
-          |> Query.where("reserved_by", job.reserved_by)
-          |> Query.delete()
+  defp ended_at(opts), do: Keyword.get(opts, :now) || System.system_time(:second)
 
-        if deleted == 1 do
-          if job.unique_key do
-            Db.table(@unique_table, job.connection)
-            |> Query.where("queue", job.queue)
-            |> Query.where("unique_key", job.unique_key)
-            |> Query.delete()
-          end
+  defp call_handler(%Job{} = job) do
+    handlers = State.get_global(@ns, :handlers, %{})
 
-          if Db.table(@progress_table, job.connection) |> Query.where("job_id", job.id) |> Query.exists?() do
-            updates = %{"status" => "completed", "progress" => 100, "updated_at" => now}
-            updates = if result != nil, do: Map.put(updates, "result", JSON.encode!(result)), else: updates
+    handler =
+      Map.get(handlers, job.name) || Map.get(@builtin_handlers, job.name) ||
+        raise RuntimeError, "No queue handler registered for job '#{job.name}'"
 
-            Db.table(@progress_table, job.connection)
-            |> Query.where("job_id", job.id)
-            |> Query.update(updates)
-          end
-        end
-      end,
-      connection: job.connection
-    )
-
-    safe_live_publish("job:#{job.id}", %{"status" => "completed", "progress" => 100}, job.connection)
+    case :erlang.fun_info(handler, :arity) do
+      {:arity, 2} -> handler.(job.payload, job)
+      {:arity, 1} -> handler.(job.payload)
+      _ -> handler.()
+    end
   end
 
-  defp finish_failure(%Job{} = job, exception, stacktrace, now) do
-    err_class = inspect(exception.__struct__)
-    err_msg = Exception.message(exception)
-    trace = Exception.format_stacktrace(stacktrace)
+  defp caught(fun) do
+    {:ok, fun.()}
+  catch
+    kind, reason -> {:error, kind, reason, __STACKTRACE__}
+  end
+
+  # A crash of what the job is linked to ends that process, not the worker. When the worker is stopped, the job is stopped too
+  defp in_own_process(fun) do
+    worker = self()
+    callers = [worker | Process.get(:"$callers", [])]
+
+    {pid, monitor} =
+      spawn_monitor(fn ->
+        Process.put(:"$callers", callers)
+        job = self()
+
+        spawn(fn ->
+          both = {Process.monitor(worker), Process.monitor(job)}
+
+          receive do
+            {:DOWN, ref, :process, _, _} -> if ref == elem(both, 0), do: Process.exit(job, :kill)
+          end
+        end)
+
+        exit({__MODULE__, caught(fun)})
+      end)
+
+    receive do
+      {:DOWN, ^monitor, :process, ^pid, {__MODULE__, ended}} -> ended
+      {:DOWN, ^monitor, :process, ^pid, reason} -> {:error, :exit, reason, []}
+    end
+  end
+
+  defp finish_success(%Job{} = job, result, now) do
+    Db.transaction(fn -> remove(job, job.attempts) end, connection: job.connection)
+    written = encoded(result)
+
+    noted("the end of job #{job.id}", fn ->
+      updates = %{"status" => "completed", "progress" => 100, "updated_at" => now}
+      note_progress(job, if(written, do: Map.put(updates, "result", written), else: updates))
+    end)
+
+    publish_state(job, %{"status" => "completed", "progress" => 100})
+  end
+
+  # What a job returns may be anything ({:ok, 1}): what JSON can't write isn't kept
+  defp encoded(nil), do: nil
+
+  defp encoded(result) do
+    JSON.encode!(result)
+  rescue
+    _ -> nil
+  end
+
+  # Whether the job was still this worker's
+  defp remove(%Job{} = job, attempts) do
+    deleted =
+      Db.table(@jobs_table, job.connection)
+      |> Query.where("id", job.id)
+      |> Query.where("attempts", attempts)
+      |> Query.where("reserved_by", job.reserved_by)
+      |> Query.delete()
+
+    if deleted == 1 and job.unique_key do
+      Db.table(@unique_table, job.connection)
+      |> Query.where("queue", job.queue)
+      |> Query.where("unique_key", job.unique_key)
+      |> Query.delete()
+    end
+
+    deleted == 1
+  end
+
+  defp note_progress(%Job{} = job, values) do
+    Db.table(@progress_table, job.connection) |> Query.where("job_id", job.id) |> Query.update(values)
+  end
+
+  defp move_to_failed(%Job{} = job, attempts, class, message, trace, now) do
+    if remove(job, attempts) do
+      Db.table(@failed_table, job.connection)
+      |> Query.insert(%{
+        "queue" => job.queue,
+        "name" => job.name,
+        "payload" => JSON.encode!(job.payload),
+        "attempts" => job.attempts,
+        "exception_class" => class,
+        "error_message" => message,
+        "trace" => trace,
+        "failed_at" => now
+      })
+
+      note_progress(job, %{"status" => "failed", "error" => message, "updated_at" => now})
+    end
+  end
+
+  defp finish_failure(%Job{} = job, kind, reason, stacktrace, now) do
+    {err_class, err_msg} =
+      case Failure.of(kind, reason, stacktrace) do
+        %Failure{message: message} -> {"#{kind}", message}
+        exception -> {inspect(exception.__struct__), Exception.message(exception)}
+      end
+
+    # (a stack holds the arguments of the call that failed, passwords too)
+    trace = stacktrace |> Lyn.Dev.Mask.stack() |> Exception.format_stacktrace()
 
     if job.attempts < job.max_attempts do
       base = State.get_global(@ns, :backoff_base, 5)
@@ -483,55 +579,25 @@ defmodule Lyn.Queue do
         "last_error" => "#{err_class}: #{err_msg}"
       })
 
-      if Db.table(@progress_table, job.connection) |> Query.where("job_id", job.id) |> Query.exists?() do
-        Db.table(@progress_table, job.connection)
-        |> Query.where("job_id", job.id)
-        |> Query.update(%{"status" => "pending", "error" => err_msg, "updated_at" => now})
-      end
-
-      safe_live_publish("job:#{job.id}", %{"status" => "pending", "error" => err_msg}, job.connection)
+      noted("the failure of job #{job.id}", fn -> note_progress(job, %{"status" => "pending", "error" => err_msg, "updated_at" => now}) end)
+      publish_state(job, %{"status" => "pending", "error" => @failed})
     else
-      Db.transaction(
-        fn ->
-          deleted =
-            Db.table(@jobs_table, job.connection)
-            |> Query.where("id", job.id)
-            |> Query.where("attempts", job.attempts)
-            |> Query.where("reserved_by", job.reserved_by)
-            |> Query.delete()
-
-          if deleted == 1 do
-            if job.unique_key do
-              Db.table(@unique_table, job.connection)
-              |> Query.where("queue", job.queue)
-              |> Query.where("unique_key", job.unique_key)
-              |> Query.delete()
-            end
-
-            Db.table(@failed_table, job.connection)
-            |> Query.insert(%{
-              "queue" => job.queue,
-              "name" => job.name,
-              "payload" => JSON.encode!(job.payload),
-              "attempts" => job.attempts,
-              "exception_class" => err_class,
-              "error_message" => err_msg,
-              "trace" => trace,
-              "failed_at" => now
-            })
-
-            if Db.table(@progress_table, job.connection) |> Query.where("job_id", job.id) |> Query.exists?() do
-              Db.table(@progress_table, job.connection)
-              |> Query.where("job_id", job.id)
-              |> Query.update(%{"status" => "failed", "error" => err_msg, "updated_at" => now})
-            end
-          end
-        end,
-        connection: job.connection
-      )
-
-      safe_live_publish("job:#{job.id}", %{"status" => "failed", "error" => err_msg}, job.connection)
+      Db.transaction(fn -> move_to_failed(job, job.attempts, err_class, err_msg, trace, now) end, connection: job.connection)
+      publish_state(job, %{"status" => "failed", "error" => @failed})
     end
+  end
+
+  defp publish_state(%Job{} = job, payload), do: Live.publish_for_write("job:#{job.id}", payload, "progress", job.connection)
+
+  # For notes about a job, never its work: one that can't be written is logged
+  @doc false
+  def noted(what, fun) do
+    fun.()
+    :ok
+  rescue
+    e ->
+      Logger.warning("[lyn] Queue: #{what} couldn't be written. #{Lyn.Dev.Mask.reason(e)}")
+      :ok
   end
 
   def report_progress(job_id, percent, message \\ nil, result \\ nil, queue \\ "default", name \\ "", conn \\ nil, now \\ nil) do
@@ -539,7 +605,7 @@ defmodule Lyn.Queue do
     ts = now || System.system_time(:second)
     ttl = State.get_global(@ns, :progress_ttl, 3600)
     pct = min(100, max(0, trunc(percent)))
-    res_json = if result != nil, do: JSON.encode!(result), else: nil
+    res_json = encoded(result)
 
     ensure_tables(c)
 
@@ -562,10 +628,13 @@ defmodule Lyn.Queue do
       })
     end
 
-    safe_live_publish("job:#{job_id}", %{"status" => "running", "progress" => pct, "message" => message}, c)
-    :ok
+    Live.publish_for_write("job:#{job_id}", %{"status" => "running", "progress" => pct, "message" => message}, "progress", c)
   end
 
+  @doc """
+  How far a job is, for pages. `"error"` says only that it failed, while developing too: who asks isn't known here, and an
+  exception may name hosts, paths and values. It is in Studio, `failed/2` and the log.
+  """
   def progress(job_id, connection \\ nil) do
     c = connection || default_connection()
 
@@ -587,7 +656,7 @@ defmodule Lyn.Queue do
                 "progress" => 0,
                 "message" => nil,
                 "result" => nil,
-                "error" => j["last_error"],
+                "error" => j["last_error"] && @failed,
                 "updatedAt" => j["reserved_at"] || j["created_at"]
               }
           end
@@ -601,7 +670,7 @@ defmodule Lyn.Queue do
             "progress" => row["progress"],
             "message" => row["message"],
             "result" => row["result"] && (case JSON.decode(row["result"]) do {:ok, v} -> v; _ -> row["result"] end),
-            "error" => row["error"],
+            "error" => row["error"] && @failed,
             "updatedAt" => row["updated_at"]
           }
       end
@@ -616,6 +685,7 @@ defmodule Lyn.Queue do
     else
       Db.table(@progress_table, c)
       |> Query.order_by("updated_at", "DESC")
+      |> Query.order_by("id", "DESC")
       |> Query.limit(limit)
       |> Query.get()
       |> Enum.map(fn row ->
@@ -626,6 +696,7 @@ defmodule Lyn.Queue do
           "status" => row["status"],
           "progress" => row["progress"],
           "message" => row["message"],
+          "result" => row["result"] && (case JSON.decode(row["result"]) do {:ok, v} -> v; _ -> row["result"] end),
           "error" => row["error"],
           "updatedAt" => row["updated_at"]
         }
@@ -640,13 +711,24 @@ defmodule Lyn.Queue do
     if not initialized?(c) do
       %{"pending" => 0, "delayed" => 0, "reserved" => 0, "failed" => 0, "queues" => %{}}
     else
-      jobs = Db.table(@jobs_table, c) |> Query.get()
-      reserved = Enum.count(jobs, &(&1["reserved_at"] != nil))
-      delayed = Enum.count(jobs, &(&1["reserved_at"] == nil and (&1["available_at"] || 0) > ts))
-      pending = Enum.count(jobs, &(&1["reserved_at"] == nil and (&1["available_at"] || 0) <= ts))
-      failed_cnt = Db.table(@failed_table, c) |> Query.count()
-      queues = Enum.frequencies_by(jobs, &(&1["queue"] || "default"))
-      %{"pending" => pending, "delayed" => delayed, "reserved" => reserved, "failed" => failed_cnt, "queues" => queues}
+      rows =
+        Db.select(
+          "SELECT \"queue\", COUNT(*) AS jobs, COUNT(\"reserved_at\") AS reserved," <>
+            " SUM(CASE WHEN \"reserved_at\" IS NULL AND \"available_at\" > ? THEN 1 ELSE 0 END) AS delayed" <>
+            " FROM \"#{@jobs_table}\" GROUP BY \"queue\"",
+          [ts],
+          c
+        )
+
+      total = fn key -> rows |> Enum.map(& &1[key]) |> Enum.sum() end
+
+      %{
+        "pending" => total.("jobs") - total.("reserved") - total.("delayed"),
+        "delayed" => total.("delayed"),
+        "reserved" => total.("reserved"),
+        "failed" => Db.table(@failed_table, c) |> Query.count(),
+        "queues" => Map.new(rows, &{&1["queue"] || "default", &1["jobs"]})
+      }
     end
   end
 
@@ -668,35 +750,60 @@ defmodule Lyn.Queue do
     if not initialized?(c) do
       []
     else
-      Db.table(@failed_table, c) |> Query.order_by("failed_at", "DESC") |> Query.limit(limit) |> Query.get()
+      Db.table(@failed_table, c) |> Query.order_by("failed_at", "DESC") |> Query.order_by("id", "DESC") |> Query.limit(limit) |> Query.get()
     end
   end
 
   def retry(failed_id, connection \\ nil, now \\ nil) do
+    retry_failed(failed_id, connection, now) || raise(RuntimeError, "Failed job #{failed_id} not found")
+  end
+
+  @doc "Puts a failed job back into its queue and gives the new job's id, or nil when no failed job has this id (any more)."
+  def retry_failed(failed_id, connection \\ nil, now \\ nil) do
     c = connection || default_connection()
     ts = now || System.system_time(:second)
-    ensure_tables(c)
 
-    Db.transaction(
-      fn ->
-        row = Db.table(@failed_table, c) |> Query.find(failed_id) || raise(RuntimeError, "Failed job #{failed_id} not found")
-        payload = case JSON.decode(row["payload"] || "{}") do {:ok, m} -> m; _ -> %{} end
-        new_id = dispatch(row["name"], payload, queue: row["queue"], connection: c, now: ts)
-        Db.table(@failed_table, c) |> Query.where("id", failed_id) |> Query.delete()
-        new_id
-      end,
-      connection: c
-    )
+    if initialized?(c) do
+      # (inside the transaction: of two who ask at once, one finds it gone)
+      Db.transaction(
+        fn ->
+          with %{} = row <- failed_row(failed_id, c) do
+            payload = case JSON.decode(row["payload"] || "{}") do {:ok, m} -> m; _ -> %{} end
+            new_id = dispatch(row["name"], payload, queue: row["queue"], connection: c, now: ts)
+            Db.table(@failed_table, c) |> Query.where("id", row["id"]) |> Query.delete()
+            new_id
+          end
+        end,
+        connection: c
+      )
+    end
   end
+
+  # Ids are compared as texts: the database would take "7.0" or 7.0 for 7
+  defp failed_row(id, c) when is_integer(id) or is_binary(id) do
+    if not String.contains?(to_string(id), <<0>>) do
+      case Db.table(@failed_table, c) |> Query.where("id", id) |> Query.first() do
+        %{"id" => found} = row -> if to_string(found) == to_string(id), do: row
+        nil -> nil
+      end
+    end
+  end
+
+  defp failed_row(_, _), do: nil
 
   def retry_all(connection \\ nil) do
     c = connection || default_connection()
-    failed(500, c) |> Enum.map(&retry(&1["id"], c))
+    failed(500, c) |> Enum.map(&retry_failed(&1["id"], c)) |> Enum.reject(&is_nil/1)
   end
 
   def forget(failed_id, connection \\ nil) do
     c = connection || default_connection()
-    if not initialized?(c), do: false, else: (Db.table(@failed_table, c) |> Query.where("id", failed_id) |> Query.delete()) > 0
+
+    with true <- initialized?(c), %{"id" => id} <- failed_row(failed_id, c) do
+      (Db.table(@failed_table, c) |> Query.where("id", id) |> Query.delete()) > 0
+    else
+      _ -> false
+    end
   end
 
   def flush_failed(connection \\ nil) do
@@ -763,15 +870,8 @@ defmodule Lyn.Queue do
     :ok
   end
 
-  defp default_connection, do: State.get_global(@ns, :connection, "default")
+  @doc "The name of the database connection that jobs are kept in."
+  def connection, do: State.get_global(@ns, :connection, "default")
 
-  defp safe_live_publish(channel, payload, conn) do
-    if Code.ensure_loaded?(Live) do
-      try do
-        Live.publish(channel, payload, "progress", conn)
-      rescue
-        _ -> :ok
-      end
-    end
-  end
+  defp default_connection, do: connection()
 end

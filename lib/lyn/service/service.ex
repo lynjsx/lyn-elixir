@@ -221,6 +221,9 @@ defmodule Lyn.Service.ServiceAuth do
     end
   end
 
+  @doc "Whether this service can sign what it asks of others: it has a key of its own, or one they share."
+  def signs?, do: signing_private_key() != nil or service_hmac_key() not in [nil, ""]
+
   defp signing_private_key do
     State.get_global(@ns, :ed25519_priv) || Env.raw("LYN_SERVICE_SIGNING_KEY")
   end
@@ -283,6 +286,10 @@ defmodule Lyn.Service.Mesh do
 
   @ns :mesh
   @max_hops 4
+  @timeout 15.0
+
+  @doc "The seconds that another service has to answer."
+  def timeout, do: @timeout
 
   def configure(self_name, services, opts \\ []) when is_map(services) do
     State.put_global(@ns, :self_name, self_name && to_string(self_name))
@@ -378,7 +385,7 @@ defmodule Lyn.Service.Mesh do
            body: body,
            # Where services are is the operator's configuration: these addresses and no others
            allow_hosts: [base_url],
-           timeout: 15.0,
+           timeout: @timeout,
            sender: sender
          ) do
       {:ok, %{status: status, body: resp_body}} when status in 200..499 ->

@@ -1,17 +1,19 @@
 alias Lyn.{Auth, Db}
 alias Lyn.Db.Migrator
 
+root = Path.expand("..", __DIR__)
+
 coop_data_dir =
   case System.get_env("COOP_DATA_DIR") do
     d when is_binary(d) and d != "" -> String.trim_trailing(d, "/")
-    _ -> Path.join(__DIR__, "data")
+    _ -> Path.join(root, "database")
   end
 
 File.mkdir_p!(coop_data_dir)
 
 if not Db.has_connection?() do
   Db.connect("sqlite:" <> Path.join(coop_data_dir, "coop.sqlite"), wal: true)
-  Migrator.new(Path.join(__DIR__, "database/migrations")) |> Migrator.migrate()
+  Migrator.new(Path.join(root, "database/migrations")) |> Migrator.migrate()
 end
 
 Auth.configure(

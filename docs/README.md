@@ -9,6 +9,7 @@ New here? Read [Getting Started](getting-started.md), then [Components](componen
 | Guide | About |
 | --- | --- |
 | [Getting Started](getting-started.md) | Install, first page, `lyn.json`, the bootstrap file, `.env`, production |
+| [Project Structure](project-structure.md) | The folders, every key of `lyn.json`, and upgrading an older project |
 | [Snippets](snippets.md) | Short answers: forms, search, dialogs, tabs, downloads |
 | [Command Line](cli.md) | Every `lynx` command |
 

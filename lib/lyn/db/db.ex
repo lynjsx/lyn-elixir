@@ -9,7 +9,11 @@ defmodule Lyn.Db do
   alias Lyn.Db.{Query, SqlitePort}
 
   @ns :db
+  # The code of priv/lyn_sqlite_port for a database file that another one took the place of
+  @replaced -3
   @max_query_log 500
+  @max_logged_sql 420_000
+  @max_logged_text 65_536
 
   defmodule Error do
     defexception [:message, :code]
@@ -20,7 +24,9 @@ defmodule Lyn.Db do
     name = Keyword.get(opts, :name, "default") |> to_string()
     wal = Keyword.get(opts, :wal, false)
     disconnect(name)
-    State.put_global(@ns, {:config, name}, %{dsn: from_project(dsn), wal: wal, driver: parse_driver(dsn)})
+    # (registered again, it keeps its place in `connections/0`)
+    place = with(%{place: place} <- State.get_global(@ns, {:config, name}), do: place) || System.unique_integer([:monotonic])
+    State.put_global(@ns, {:config, name}, %{dsn: from_project(dsn), wal: wal, driver: parse_driver(dsn), place: place})
     :ok
   end
 
@@ -53,6 +59,16 @@ defmodule Lyn.Db do
     end
 
     :ok
+  end
+
+  @doc "Whether the database is a SQLite file that nothing has made yet: asking it for tables would make it."
+  def not_made_yet?(name \\ "default") do
+    with nil <- State.get_global(@ns, {:conn, name}), %{driver: "sqlite", dsn: dsn} <- State.get_global(@ns, {:config, name}) do
+      path = sqlite_path(dsn)
+      path not in ["", ":memory:"] and not String.starts_with?(path, "file:") and not File.exists?(path)
+    else
+      _ -> false
+    end
   end
 
   def has_connection?(name \\ "default") do
@@ -90,6 +106,15 @@ defmodule Lyn.Db do
     end
   end
 
+  @doc """
+  The connections the app registered, the default one first and then as registered, each with the driver its settings name:
+  `[{"default", "sqlite"}]`. Opens none of them.
+  """
+  def connections do
+    found = for {{:config, name}, config} <- State.list_global(@ns), do: {name != "default", config.place, name, config.driver}
+    for {_, _, name, driver} <- Enum.sort(found), do: {name, driver}
+  end
+
   def table(table_name, connection \\ "default") do
     Query.new(table_name, connection)
   end
@@ -125,7 +150,9 @@ defmodule Lyn.Db do
     disconnect(nil)
     State.clear_global(@ns)
     State.pdelete(:lyn_db_tx_depth)
+    State.pdelete(:lyn_db_tx_on)
     State.pdelete(:lyn_db_after_commit)
+    State.pdelete(:lyn_db_after_end)
     State.pdelete(:lyn_db_query_log_req)
     :ok
   end
@@ -154,10 +181,9 @@ defmodule Lyn.Db do
 
   def exec_raw(sql, connection \\ "default") when is_binary(sql) do
     check_no_nul!(sql, "SQL")
-    conn = ensure_connected!(to_string(connection))
     t0 = System.monotonic_time(:microsecond)
 
-    case SqlitePort.exec_raw(conn.pid, sql) do
+    case ask(to_string(connection), &SqlitePort.exec_raw(&1, sql, statement_ms())) do
       {:ok, res} ->
         record_query_log(to_string(connection), sql, [], t0, res.changes)
         res
@@ -167,14 +193,69 @@ defmodule Lyn.Db do
     end
   end
 
+  @doc """
+  One statement that only reads, for looking around: the database refuses it when it writes, and it is stopped after
+  `:timeout` milliseconds (10 000). Keeps the first `:keep` rows (200), each a list of values in the order of `columns`;
+  `count` is how many there were.
+  """
+  def read(sql, opts \\ []) when is_binary(sql) do
+    check_no_nul!(sql, "SQL")
+    conn_name = opts |> Keyword.get(:connection, "default") |> to_string()
+    t0 = System.monotonic_time(:microsecond)
+
+    case ask(conn_name, &SqlitePort.read(&1, sql, Keyword.get(opts, :keep, 200), Keyword.get(opts, :timeout, 10_000))) do
+      {:ok, res} ->
+        record_query_log(conn_name, sql, [], t0, res.count)
+        res
+
+      {:error, {code, msg}} ->
+        raise Error, message: msg, code: code
+    end
+  end
+
+  @doc """
+  SQL that somebody typed, for Studio's SQL Runner: how many rows it changed. It is stopped after `:timeout` milliseconds
+  (30 000). A transaction that it leaves open is rolled back, which is an error with the code `left_open/0`.
+  """
+  def typed(sql, opts \\ []) when is_binary(sql) do
+    check_no_nul!(sql, "SQL")
+    conn_name = opts |> Keyword.get(:connection, "default") |> to_string()
+    t0 = System.monotonic_time(:microsecond)
+
+    case ask(conn_name, &SqlitePort.typed(&1, sql, Keyword.get(opts, :timeout, 30_000))) do
+      {:ok, res} ->
+        record_query_log(conn_name, sql, [], t0, res.changes)
+        res.changes
+
+      {:error, {code, msg}} ->
+        raise Error, message: msg, code: code
+    end
+  end
+
+  @doc false
+  def left_open, do: -4
+
+  @doc "Runs `fun` without the 30 seconds that a statement may take otherwise: for work such as an index of a large table."
+  def without_time_limit(fun) when is_function(fun, 0) do
+    before = State.pget(:lyn_db_statement_ms)
+    State.pput(:lyn_db_statement_ms, 0)
+
+    try do
+      fun.()
+    after
+      if before == nil, do: State.pdelete(:lyn_db_statement_ms), else: State.pput(:lyn_db_statement_ms, before)
+    end
+  end
+
+  defp statement_ms, do: State.pget(:lyn_db_statement_ms, 30_000)
+
   defp execute_query(sql, bindings, connection) when is_binary(sql) and is_list(bindings) do
     check_no_nul!(sql, "SQL")
     clean_bindings = check_bindings!(bindings)
     conn_name = to_string(connection)
-    conn = ensure_connected!(conn_name)
     t0 = System.monotonic_time(:microsecond)
 
-    case SqlitePort.query(conn.pid, sql, clean_bindings) do
+    case ask(conn_name, &SqlitePort.query(&1, sql, clean_bindings, statement_ms())) do
       {:ok, res} ->
         row_count = if res.columns != [], do: length(res.rows), else: res.changes
         record_query_log(conn_name, sql, clean_bindings, t0, row_count)
@@ -200,6 +281,9 @@ defmodule Lyn.Db do
       v when is_binary(v) ->
         check_no_nul!(v, "SQL binding")
         v
+
+      v when is_integer(v) and v not in -0x8000000000000000..0x7FFFFFFFFFFFFFFF ->
+        raise ArgumentError, "SQL binding is too large for a 64-bit integer: #{v}"
 
       v when is_integer(v) or is_float(v) or is_nil(v) ->
         v
@@ -237,7 +321,7 @@ defmodule Lyn.Db do
 
     case attempt_transaction(fun, conn, begin_sql) do
       {:ok, result} ->
-        run_after_commit_callbacks(take_after_commit(conn, 1))
+        run_callbacks(take_after_commit(conn, 1) ++ take_after_end(conn))
         result
 
       {:error, %Error{} = e, stacktrace} ->
@@ -246,6 +330,7 @@ defmodule Lyn.Db do
           Process.sleep(backoff_ms)
           run_outer_transaction(fun, conn, max_attempts, immediate, try_num + 1)
         else
+          undo(fn -> run_callbacks(take_after_end(conn)) end)
           reraise e, stacktrace
         end
     end
@@ -253,7 +338,8 @@ defmodule Lyn.Db do
 
   # Whatever ends the function, also a throw or an exit, the transaction ends with it
   defp attempt_transaction(fun, conn, begin_sql) do
-    control(&SqlitePort.begin/2, begin_sql, conn)
+    pid = control(&SqlitePort.begin/2, begin_sql, conn)
+    State.pput(:lyn_db_tx_on, Map.put(State.pget(:lyn_db_tx_on, %{}), conn, pid))
     set_tx_level(conn, 1)
 
     try do
@@ -268,8 +354,12 @@ defmodule Lyn.Db do
         set_tx_level(conn, 0)
 
         case {kind, reason} do
-          {:error, %Error{} = e} -> {:error, e, __STACKTRACE__}
-          _ -> :erlang.raise(kind, reason, __STACKTRACE__)
+          {:error, %Error{} = e} ->
+            {:error, e, __STACKTRACE__}
+
+          _ ->
+            undo(fn -> run_callbacks(take_after_end(conn)) end)
+            :erlang.raise(kind, reason, __STACKTRACE__)
         end
     end
   rescue
@@ -312,12 +402,15 @@ defmodule Lyn.Db do
 
   # BEGIN, COMMIT and ROLLBACK go to the port as such: it keeps other processes out in between
   defp control(send, sql, conn_name) do
-    conn = ensure_connected!(conn_name)
     t0 = System.monotonic_time(:microsecond)
 
-    case send.(conn.pid, sql) do
-      {:ok, res} -> record_query_log(conn_name, sql, [], t0, res.changes)
-      {:error, {code, msg}} -> raise Error, message: msg, code: code
+    case ask(conn_name, fn pid -> with({:ok, res} <- send.(pid, sql), do: {:ok, {pid, res}}) end) do
+      {:ok, {pid, res}} ->
+        record_query_log(conn_name, sql, [], t0, res.changes)
+        pid
+
+      {:error, {code, msg}} ->
+        raise Error, message: msg, code: code
     end
   end
 
@@ -364,6 +457,27 @@ defmodule Lyn.Db do
     :ok
   end
 
+  # Called when the transaction of this process on `conn` is over, also when it was rolled back; at once when there is none.
+  # For what isn't part of it, and mustn't go with it.
+  @doc false
+  def after_end(callback, conn) when is_function(callback, 0) do
+    conn = to_string(conn)
+
+    if in_transaction?(conn) do
+      State.pput(:lyn_db_after_end, Map.update(State.pget(:lyn_db_after_end, %{}), conn, [callback], &(&1 ++ [callback])))
+    else
+      callback.()
+    end
+
+    :ok
+  end
+
+  defp take_after_end(conn) do
+    {callbacks, rest} = Map.pop(State.pget(:lyn_db_after_end, %{}), conn, [])
+    State.pput(:lyn_db_after_end, rest)
+    callbacks
+  end
+
   defp bubble_after_commit(conn, from_level, to_level) do
     all = State.pget(:lyn_db_after_commit, %{})
     {cbs, rest} = Map.pop(all, {conn, from_level}, [])
@@ -390,7 +504,7 @@ defmodule Lyn.Db do
     State.pput(:lyn_db_after_commit, Map.delete(all, {conn, level}))
   end
 
-  defp run_after_commit_callbacks(callbacks) do
+  defp run_callbacks(callbacks) do
     first_err =
       Enum.reduce(callbacks, nil, fn cb, err ->
         try do
@@ -475,8 +589,8 @@ defmodule Lyn.Db do
 
       entry = %{
         "connection" => conn_name,
-        "sql" => sql,
-        "bindings" => bindings,
+        "sql" => short(sql, @max_logged_sql),
+        "bindings" => Enum.map(bindings, &logged/1),
         "durationMs" => dur_ms,
         "rows" => rows,
         "time" => System.system_time(:millisecond) / 1000.0
@@ -491,18 +605,54 @@ defmodule Lyn.Db do
     end
   end
 
+  # (hundreds of statements with a whole file in them would stay in memory, and nobody is shown more than their start)
+  defp logged({:blob, bytes}), do: {:blob_size, byte_size(bytes)}
+  defp logged(text) when is_binary(text), do: short(text, @max_logged_text)
+  defp logged(value), do: value
+
+  defp short(text, most), do: if(byte_size(text) > most, do: text |> binary_part(0, most) |> :binary.copy(), else: text)
+
   defp ensure_connected!(name) do
+    on = if transaction_level(name) > 0, do: State.pget(:lyn_db_tx_on, %{})[name]
+    # The first half of a transaction went with its connection: the rest must not be written on another one
+    if on != nil and not Process.alive?(on), do: raise(Error, message: "The connection to the database was closed in the middle of a transaction", code: -1)
+
     case State.get_global(@ns, {:conn, name}) do
       %{pid: pid} = conn when is_pid(pid) ->
         if Process.alive?(pid) do
           conn
         else
-          open_from_config!(name)
+          open_once!(name)
         end
 
       _ ->
-        open_from_config!(name)
+        open_once!(name)
     end
+  end
+
+  # Another file in the place of the database's, such as a backup: the connection has ended with the old one, and what was asked
+  # is asked of the new one
+  defp ask(name, fun) do
+    pid = ensure_connected!(name).pid
+
+    case fun.(pid) do
+      {:error, {@replaced, _}} ->
+        SqlitePort.close(pid)
+        fun.(ensure_connected!(name).pid)
+
+      answer ->
+        answer
+    end
+  end
+
+  # Two requests may both be the first to use a connection: one opens it, and the other takes what that one opened
+  defp open_once!(name) do
+    :global.trans({{__MODULE__, name}, self()}, fn ->
+      case State.get_global(@ns, {:conn, name}) do
+        %{pid: pid} = conn when is_pid(pid) -> if Process.alive?(pid), do: conn, else: open_from_config!(name)
+        _ -> open_from_config!(name)
+      end
+    end, [node()])
   end
 
   defp open_from_config!(name) do
@@ -516,20 +666,19 @@ defmodule Lyn.Db do
 
         if path != ":memory:" and not String.starts_with?(path, "file:") do
           dir = Path.dirname(path)
-          if dir != "." and dir != "", do: File.mkdir_p!(dir)
+          if dir != "." and dir != "", do: _ = File.mkdir_p(dir)
         end
 
         wal = cfg.wal and path != ":memory:"
 
         pid =
           case Process.whereis(Lyn.Db.PortSupervisor) do
-            sup when is_pid(sup) ->
-              {:ok, p} = DynamicSupervisor.start_child(sup, {SqlitePort, path: path, wal: wal})
-              p
-
-            nil ->
-              {:ok, p} = SqlitePort.start_link(path: path, wal: wal)
-              p
+            sup when is_pid(sup) -> DynamicSupervisor.start_child(sup, {SqlitePort, path: path, wal: wal})
+            nil -> SqlitePort.start_link(path: path, wal: wal)
+          end
+          |> case do
+            {:ok, p} -> p
+            {:error, why} -> raise Error, message: "Can't open the database #{path}: #{open_problem(why)}", code: 14
           end
 
         conn = %{pid: pid, driver: "sqlite", dsn: cfg.dsn}
@@ -540,6 +689,10 @@ defmodule Lyn.Db do
         raise RuntimeError, "Database driver '#{other}' requires an external adapter; built-in zero-dep driver supports sqlite:"
     end
   end
+
+  defp open_problem({%{__exception__: true} = e, _}), do: Exception.message(e)
+  defp open_problem({_code, why}) when is_binary(why), do: why
+  defp open_problem(why), do: inspect(why)
 
   defp parse_driver(dsn) do
     case String.split(dsn, ":", parts: 2) do

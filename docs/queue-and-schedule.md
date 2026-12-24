@@ -66,6 +66,9 @@ lynx queue:failed
 lynx queue:retry 2       # or: lynx queue:retry all
 ```
 
+Each job runs in a process of its own. One that crashes, also because of something it started, is a failed job like any other, and the worker goes on. A job whose
+worker was stopped or killed in the middle of it is tried again, and moves to the failed jobs when that used up its attempts.
+
 A worker holds a job for 60 seconds. When it doesn't finish or call `Job.progress` in that time, another worker may take the job and do it again. Raise the time with `--lease=600` for slow jobs, and write handlers
 so that doing one twice does no harm.
 
@@ -138,10 +141,12 @@ end
 | --- | --- |
 | `status` | `"pending"`, `"running"`, `"completed"` or `"failed"` |
 | `progress`, `message` | From `Job.progress(job, percent, message)` |
-| `result` | What the handler returned |
-| `error` | The last exception's message. Think before you show it |
+| `result` | What the handler returned, or `nil` when JSON can't write it |
+| `error` | `The job failed`, or `nil`. The exception is in Studio, `Queue.failed/2` and the log. To tell people more, write it with `Job.progress` |
 
 It doesn't check who asks, so check in your own function, as `export_state` does.
+
+A note about progress never fails a job: one that can't be written is a warning in the log.
 
 ## Schedules
 
@@ -199,7 +204,13 @@ lynx schedule:list
   30 7 * * 1-5     daily-report [no-overlap]  next=2026-12-18T07:30:00Z
 ```
 
-A task runs inside the scheduler, so a slow one holds up the rest. `Schedule.job` only puts a job in the queue, and a worker does it.
+When the time of a task can't be read, such as `61 * * * *` or `daily_at(t, "25:00")`, the app starts all the same. The task never runs: `schedule:list` and Studio show why, and the scheduler reports it as failed.
+
+With both a day of the month and a weekday, either is enough: `0 9 13 * 5` is every 13th and every Friday. When one of the two starts with `*`, both have to fit, as in cron: `0 9 */2 * 5` is every Friday with an odd date.
+
+The tasks of a minute run one after the other, so a slow one holds up the rest, and is over when it is: minutes that pass meanwhile are skipped. `Schedule.job` only puts a job in the queue, and a worker does it. A task that fails or crashes is reported, and the others run.
+
+[Studio](studio.md#activity-what-the-app-does-when-nobody-looks) shows when each task runs next and how its last run went, and runs one at once.
 
 ## Common mistakes
 
@@ -208,4 +219,4 @@ A task runs inside the scheduler, so a slow one holds up the rest. `Schedule.job
 | `No queue handler registered for job 'export_orders'` | The worker's process doesn't know it. Register it in the bootstrap file, and restart the worker |
 | A job is done twice | It took longer than its lease. Call `Job.progress` along the way, or raise `--lease` |
 | Nothing happens | No worker runs, or it looks at another queue. `lynx queue:status` counts what is waiting |
-| `Cron expression must have 5 fields` | Seconds aren't supported |
+| `Cron expression must have 5 fields` as the reason why a task never runs | Seconds aren't supported |

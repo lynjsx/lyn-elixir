@@ -72,6 +72,10 @@ A map can be gone through as well. Each entry is a pair: `elem(p, 0)` is its key
 
 `Map.delete`, `drop`, `get`, `has_key?`, `keys`, `merge`, `put`, `take`, `update`, `values`.
 
+`++` and `List.*` need lists and `Map.*` needs a map, as on the server: `Map.put([1, 2], "x", 3)` or `%{"a" => 1} ++ [2]` stops the handler with an
+error in the browser's console that says what was given, and the state stays as it was. `nil` is neither a list nor a map: start with `state([])` or
+`state(%{})`.
+
 ## Numbers and checks
 
 `abs`, `ceil`, `div`, `floor`, `max`, `min`, `rem`, `round`, `trunc`, `Float.round`, `Float.to_string`, `Integer.to_string`.
@@ -135,6 +139,9 @@ The functions above give what Elixir gives, except for these:
 | --- | --- | --- |
 | `to_string(1.0)`, `"#{1.0}"` | `1.0` | `1`. JavaScript has one kind of number, so `is_integer(1.0)` is `true`. Use `number_format` |
 | `%{a: 1}["a"]` | `nil` | `1`: keys are always text in the browser |
+| `[a: 1] ++ [b: 2]` | a longer keyword list | an error: a keyword list is a map in the browser. Use `Map.merge` with maps |
+| `%{map \| "new" => 1}` | raises when `"new"` isn't in the map | adds it |
+| `Enum.map(nil, f)` and other `Enum` functions | raise | take `nil` as an empty list |
 | `Map.keys(map)` | sorted | in the order they were added |
 | `String.contains?(text, ["a", "b"])` | `true` if one fits | looks for `a,b`. `starts_with?` and `ends_with?` do take a list |
 | `String.split(text, ",", trim: true)`, `String.replace(a, b, c, global: false)` | | options are ignored |

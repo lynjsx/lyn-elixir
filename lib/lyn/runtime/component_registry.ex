@@ -151,6 +151,8 @@ defmodule Lyn.Runtime.ComponentRegistry do
         ComponentContext.wrap_output(ctx_ref, rendered)
       after
         State.pput(:lyn_comp_stack, stack)
+        # (the number that its live values begin at is for this page alone)
+        if stack == [], do: State.pdelete(:lyn_live_cursor)
         if in_block, do: State.pput(:lyn_comp_plain_depth, plain_depth)
         ComponentContext.cleanup(ctx_ref)
       end
@@ -201,6 +203,9 @@ defmodule Lyn.Runtime.ComponentRegistry do
       end
     end
   end
+
+  @doc "Whether the browser code of the page's components asks what the visitor may do. Only such a page needs the list, which is in the database."
+  def asks_for_permissions?, do: Enum.any?(used_components(), &String.contains?((get(&1) || %{})[:js] || "", ["is_allowed", "isAllowed"]))
 
   def reset do
     State.clear_global(@ns)

@@ -177,9 +177,9 @@ With `"navigation": "spa"` in `lyn.json`, the default, a click on a link to anot
 changed. Layouts, their islands and `context()` values stay. The address, the title, the scroll position and the back button work as with
 ordinary page loads, and everything still works without JavaScript.
 
-With `"navigation": "ssr"`, links load the whole page.
+With `"navigation": "mpa"`, links load the whole page. (`"ssr"`, its older name, works too.)
 
-Swapping pages takes two scripts on every page, about 10 KB compressed, which the browser keeps. With `"ssr"`, a page without interactive components has no script at all.
+Swapping pages takes two scripts on every page, about 10 KB compressed, which the browser keeps. With `"mpa"`, a page without interactive components has no script at all.
 
 A link is left to the browser when it has `target`, `download`, `rel="external"` or `data-reload`, when it goes to another site, or when the
 visitor holds a key to open a new tab. Add `data-reload` to links to files and to parts of your site that Lyn doesn't serve.

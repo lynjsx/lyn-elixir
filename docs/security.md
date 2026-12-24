@@ -30,12 +30,13 @@ end
 | Too many fields | Models take only the columns you allow. `validate!` returns only the keys you named |
 | Guessing passwords | 600,000 rounds of PBKDF2. The same time for unknown names. `@rate_limit` for your sign-in |
 | Stolen or fixed sessions | Random ids that change at sign-in, and are stored as hashes. Signing out ends a session on the server. Cookies are `HttpOnly`, `SameSite=Lax`, and `Secure` in production |
-| Open redirects | `Page.redirect` refuses other sites unless you say `external: true` |
+| Open redirects | `Page.redirect` and `Response.redirect` refuse other sites, however the address is written, unless you say `external: true` |
 | Line breaks in headers and mails | Refused |
 | Paths such as `../../etc/passwd` | Refused in `public/` and in storage, through links too. Files that begin with a dot aren't served |
 | Uploads that pretend | The type comes from the content. Stored files get a random name and a harmless ending |
 | Large or deep requests | 1 MB, or 50 MB for uploads; JSON up to 64 levels deep |
-| Requests that Lyn makes | Certificates are checked, redirects aren't followed. Addresses of this machine and of private networks are refused, except those that you configured for services, storage and live hubs. A host name that leads to such an address isn't noticed: check the URLs that visitors give you |
+| Requests that Lyn makes | Certificates are checked, redirects aren't followed. Addresses of this machine and of private networks are refused, also when a host name leads there, except those that you configured for services, storage and live hubs. A name is looked up once, and the request goes to the address that was checked |
+| Errors | Visitors never read what an exception says. While developing, only one at your own computer does, with passwords masked |
 | Development tools | Studio and hot reloading refuse to start in production. Studio, source maps and the console without a login are only for your own machine, and not for visitors of a tunnel or proxy that passes their address on. [Some pass on none](studio.md#tunnels-and-proxies) |
 
 ## Headers
@@ -86,7 +87,7 @@ With `LYN_ENV=production`:
 - `App.hot` and `App.studio` raise.
 - `lynx start` refuses to run without an `APP_KEY`, with a file that doesn't compile, or with a middleware it can't find.
 
-`APP_ENV` is read when `LYN_ENV` isn't set. Any other value, such as `staging`, means development, with none of this.
+`APP_ENV` is read when `LYN_ENV` isn't set. A name that Lyn doesn't know, such as `staging`, means production too, and the log says so. Names for development, with none of this, are `development`, `dev`, `local`, `test` and `testing`.
 
 ## Report a problem
 

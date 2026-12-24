@@ -24,10 +24,17 @@ defmodule Lyn.Compiler.FileCompiler do
      for static components and inline V3 source maps for dev mode.
   """
 
-  alias Lyn.Compiler.{ClientEmitter, CompiledFile, CompileError, Flow, JsxParser, SourceMap}
+  alias Lyn.Compiler.{ClientEmitter, CompiledFile, CompileError, Flow, JsxParser, SourceFile, SourceMap}
   alias Lyn.Compiler.JsxAst.{Attribute, Element, Expr, Text}
 
-  @doc "Compiles `.lynx` source string and returns `%CompiledFile{}`."
+  # What may stand above a function
+  @attributes [:route, :auth, :rate_limit, :middleware, :permission, :admin, :service, :component]
+
+  @doc """
+  Compiles `.lynx` source string and returns `%CompiledFile{}`. `inspect: fn ast, jsx_nodes -> ... end` gets the parsed code
+  and markup before any of it is compiled (literals in attributes such as `@admin` are evaluated while it is), and raises
+  for what it won't have.
+  """
   def compile_source(source, opts \\ []) when is_binary(source) do
     file = Keyword.get(opts, :file, "<eval>.lynx")
     namespace = Keyword.get(opts, :namespace, "App.Ui")
@@ -53,12 +60,15 @@ defmodule Lyn.Compiler.FileCompiler do
           raise CompileError, message: msg, file: file, line: line, column: col, offset: 0
       end
 
+    if look = Keyword.get(opts, :inspect), do: look.(ast, jsx_nodes)
+
     # 4. Unwrap optional `defmodule Mod do ... end`
     {actual_mod, actual_ns, body_stmts} = unwrap_module(ast, module_name, namespace)
 
     # 5. Collect top-level declarations (components + server functions + imports/aliases) with attributes
     {decls, preamble_asts} = collect_declarations(body_stmts, comp_names_set, actual_ns, file)
 
+    if actual_mod == module_name, do: refuse_same_module(file)
     refuse_same_names(decls, actual_ns, namespace, file)
 
     comp_map =
@@ -160,10 +170,12 @@ defmodule Lyn.Compiler.FileCompiler do
   end
 
   @doc """
-  What the Elixir compiler has against a compiled file, without starting to use it: mistakes, and calls of functions that
-  don't exist, as `[%{line, message}]`.
+  What the Elixir compiler has against a compiled file, without starting to use it: mistakes, calls of functions that don't
+  exist, and attributes that do nothing, as `[%{line, message}]`.
   """
-  def diagnose(%CompiledFile{elixir_code: code, file: file}) do
+  def diagnose(%CompiledFile{} = compiled), do: alone(compiled, fn -> diagnose_alone(compiled) end)
+
+  defp diagnose_alone(%CompiledFile{elixir_code: code, file: file}) do
     Code.compiler_options(ignore_module_conflict: true)
 
     {result, diagnostics} =
@@ -178,7 +190,8 @@ defmodule Lyn.Compiler.FileCompiler do
 
     found =
       for %{severity: severity, message: message, position: position} <- diagnostics,
-          severity == :error or message =~ ~r/\A\S+ is undefined/,
+          message = attribute_without_use(message) || message,
+          severity == :error or message =~ ~r/\A\S+ is undefined|\A@/,
           do: %{line: if(is_tuple(position), do: elem(position, 0), else: position), message: message}
 
     case {result, found} do
@@ -187,7 +200,20 @@ defmodule Lyn.Compiler.FileCompiler do
     end
   end
 
-  def load_compiled!(%CompiledFile{elixir_code: code, file: file}) do
+  # A misspelled `@auth` protects nothing, and Elixir takes it for an attribute of the app's own
+  defp attribute_without_use(message) do
+    with [_, name] <- Regex.run(~r/\A(?:undefined module attribute|module attribute) (@\w+[?!]?)(?:,| was set but never used)/, message) do
+      "#{name} does nothing here: it isn't one of Lyn's attributes (#{Enum.map_join(@attributes, ", ", &"@#{&1}")}), and " <>
+        if(message =~ ~r/\Aundefined/, do: "has no value", else: "nothing reads it")
+    end
+  end
+
+  def load_compiled!(%CompiledFile{} = compiled), do: alone(compiled, fn -> load_alone!(compiled) end)
+
+  # Elixir refuses a module that another process is compiling: two requests after one change, or two installs, take turns
+  defp alone(%CompiledFile{module_name: name}, fun), do: :global.trans({{__MODULE__, name}, self()}, fun, [node()])
+
+  defp load_alone!(%CompiledFile{elixir_code: code, file: file}) do
     Code.compiler_options(ignore_module_conflict: true)
 
     # (Elixir says where an error is in what it logs, not in what it raises)
@@ -275,7 +301,7 @@ defmodule Lyn.Compiler.FileCompiler do
     {decls, preambles, _pending_attrs} =
       Enum.reduce(stmts, {[], [], []}, fn stmt, {ds, pre, attrs} ->
         case stmt do
-          {:@, _, [{attr_name, _, attr_args}]} when attr_name in [:route, :auth, :rate_limit, :middleware, :permission, :admin, :service, :component] ->
+          {:@, _, [{attr_name, _, attr_args}]} when attr_name in @attributes ->
             {ds, pre, attrs ++ [{attr_name, attr_args || []}]}
 
           {def_kw, meta, [head, [do: body]]} when def_kw in [:def, :defp] ->
@@ -470,7 +496,7 @@ defmodule Lyn.Compiler.FileCompiler do
 
   defp compile_function(decl, jsx_nodes, comp_map, mod_name) do
     body_code = emit_server_ast(decl.body, jsx_nodes, comp_map, nil)
-    clean_head = strip_param_types(decl.head_ast) |> Macro.to_string()
+    clean_head = strip_param_types(decl.head_ast) |> written()
 
     elixir_fn = """
       lyn_at_line(#{decl.line}, #{decl.visibility} #{clean_head} do
@@ -523,7 +549,7 @@ defmodule Lyn.Compiler.FileCompiler do
 
     if File.regular?(file) do
       others =
-        for other <- file |> Path.dirname() |> Path.join("*.lynx") |> Path.wildcard(),
+        for other <- file |> Path.dirname() |> SourceFile.pattern() |> Path.wildcard(),
             Path.expand(other) != Path.expand(file),
             {other_ns, names} = names_in(other),
             (other_ns || folder_ns) == ns,
@@ -540,6 +566,24 @@ defmodule Lyn.Compiler.FileCompiler do
           file: file,
           line: decl.line
       end
+    end
+
+    :ok
+  end
+
+  # `card.lynx` beside `card.lex`: both would be the module CardLynx
+  defp refuse_same_module(file) do
+    own = Path.basename(file)
+
+    with true <- SourceFile.source?(file) and File.regular?(file),
+         other when other != nil <-
+           Enum.find(SourceFile.extensions(), &("#{SourceFile.name(file)}.#{&1}" != own and File.regular?("#{SourceFile.without_extension(file)}.#{&1}"))),
+         other = "#{SourceFile.without_extension(file)}.#{other}",
+         {nil, _names} <- names_in(other) do
+      raise CompileError,
+        message: "#{own} and #{Path.basename(other)} have the same name, so one would replace the other. Remove one, or give it another name",
+        file: file,
+        line: 1
     end
 
     :ok
@@ -649,7 +693,8 @@ defmodule Lyn.Compiler.FileCompiler do
       Enum.map(body.lives, fn %{var: var, args: args} ->
         init_ast = List.last(args)
         {rpc_fqn, rpc_args} = detect_live_rpc(init_ast, server_fn_map, module_aliases)
-        %{var: var, channel_ast: if(length(args) == 2, do: hd(args)), init_ast: init_ast, rpc_fqn: rpc_fqn, rpc_args: rpc_args}
+        channel = if length(args) == 2, do: hd(args)
+        %{var: var, channel_ast: channel, init_ast: init_ast, rpc_fqn: rpc_fqn, rpc_args: rpc_args, line: line_of(init_ast)}
       end)
 
     analysis = %{lives: lives, calls: body.calls, scope: scope}
@@ -797,7 +842,7 @@ defmodule Lyn.Compiler.FileCompiler do
             "children = Map.get(lyn_props, \"children\", lyn_children)"
 
           p.optional ->
-            "#{p.name} = Map.get(lyn_props, #{JSON.encode!(p.name)}, #{Macro.to_string(p.default_ast)})"
+            "#{p.name} = Map.get(lyn_props, #{JSON.encode!(p.name)}, #{written(p.default_ast)})"
 
           true ->
             "#{p.name} = Map.get(lyn_props, #{JSON.encode!(p.name)})"
@@ -807,6 +852,7 @@ defmodule Lyn.Compiler.FileCompiler do
     elixir_fn = """
       lyn_at_line(#{decl.line}, def __lyn_comp_#{decl.name}(lyn_props, lyn_children, lyn_pe) do
         _ = {lyn_props, lyn_children, lyn_pe}
+        #{if lives != [], do: "Lyn.Live.page_cursor()"}
         #{param_bindings}
         #{Enum.join(server_body_lines, "\n    ")}
       end)
@@ -826,7 +872,7 @@ defmodule Lyn.Compiler.FileCompiler do
       line: decl.line
     }
 
-    live_calls = for %{rpc_fqn: fqn, rpc_args: args} when is_binary(fqn) <- lives, do: {fqn, length(args)}
+    live_calls = for %{rpc_fqn: fqn, rpc_args: args} = live when is_binary(fqn) <- lives, do: {fqn, length(args), live.line}
     %{kind: :component, elixir_fn: elixir_fn, js: js_code, debug_js: debug_js, live_calls: live_calls, meta: meta}
   end
 
@@ -1213,7 +1259,7 @@ defmodule Lyn.Compiler.FileCompiler do
   # --- Server-side Elixir AST -> Elixir Code Emitter ---
 
   defp emit_server_ast(ast, jsx_nodes, comp_map, block_mode) do
-    code = ast |> with_lines(nil) |> Macro.to_string()
+    code = ast |> with_lines(nil) |> written()
 
     Regex.replace(~r/\b__LYN_JSX_(\d+)__\b/, code, fn _, id_str ->
       id = String.to_integer(id_str)
@@ -1221,6 +1267,36 @@ defmodule Lyn.Compiler.FileCompiler do
       emit_static_server_jsx(node, jsx_nodes, comp_map, block_mode)
     end)
   end
+
+  # Macro.to_string, which loses the backslashes in the text of a string with an interpolation: "C:\\new \#{n}" got a
+  # line break, and the \\#{x} of a text ran as code
+  defp written(ast) do
+    ast
+    |> Macro.prewalk(fn
+      {:<<>>, m, parts} = text -> if m[:lyn_raw] || not interpolated?(parts), do: text, else: {:<<>>, m, Enum.map(parts, &escaped/1)}
+      # (sigils are kept as they were written, and names like :"a\#{n}" are right already)
+      {f, m, [{:<<>>, tm, parts} | more]} = node when is_atom(f) -> if sigil?(f), do: {f, m, [{:<<>>, [lyn_raw: true] ++ tm, parts} | more]}, else: node
+      {{:., _, [:erlang, _]} = f, m, [{:<<>>, tm, parts} | more]} -> {f, m, [{:<<>>, [lyn_raw: true] ++ tm, parts} | more]}
+      other -> other
+    end)
+    |> Macro.to_string()
+  end
+
+  defp sigil?(name), do: name |> Atom.to_string() |> String.starts_with?("sigil_")
+
+  defp interpolated?(parts) do
+    Enum.any?(parts, &is_tuple/1) and Enum.all?(parts, &(is_binary(&1) or match?({:"::", _, [{{:., _, [Kernel, :to_string]}, _, [_]}, {:binary, _, _}]}, &1)))
+  end
+
+  # (characters that change the direction of writing, or end a line, are refused by Elixir as they are)
+  @not_written ~w(2028 2029 202A 202B 202C 202D 202E 2066 2067 2068 2069)
+
+  defp escaped(part) when is_binary(part) do
+    part = part |> String.replace("\\", "\\\\") |> String.replace("\#{", "\\\#{")
+    Enum.reduce(@not_written, part, fn code, part -> String.replace(part, <<String.to_integer(code, 16)::utf8>>, "\\u{#{code}}") end)
+  end
+
+  defp escaped(part), do: part
 
   # The code the server runs is written out again from what was parsed, so its lines aren't those of the .lynx file.
   # lyn_at_line(12, code) (Lyn.Runtime.Helpers) gives them back to Elixir, for its errors and stack traces: around
@@ -1343,6 +1419,9 @@ defmodule Lyn.Compiler.FileCompiler do
     "(if Lyn.Permissions.allowed?(#{pcode}), do: #{code}, else: Lyn.Runtime.RawHtml.new(\"\"))"
   end
 
+  defp line_of({_, meta, _}) when is_list(meta), do: meta[:line]
+  defp line_of(_), do: nil
+
   # The server functions the emitted JavaScript calls, and those live() reads again. Only these are open to RPC, so they
   # are read from the code itself. (In a string of the code, the quote after the parenthesis is escaped.)
   defp browser_calls(js_code, components) do
@@ -1351,15 +1430,15 @@ defmodule Lyn.Compiler.FileCompiler do
       |> Regex.scan(js_code)
       |> MapSet.new(fn [_, name] -> JSON.decode!(name) end)
 
-    called = Enum.filter(ClientEmitter.server_calls(), fn {name, _} -> name in in_code end)
+    called = Enum.filter(ClientEmitter.server_calls(), fn {name, _, _} -> name in in_code end)
     (called ++ Enum.flat_map(components, & &1.live_calls)) |> Enum.uniq() |> Enum.sort()
   end
 
   defp emit_elixir_module(mod_name, _ns, file, preambles, components, functions, calls) do
     preamble_code =
       Enum.map_join(preambles, "\n  ", fn
-        {f, m, _} = ast when f != :alias and is_list(m) -> "lyn_at_line(#{m[:line] || 1}, #{Macro.to_string(ast)})"
-        ast -> Macro.to_string(ast)
+        {f, m, _} = ast when f != :alias and is_list(m) -> "lyn_at_line(#{m[:line] || 1}, #{written(ast)})"
+        ast -> written(ast)
       end)
     comp_fns_code = Enum.map_join(components, "\n", & &1.elixir_fn)
     serv_fns_code = Enum.map_join(functions, "\n", & &1.elixir_fn)
@@ -1468,11 +1547,12 @@ defmodule Lyn.Compiler.FileCompiler do
   defp derive_module_name(namespace, file) do
     base =
       file
-      |> Path.basename(".lynx")
+      |> SourceFile.name()
       |> String.replace(~r/[^A-Za-z0-9_]+/, "_")
       |> Macro.camelize()
 
     base = if base == "" or not Regex.match?(~r/^[A-Z]/, base), do: "File#{base}", else: base
+    # (with either extension, so that renaming a file changes nothing for those that call its functions)
     "#{namespace}.#{base}Lynx"
   end
 

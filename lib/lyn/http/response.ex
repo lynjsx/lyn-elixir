@@ -5,6 +5,10 @@ defmodule Lyn.Http.Response do
   Supports standard buffered bodies AND native BEAM SSE streaming (`stream_fn`).
   """
 
+  alias Lyn.Http.Request
+  alias Lyn.Routing.Redirect
+  alias Lyn.State
+
   defstruct status: 200,
             headers: %{},
             cookies: [],
@@ -54,10 +58,22 @@ defmodule Lyn.Http.Response do
     new(status, merged, body)
   end
 
-  def redirect(url, status \\ 302, headers \\ %{}) do
-    validate_header_val!("Location", url)
-    merged = Map.put(headers, "Location", url)
-    new(status, merged, "")
+  @doc """
+  Sends the visitor to another address of this site. One of another site raises an `ArgumentError`, as `Lyn.Page.redirect/2`
+  does, unless `external: true` says that this is meant: an address that came with the request (`?next=...`) could lead
+  anywhere.
+
+      Response.redirect("/thanks", 303)
+      Response.redirect("https://checkout.example/pay", external: true)
+  """
+  def redirect(url, status \\ 302, headers \\ %{}, options \\ [])
+  def redirect(url, options, _, _) when is_list(options), do: redirect(url, Keyword.get(options, :status, 302), Keyword.get(options, :headers, %{}), options)
+
+  def redirect(url, status, headers, options) do
+    redirect = Redirect.exception(url: url, status: status, external: options[:external] == true)
+    request = State.pget(:lyn_req_current)
+    Redirect.refuse_other_site!(redirect, request && Request.header(request, "host"))
+    new(status, Map.put(headers, "Location", redirect.url), "")
   end
 
   def sse(stream_or_body, headers \\ %{}) do
@@ -115,6 +131,19 @@ defmodule Lyn.Http.Response do
       if String.downcase(k) == low, do: v
     end)
   end
+
+  @doc """
+  The headers as they are written, by name. A redirect's address goes out with every character outside of ASCII
+  percent-encoded: cut to one byte, U+012F would be a slash and U+010A a line break. Other values are whole UTF-8.
+  """
+  def wire_headers(%__MODULE__{headers: headers}) do
+    for {name, value} <- headers, into: %{} do
+      {name, if(String.downcase(name) == "location", do: encoded_address(to_string(value)), else: validate_header_val!(name, value))}
+    end
+  end
+
+  # (what is encoded already stays as it is)
+  defp encoded_address(url), do: for(<<byte <- url>>, into: "", do: if(byte in 0x21..0x7E, do: <<byte>>, else: "%" <> Base.encode16(<<byte>>)))
 
   def validate_headers!(headers) when is_map(headers) or is_list(headers) do
     Enum.reduce(headers, %{}, fn {k, v}, acc ->

@@ -38,11 +38,8 @@ defmodule Lyn.Mail.Message do
         rendered
         |> String.replace(~r/<br\s*\/?>|<\/(?:p|div|tr|li|h[1-6])>/i, "\n")
         |> String.replace(~r/<[^>]+>/, "")
-        |> String.replace("&amp;", "&")
-        |> String.replace("&lt;", "<")
-        |> String.replace("&gt;", ">")
-        |> String.replace("&quot;", "\"")
-        |> String.replace("&#039;", "'")
+        # (in one go: "&amp;lt;" is the text "&lt;")
+        |> String.replace(~r/&(?:amp|lt|gt|quot|#039);/, &%{"&amp;" => "&", "&lt;" => "<", "&gt;" => ">", "&quot;" => "\"", "&#039;" => "'"}[&1])
         |> String.split("\n")
         |> Enum.map_join("\n", &String.trim_trailing/1)
         |> String.trim()
@@ -53,10 +50,41 @@ defmodule Lyn.Mail.Message do
     end
   end
 
+  @doc """
+  Adds a header. One of the message's own fields goes there: an address in `Cc` or `Bcc` gets the mail like one of `cc/3`
+  or `bcc/3`, and a `Bcc` isn't shown to the others.
+  """
   def header(%__MODULE__{} = m, name, value) do
     n = to_string(name)
     if not Regex.match?(~r/^[\x21-\x39\x3B-\x7E]+\z/, n), do: raise(ArgumentError, "Invalid mail header name: #{inspect(n)}")
-    %{m | headers: Map.put(m.headers, n, clean_header!(value))}
+    value = clean_header!(value)
+
+    case String.downcase(n) do
+      "to" -> Enum.reduce(addresses(value), m, fn {email, name}, m -> to(m, email, name) end)
+      "cc" -> Enum.reduce(addresses(value), m, fn {email, name}, m -> cc(m, email, name) end)
+      "bcc" -> Enum.reduce(addresses(value), m, fn {email, name}, m -> bcc(m, email, name) end)
+      "from" -> Enum.reduce(addresses(value), m, fn {email, name}, m -> from(m, email, name) end)
+      "reply-to" -> Enum.reduce(addresses(value), m, fn {email, name}, m -> reply_to(m, email, name) end)
+      "subject" -> subject(m, value)
+      _ -> %{m | headers: Map.put(m.headers, n, value)}
+    end
+  end
+
+  # `Ann <ann@x.example>, "Doe, Bob" <bob@x.example>, cy@x.example`
+  defp addresses(text) do
+    for [one] <- Regex.scan(~r/(?:"(?:[^"\\]|\\.)*"|[^,"])+/, text), one = String.trim(one), one != "" do
+      case Regex.run(~r/\A(.*)<([^<>]*)>\z/s, one) do
+        [_, name, email] -> {email, name |> String.trim() |> unquoted()}
+        nil -> {one, nil}
+      end
+    end
+  end
+
+  defp unquoted(name) do
+    case Regex.run(~r/\A"(.*)"\z/s, name) do
+      [_, inside] -> String.replace(inside, ~r/\\(.)/s, "\\1")
+      nil -> name
+    end
   end
 
   def attach(%__MODULE__{} = m, file_path, name \\ nil, mime \\ "application/octet-stream") do
@@ -96,8 +124,20 @@ defmodule Lyn.Mail.Message do
 
     {ct_hdr, body} = build_mime_body(m)
     raw = Enum.join(hdrs ++ extra_hdrs ++ [ct_hdr, "", body], "\r\n")
-    %{message_id: msg_id, raw: raw}
+
+    # What Studio lists, as people read it: those that aren't fields of the message
+    shown =
+      [{"Message-ID", msg_id}, {"Date", date}, {"MIME-Version", "1.0"}] ++
+        Enum.sort(m.headers) ++ for(line <- String.split(ct_hdr, "\r\n"), [name, value] = String.split(line, ": ", parts: 2), do: {name, value})
+
+    %{message_id: msg_id, raw: raw, headers: shown}
   end
+
+  @doc false
+  # An address as people read it
+  def shown(nil), do: nil
+  def shown(%{email: email, name: name}) when name in [nil, ""], do: email
+  def shown(%{email: email, name: name}), do: "#{name} <#{email}>"
 
   def to_map(%__MODULE__{} = m) do
     %{
@@ -192,13 +232,10 @@ defmodule Lyn.Mail.Message do
     end
   end
 
-  defp chunk_b64(bin) do
-    bin
-    |> Base.encode64()
-    |> String.graphemes()
-    |> Enum.chunk_every(76)
-    |> Enum.map_join("\r\n", &Enum.join/1)
-  end
+  defp chunk_b64(bin), do: bin |> Base.encode64() |> lines([]) |> IO.iodata_to_binary()
+
+  defp lines(<<line::binary-size(76), rest::binary>>, done) when rest != "", do: lines(rest, [done, line, "\r\n"])
+  defp lines(rest, done), do: [done, rest]
 
   defp addr!(email, name) do
     e = clean_header!(email) |> String.trim()
@@ -308,8 +345,11 @@ defmodule Lyn.Mail.SmtpTransport do
     trimmed <> ".\r\n"
   end
 
-  def send(%__MODULE__{} = t, %Message{} = msg) do
-    %{message_id: msg_id, raw: raw} = Message.to_mime(msg, t.helo_host)
+  def send(%__MODULE__{} = t, %Message{} = msg), do: send(t, msg, Message.to_mime(msg, t.helo_host))
+
+  @doc false
+  # ...with what `Message.to_mime/2` made of it
+  def send(%__MODULE__{} = t, %Message{} = msg, %{message_id: msg_id, raw: raw}) do
     {mod, sock} = open_socket!(t)
 
     try do
@@ -434,6 +474,7 @@ defmodule Lyn.Mail.Mailer do
   """
 
   alias Lyn.Config.Env
+  alias Lyn.Dev.Activity
   alias Lyn.Http.Outbound
   alias Lyn.Mail.{Message, SmtpTransport}
   alias Lyn.Queue
@@ -473,24 +514,74 @@ defmodule Lyn.Mail.Mailer do
     :ok
   end
 
+  @doc """
+  Hands a message to the transport and gives its id. In development Lyn Studio keeps a note of it (see `Lyn.Dev.Activity`),
+  also when it fails. That never changes what happens to the mail.
+  """
   def send(%Message{} = msg) do
     msg = apply_default_from(msg)
+    transport = State.get_global(@ns, :transport) || default_transport()
+    # (a message without a sender or a recipient is refused here, before any transport had it)
+    built = Message.to_mime(msg, with({:smtp, smtp} <- transport, do: smtp.helo_host, else: (_ -> "lyn.local")))
 
-    transport =
-      case State.get_global(@ns, :transport) do
-        nil ->
-          if Env.is_production?() do
-            raise RuntimeError, "No mail transport configured in production"
-          else
-            env_name = String.downcase(to_string(Env.raw("APP_ENV") || "local"))
-            {:log, %{file: nil, summary_only: not (env_name in ["local", "dev", "development", "testing", "test"])}}
-          end
+    try do
+      id = deliver(transport, msg, built)
+      note(transport, msg, built, if(match?({:log, _}, transport), do: :logged, else: :sent), nil)
+      id
+    rescue
+      e ->
+        note(transport, msg, built, :failed, Exception.message(e))
+        reraise e, __STACKTRACE__
+    catch
+      kind, reason ->
+        note(transport, msg, built, :failed, inspect(reason, limit: 20))
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    end
+  end
 
-        t ->
-          t
-      end
+  defp default_transport do
+    if Env.is_production?() do
+      :none
+    else
+      env_name = String.downcase(to_string(Env.raw("APP_ENV") || "local"))
+      {:log, %{file: nil, summary_only: not (env_name in ["local", "dev", "development", "testing", "test"])}}
+    end
+  end
 
-    deliver(transport, msg)
+  # (`fake/2` is for tests: nobody looks for those)
+  defp note(:array, _, _, _, _), do: :ok
+
+  defp note(transport, msg, built, status, error) do
+    Activity.add_mail(%{
+      from: Message.shown(msg.from),
+      reply_to: Message.shown(msg.reply_to),
+      to: Enum.map(msg.to, &Message.shown/1),
+      cc: Enum.map(msg.cc, &Message.shown/1),
+      bcc: Enum.map(msg.bcc, &Message.shown/1),
+      subject: msg.subject,
+      text: msg.text,
+      html: msg.html,
+      # (an API builds the message itself: these are what the app gave it)
+      headers: if(match?({:http_api, _}, transport), do: Enum.sort(msg.headers), else: built.headers),
+      attachments: msg.attachments,
+      transport: transport_name(transport),
+      status: status,
+      error: error
+    })
+  end
+
+  defp transport_name({:http_api, %{provider: provider}}), do: provider
+  defp transport_name({name, _}), do: name
+  defp transport_name(name), do: name
+
+  @doc false
+  # The passwords and keys of the transport: Studio takes them out of the messages it shows
+  def secrets do
+    case State.get_global(@ns, :transport) do
+      {:smtp, %{password: password}} when is_binary(password) -> [password, Base.encode64(password)]
+      {:http_api, %{api_key: key}} when is_binary(key) -> [key]
+      _ -> []
+    end
   end
 
   def queue(%Message{} = msg, opts \\ []) do
@@ -536,15 +627,14 @@ defmodule Lyn.Mail.Mailer do
 
   defp apply_default_from(msg), do: msg
 
-  defp deliver(:array, msg) do
-    %{message_id: mid} = Message.to_mime(msg)
+  defp deliver(:none, _msg, _built), do: raise(RuntimeError, "No mail transport configured in production")
+
+  defp deliver(:array, msg, %{message_id: mid}) do
     State.put_global(@ns, :sent, sent() ++ [msg])
     mid
   end
 
-  defp deliver({:log, %{file: log_file, summary_only: summary?}}, msg) do
-    %{message_id: mid, raw: raw} = Message.to_mime(msg)
-
+  defp deliver({:log, %{file: log_file, summary_only: summary?}}, msg, %{message_id: mid, raw: raw}) do
     entry =
       if summary? do
         "[lyn-mail] #{mid} to=#{Enum.join(Message.all_recipients(msg), ",")} subject=#{msg.subject}\n"
@@ -563,9 +653,9 @@ defmodule Lyn.Mail.Mailer do
     mid
   end
 
-  defp deliver({:smtp, smtp}, msg), do: SmtpTransport.send(smtp, msg)
+  defp deliver({:smtp, smtp}, msg, built), do: SmtpTransport.send(smtp, msg, built)
 
-  defp deliver({:http_api, %{provider: :resend, api_key: key, sender: sender}}, msg) do
+  defp deliver({:http_api, %{provider: :resend, api_key: key, sender: sender}}, msg, _built) do
     payload =
       %{
         "from" => Message.format_addr(msg.from),
@@ -577,6 +667,8 @@ defmodule Lyn.Mail.Mailer do
       |> put_if("reply_to", msg.reply_to != nil, msg.reply_to && Message.format_addr(msg.reply_to))
       |> put_if("html", msg.html != nil, msg.html)
       |> put_if("text", msg.text != nil, msg.text)
+      |> put_if("headers", msg.headers != %{}, msg.headers)
+      |> put_if("attachments", msg.attachments != [], Enum.map(msg.attachments, &%{"filename" => &1.name, "content_type" => &1.mime, "content" => Base.encode64(&1.bytes)}))
 
     res =
       Outbound.request(:post, "https://api.resend.com/emails",
@@ -588,15 +680,20 @@ defmodule Lyn.Mail.Mailer do
     extract_api_id!(res, "Resend")
   end
 
-  defp deliver({:http_api, %{provider: :postmark, api_key: key, sender: sender}}, msg) do
+  defp deliver({:http_api, %{provider: :postmark, api_key: key, sender: sender}}, msg, _built) do
     payload =
       %{
         "From" => Message.format_addr(msg.from),
         "To" => Enum.map_join(msg.to, ", ", &Message.format_addr/1),
         "Subject" => msg.subject
       }
+      |> put_if("Cc", msg.cc != [], Enum.map_join(msg.cc, ", ", &Message.format_addr/1))
+      |> put_if("Bcc", msg.bcc != [], Enum.map_join(msg.bcc, ", ", &Message.format_addr/1))
+      |> put_if("ReplyTo", msg.reply_to != nil, msg.reply_to && Message.format_addr(msg.reply_to))
       |> put_if("HtmlBody", msg.html != nil, msg.html)
       |> put_if("TextBody", msg.text != nil, msg.text)
+      |> put_if("Headers", msg.headers != %{}, for({name, value} <- Enum.sort(msg.headers), do: %{"Name" => name, "Value" => value}))
+      |> put_if("Attachments", msg.attachments != [], Enum.map(msg.attachments, &%{"Name" => &1.name, "ContentType" => &1.mime, "Content" => Base.encode64(&1.bytes)}))
 
     res =
       Outbound.request(:post, "https://api.postmarkapp.com/email",
@@ -608,7 +705,7 @@ defmodule Lyn.Mail.Mailer do
     extract_api_id!(res, "Postmark")
   end
 
-  defp deliver({:http_api, %{provider: :mailgun, api_key: key, domain: domain, base_url: base, sender: sender}}, msg) do
+  defp deliver({:http_api, %{provider: :mailgun, api_key: key, domain: domain, base_url: base, sender: sender}}, msg, _built) do
     auth = "Basic " <> Base.encode64("api:#{key}")
 
     form =
@@ -617,17 +714,35 @@ defmodule Lyn.Mail.Mailer do
         "to" => Enum.map_join(msg.to, ", ", &Message.format_addr/1),
         "subject" => msg.subject
       }
+      |> put_if("cc", msg.cc != [], Enum.map_join(msg.cc, ", ", &Message.format_addr/1))
+      |> put_if("bcc", msg.bcc != [], Enum.map_join(msg.bcc, ", ", &Message.format_addr/1))
+      |> put_if("h:Reply-To", msg.reply_to != nil, msg.reply_to && Message.format_addr(msg.reply_to))
       |> put_if("html", msg.html != nil, msg.html)
       |> put_if("text", msg.text != nil, msg.text)
+      |> Map.merge(Map.new(msg.headers, fn {name, value} -> {"h:" <> name, value} end))
+
+    {type, body} = if msg.attachments == [], do: {"application/x-www-form-urlencoded", URI.encode_query(form)}, else: multipart(form, msg.attachments)
 
     res =
       Outbound.request(:post, "#{String.trim_trailing(base, "/")}/#{domain}/messages",
-        headers: [{"Authorization", auth}, {"Content-Type", "application/x-www-form-urlencoded"}],
-        body: URI.encode_query(form),
+        headers: [{"Authorization", auth}, {"Content-Type", type}],
+        body: body,
         sender: sender
       )
 
     extract_api_id!(res, "Mailgun")
+  end
+
+  defp multipart(form, attachments) do
+    boundary = "lyn_form_" <> Base.encode16(:crypto.strong_rand_bytes(12), case: :lower)
+    fields = for {name, value} <- form, do: ["--", boundary, "\r\nContent-Disposition: form-data; name=\"", String.replace(name, "\"", "%22"), "\"\r\n\r\n", value, "\r\n"]
+
+    files =
+      for file <- attachments do
+        ["--", boundary, "\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"", file.name, "\"\r\nContent-Type: ", file.mime, "\r\n\r\n", file.bytes, "\r\n"]
+      end
+
+    {"multipart/form-data; boundary=" <> boundary, IO.iodata_to_binary([fields, files, "--", boundary, "--\r\n"])}
   end
 
   defp extract_api_id!({:ok, %{status: s, body: body}}, provider) when s in 200..299 do

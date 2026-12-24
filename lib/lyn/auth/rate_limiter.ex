@@ -1,8 +1,11 @@
 defmodule Lyn.Auth.FileTokenRevocations do
   @moduledoc """
   File-backed token revocation store with `0700` directory permissions, atomic writes,
-  expiry tracking, and probabilistic pruning (H-30).
+  expiry tracking, and probabilistic pruning (H-30). An entry that is there and can't be read counts: the token, or all
+  of that person, is refused until the file can be read again, is written anew or is deleted.
   """
+
+  require Logger
 
   defstruct [:dir]
 
@@ -35,7 +38,7 @@ defmodule Lyn.Auth.FileTokenRevocations do
     case File.read(path) do
       {:ok, raw} ->
         case JSON.decode(raw) do
-          {:ok, %{"v" => v, "until" => until_ts}} ->
+          {:ok, %{"v" => v, "until" => until_ts}} when is_integer(v) and is_integer(until_ts) ->
             if until_ts < System.system_time(:second) do
               _ = File.rm(path)
               nil
@@ -44,12 +47,21 @@ defmodule Lyn.Auth.FileTokenRevocations do
             end
 
           _ ->
-            nil
+            unreadable(path, "it is damaged")
         end
 
-      {:error, _} ->
+      {:error, :enoent} ->
         nil
+
+      {:error, why} ->
+        unreadable(path, :file.format_error(why))
     end
+  end
+
+  # Later than any token was made
+  defp unreadable(path, why) do
+    Logger.error("Tokens are refused, because #{path} says which were taken back and can't be read: #{why}")
+    9_007_199_254_740_991
   end
 
   def prune(%__MODULE__{dir: dir}) do
@@ -121,6 +133,18 @@ defmodule Lyn.Auth.RateLimiter do
       State.get_global(@ns, :storage_dir, nil)
     else
       nil
+    end
+  end
+
+  @doc """
+  An address for a limit's key. One person has a whole /64 of IPv6 addresses to try from, so it counts as one address; an
+  IPv4 address written as IPv6 (`::ffff:192.0.2.1`) is that address.
+  """
+  def address_key(ip) do
+    case ip |> to_string() |> String.to_charlist() |> :inet.parse_address() do
+      {:ok, {0, 0, 0, 0, 0, 0xFFFF, high, low}} -> Enum.join([div(high, 256), rem(high, 256), div(low, 256), rem(low, 256)], ".")
+      {:ok, {a, b, c, d, _, _, _, _}} -> Enum.map_join([a, b, c, d], ":", &Integer.to_string(&1, 16)) <> "::/64"
+      _ -> to_string(ip)
     end
   end
 

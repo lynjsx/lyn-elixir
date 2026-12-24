@@ -33,7 +33,7 @@ hover and go to definition know one file at a time.
 Put this in your `init.lua`. It needs Neovim 0.10 or newer, and `lynx` on your `PATH`:
 
 ```lua
-vim.filetype.add({ extension = { lynx = "lynx" } })
+vim.filetype.add({ extension = { lynx = "lynx", lex = "lynx" } })
 vim.treesitter.language.register("elixir", "lynx")
 
 vim.api.nvim_create_autocmd("FileType", {
@@ -61,7 +61,7 @@ In `~/.config/helix/languages.toml`:
 name = "lynx"
 scope = "source.lynx"
 grammar = "elixir"
-file-types = ["lynx"]
+file-types = ["lynx", "lex"]
 comment-token = "#"
 indent = { tab-width = 2, unit = "  " }
 language-servers = ["lyn-elixir-lsp"]
@@ -80,7 +80,7 @@ Open Zed's settings and treat the files as Elixir:
 
 ```json
 {
-  "file_types": { "Elixir": ["lynx"] }
+  "file_types": { "Elixir": ["lynx", "lex"] }
 }
 ```
 
@@ -99,4 +99,4 @@ Install from VSIX". Plugins for the other editors are in the same repository.
 
 ## Another editor
 
-Any editor with a language client works. It starts `lynx lsp` for files that end in `.lynx`, in the folder that has `lyn.json`.
+Any editor with a language client works. It starts `lynx lsp` for files that end in `.lynx` or `.lex`, in the folder that has `lyn.json`.

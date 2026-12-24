@@ -48,6 +48,16 @@ defmodule Lyn.Auth do
 
   def table_name, do: State.get_global(@ns, :table, "users")
   def id_column, do: State.get_global(@ns, :id_column, "id")
+
+  @doc """
+  The id of an account. One that has the configured id column has no other id, not even when that is empty and the table also
+  has a column `id`: that may be the id of someone else here.
+  """
+  def id_of(user) when is_map(user) do
+    column = id_column()
+    if is_map_key(user, column), do: user[column], else: user["id"] || user["sub"]
+  end
+
   def password_column, do: State.get_global(@ns, :password_column, "password")
   def login_redirect, do: State.get_global(@ns, :login_redirect, "/login")
 
@@ -81,6 +91,12 @@ defmodule Lyn.Auth do
   end
 
   def verify(_, _), do: false
+
+  @doc "False, after as long as checking a password takes: for an account that isn't there, which nobody should find out by the clock."
+  def verify_nobody(password) when is_binary(password) do
+    _ = verify(password, dummy_hash())
+    false
+  end
 
   def needs_rehash?(stored_hash) when is_binary(stored_hash) do
     target = State.get_global(@ns, :pbkdf2_iterations, @pbkdf2_iterations)
@@ -151,15 +167,14 @@ defmodule Lyn.Auth do
           end
 
         _ ->
-          _ = verify(password, dummy_hash())
-          false
+          verify_nobody(password)
       end
     end
   end
 
   def login(user) when is_map(user) do
     clean = strip_password(user)
-    uid = Map.get(clean, id_column()) || Map.get(clean, "id")
+    uid = id_of(clean)
     Session.regenerate()
     Session.put("_lyn_auth_id", uid)
     State.pput(:lyn_auth_user, clean)
@@ -261,7 +276,7 @@ defmodule Lyn.Auth do
 
   def id do
     case user() do
-      %{} = u -> Map.get(u, id_column()) || Map.get(u, "id") || Map.get(u, "sub")
+      %{} = u -> id_of(u)
       _ -> nil
     end
   end
@@ -535,14 +550,27 @@ defmodule Lyn.Auth do
   defp get_revocation(mod, k) when is_atom(mod), do: mod.get(k)
 
   # --- Impersonation (Studio Dev Tool)
+
+  @doc """
+  Makes `target_user` the one who is signed in, and remembers who it was before. An app that decides itself who is signed
+  in (`current_user_resolver`) says how: `configure(impersonate_handler: fn user -> ... end)`, and
+  `stop_impersonating_handler: fn -> ... end` for the way back.
+  """
   def impersonate(target_user) when is_map(target_user) do
     if not impersonating?() do
-      orig = id()
-      Session.put("_lyn_impersonator_id", orig)
+      Session.put("_lyn_impersonator_id", id())
       Session.put("_lyn_impersonating", true)
     end
 
-    login(target_user)
+    case State.get_global(@ns, :impersonate_handler) do
+      handler when is_function(handler, 1) ->
+        handler.(target_user)
+        clear_cache()
+
+      _ ->
+        State.pdelete(:lyn_auth_propagated)
+        login(target_user)
+    end
   end
 
   def stop_impersonating do
@@ -551,21 +579,14 @@ defmodule Lyn.Auth do
       Session.forget("_lyn_impersonator_id")
       Session.forget("_lyn_impersonating")
 
-      if orig != nil do
-        user_row =
-          if Db.has_connection?() do
-            try do
-              Db.table(table_name()) |> Query.find(orig, id_column())
-            rescue
-              _ -> %{id_column() => orig}
-            end
-          else
-            %{id_column() => orig}
-          end
+      case State.get_global(@ns, :stop_impersonating_handler) do
+        handler when is_function(handler, 0) ->
+          handler.()
+          clear_cache()
 
-        login(user_row || %{id_column() => orig})
-      else
-        logout()
+        _ ->
+          State.pdelete(:lyn_auth_propagated)
+          if orig != nil, do: login(find_account(orig) || %{id_column() => orig}), else: logout()
       end
     end
 
@@ -575,20 +596,70 @@ defmodule Lyn.Auth do
   def impersonating?, do: Session.get("_lyn_impersonating") === true
   def impersonator_id, do: Session.get("_lyn_impersonator_id")
 
+  @doc "Whether `impersonate/1` can change who is signed in: not when the app decides that itself and gave no way to switch."
+  def can_impersonate? do
+    is_function(State.get_global(@ns, :impersonate_handler), 1) or State.get_global(@ns, :current_user_resolver) == nil
+  end
+
+  @doc """
+  The account with this id, or without one with this email address, or nil. Ids are compared as texts, so an id that a page
+  sends back finds only the account it came from ("7x" isn't 7).
+  """
+  def find_account(id, email \\ "") do
+    own_table? = State.get_global(@ns, :impersonatable_accounts) == nil and table?()
+    row = if own_table?, do: account_row(id, email)
+
+    cond do
+      row != nil ->
+        account(row)
+
+      found = Enum.find(impersonatable_accounts(if(own_table?, do: 200, else: 1_000_000)), &same_account?(&1, id, email)) ->
+        found
+
+      id != nil and is_function(State.get_global(@ns, :user_resolver), 1) ->
+        case State.get_global(@ns, :user_resolver).(id) do
+          user when is_map(user) -> account(user)
+          _ -> nil
+        end
+
+      true ->
+        nil
+    end
+  end
+
+  defp same_account?(account, nil, email), do: email != "" and is_binary(account["email"]) and String.downcase(account["email"]) == String.downcase(email)
+  defp same_account?(account, id, _email), do: to_string(account["id"]) == to_string(id)
+
+  defp account_row(id, email) do
+    {column, value} = if id != nil, do: {id_column(), id}, else: {"email", email}
+
+    with false <- is_binary(value) and String.contains?(value, <<0>>),
+         true <- Enum.any?(Lyn.Db.Schema.columns(table_name()), &(&1["name"] == column)),
+         %{} = row <- Db.table(table_name()) |> Query.where(column, value) |> Query.first() do
+      # (the database may take "1.0" for the id 1)
+      if id == nil or to_string(row[id_column()]) == to_string(id), do: row
+    else
+      _ -> nil
+    end
+  end
+
+  defp table?, do: Db.has_connection?() and Lyn.Db.Schema.has_table?(table_name())
+
+  @doc """
+  An account as Studio and the Admin Console show it: never with its password, and with the value of the configured id column
+  as `"id"`, also when the table has another column of that name. Nil without either.
+  """
+  def account(user) do
+    user = strip_password(user)
+    id = id_of(user)
+    if id != nil, do: Map.put(user, "id", id)
+  end
+
+  @doc "The accounts that Studio and the console's quick sign-in offer: the app's own list, or the first ones of the users table."
   def impersonatable_accounts(limit \\ 50) do
     case State.get_global(@ns, :impersonatable_accounts) do
-      fun when is_function(fun, 1) ->
-        fun.(limit) |> Enum.map(&strip_password/1)
-
-      _ ->
-        if Db.has_connection?() and Lyn.Db.Schema.has_table?(table_name()) do
-          Db.table(table_name())
-          |> Query.limit(limit)
-          |> Query.get()
-          |> Enum.map(&strip_password/1)
-        else
-          []
-        end
+      fun when is_function(fun, 1) -> fun.(limit) |> Enum.filter(&is_map/1) |> Stream.map(&account/1) |> Stream.reject(&is_nil/1) |> Enum.take(limit)
+      _ -> if table?(), do: Db.table(table_name()) |> Query.limit(limit) |> Query.get() |> Enum.map(&account/1) |> Enum.reject(&is_nil/1), else: []
     end
   end
 

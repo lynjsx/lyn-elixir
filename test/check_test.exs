@@ -46,6 +46,14 @@ defmodule Lyn.CheckTest do
     assert message =~ "App.Nowhere.total/0 is undefined"
   end
 
+  test "an attribute that nothing reads: a misspelled @auth would leave the function open", %{base: base} do
+    lines = ["@atuh true\ndef a(), do: 1\n", "@get \"/api/x\"\ndef b(), do: 1\n", "@limit 5\n@auth true\ndef c(), do: @limit\n", "def d(), do: @nothing\n"]
+    files = for {text, n} <- Enum.with_index(lines), into: %{}, do: {"ui/api#{n}.lynx", text}
+    assert [{"ui/api0.lynx", 1, first}, {"ui/api1.lynx", 1, second}, {"ui/api3.lynx", 1, third}] = base |> problems(files) |> Enum.sort()
+    assert first =~ "@atuh does nothing here" and first =~ "@auth" and second =~ "@get does nothing here" and third =~ "@nothing does nothing here"
+    capture_io(:stderr, fn -> capture_io(fn -> assert Cli.run(["check", base]) == 1 end) end)
+  end
+
   test "the app's own modules, and files that use each other, are no mistakes", %{base: base} do
     assert problems(base, %{
              "app/cart.ex" => "defmodule App.Cart do\n  defstruct total: 0\n  def total, do: 1\nend\n",

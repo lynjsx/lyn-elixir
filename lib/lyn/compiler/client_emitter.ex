@@ -589,7 +589,6 @@ defmodule Lyn.Compiler.ClientEmitter do
         "((..._a) => s.__call(#{idx}, ..._a))"
 
       MapSet.member?(env.locals, name) ->
-        record_read_path(name)
         "p[#{JSON.encode!(name)}]"
 
       MapSet.member?(@js_globals, name) ->
@@ -649,7 +648,6 @@ defmodule Lyn.Compiler.ClientEmitter do
 
   # Bracket access `map["key"]` or `list[0]`
   def emit_ast({{:., _, [Access, :get]}, _, [obj, key]}, env) do
-    maybe_record_nested_read(obj, key, env)
     "__pe.php.ex_get(#{emit_ast(obj, env)}, #{emit_ast(key, env)})"
   end
 
@@ -835,7 +833,7 @@ defmodule Lyn.Compiler.ClientEmitter do
     case target do
       {:__aliases__, _, mod_parts} ->
         mod_name = Enum.map_join(mod_parts, ".", &Atom.to_string/1)
-        emit_module_call(mod_name, attr_s, args || [], env)
+        emit_module_call(mod_name, attr_s, args || [], Map.put(env, :line, meta[:line]))
 
       _ ->
         # Property access vs method call on JS object or map
@@ -856,8 +854,6 @@ defmodule Lyn.Compiler.ClientEmitter do
             if attr_s in ["__proto__", "constructor", "prototype"] do
               "null"
             else
-              maybe_record_nested_read(target, attr_s, env)
-
               if dom_event_chain?(target, env) do
                 "#{t_js}.#{attr_s}"
               else
@@ -869,7 +865,7 @@ defmodule Lyn.Compiler.ClientEmitter do
   end
 
   # Local / Special / Server Function calls
-  def emit_ast({fn_atom, _, args}, env) when is_atom(fn_atom) and is_list(args) do
+  def emit_ast({fn_atom, meta, args}, env) when is_atom(fn_atom) and is_list(args) do
     fname = Atom.to_string(fn_atom)
 
     cond do
@@ -904,12 +900,13 @@ defmodule Lyn.Compiler.ClientEmitter do
       Map.has_key?(env.server_fns, fname) ->
         fqn = Map.fetch!(env.server_fns, fname)
         a_js = Enum.map_join(args, ", ", &emit_ast(&1, env))
+        env = Map.put(env, :line, meta[:line])
 
         if env.mode == :handler do
           Process.put(:lyn_ce_async, true)
-          "(await window.__lyn.callServer(#{server_call(fqn, args)}, [#{a_js}]))"
+          "(await window.__lyn.callServer(#{server_call(fqn, args, env)}, [#{a_js}]))"
         else
-          "window.__lyn.serverValue(#{server_call(fqn, args)}, [#{a_js}], #{JSON.encode!(fqn)})"
+          "window.__lyn.serverValue(#{server_call(fqn, args, env)}, [#{a_js}], #{JSON.encode!(fqn)})"
         end
 
       MapSet.member?(@js_globals, fname) ->
@@ -956,6 +953,11 @@ defmodule Lyn.Compiler.ClientEmitter do
     else
       "((#{v} => __pe.php.ex_truthy(#{v}) ? #{yes} : #{no})(#{value_js}))"
     end
+  end
+
+  # A part of a text or a list by a range counts from the end where the range does
+  defp emit_module_call(mod, "slice", [of, {:.., _, [from, to]}], env) when mod in ["String", "Enum"] do
+    "__pe.php.#{String.downcase(mod)}_slice_range(#{emit_ast(of, env)}, #{emit_ast(from, env)}, #{emit_ast(to, env)})"
   end
 
   defp emit_module_call("String", fn_s, args, env) do
@@ -1012,7 +1014,7 @@ defmodule Lyn.Compiler.ClientEmitter do
   end
 
   defp emit_module_call("URI", "encode_www_form", [arg], env) do
-    "encodeURIComponent(__pe.php.to_string(#{emit_ast(arg, env)}))"
+    "__pe.php.uri_encode_www_form(#{emit_ast(arg, env)})"
   end
 
   defp emit_module_call("URI", "encode_query", [arg], env) do
@@ -1089,9 +1091,9 @@ defmodule Lyn.Compiler.ClientEmitter do
 
       if env.mode == :handler do
         Process.put(:lyn_ce_async, true)
-        "(await window.__lyn.callServer(#{server_call(fqn, args)}, [#{a_js}]))"
+        "(await window.__lyn.callServer(#{server_call(fqn, args, env)}, [#{a_js}]))"
       else
-        "window.__lyn.serverValue(#{server_call(fqn, args)}, [#{a_js}], #{JSON.encode!(fqn)})"
+        "window.__lyn.serverValue(#{server_call(fqn, args, env)}, [#{a_js}], #{JSON.encode!(fqn)})"
       end
     end
   end
@@ -1118,9 +1120,10 @@ defmodule Lyn.Compiler.ClientEmitter do
 
   defp async_fn?(js), do: String.starts_with?(js, "(async (")
 
-  # Which server functions the code calls, and with how many arguments: those are open to RPC (see ServerRegistry)
-  defp server_call(fqn, args) do
-    Process.put(:lyn_ce_calls, [{fqn, length(args)} | Process.get(:lyn_ce_calls, [])])
+  # Which server functions the code calls, with how many arguments and on which line: those are open to RPC (see
+  # ServerRegistry)
+  defp server_call(fqn, args, env) do
+    Process.put(:lyn_ce_calls, [{fqn, length(args), env[:line]} | Process.get(:lyn_ce_calls, [])])
     JSON.encode!(fqn)
   end
 
@@ -1199,7 +1202,11 @@ defmodule Lyn.Compiler.ClientEmitter do
   defp rewrite_capture_args(other), do: other
 
   defp keyword_list_ast?([]), do: false
-  defp keyword_list_ast?(list), do: Enum.all?(list, fn {k, _} when is_atom(k) -> true; _ -> false end)
+
+  # (with a name in it twice it is a list of pairs: an object would keep one of them)
+  defp keyword_list_ast?(list) do
+    Enum.all?(list, &match?({k, _} when is_atom(k), &1)) and list == Enum.uniq_by(list, &elem(&1, 0))
+  end
 
   defp method_like?(name) do
     name in ~w(
@@ -1224,18 +1231,6 @@ defmodule Lyn.Compiler.ClientEmitter do
   defp dom_event_chain?({{:., _, [inner, _]}, _, _}, env), do: dom_event_chain?(inner, env)
   defp dom_event_chain?(_, _env), do: false
 
-  defp maybe_record_nested_read({var, _, nil}, key, env) when is_atom(var) and is_binary(key) do
-    vn = Atom.to_string(var)
-    if MapSet.member?(env.locals, vn), do: record_read_path("#{vn}.#{key}")
-  end
-
-  defp maybe_record_nested_read(_, _, _), do: :ok
-
-  defp record_read_path(path) do
-    paths = Process.get(:lyn_ce_reads, [])
-    unless path in paths, do: Process.put(:lyn_ce_reads, [path | paths])
-  end
-
   defp reset_flags do
     Process.put(:lyn_ce_async, false)
   end
@@ -1243,9 +1238,7 @@ defmodule Lyn.Compiler.ClientEmitter do
   def take_nav_used?, do: Process.get(:lyn_ce_nav, false)
   def reset_render_flags do
     Process.put(:lyn_ce_nav, false)
-    Process.put(:lyn_ce_reads, [])
   end
-  def take_read_paths, do: Process.get(:lyn_ce_reads, []) |> Enum.reverse() |> Enum.uniq()
 
   defp js_id(name) do
     if name in ~w(class default delete do else export extends finally for function if import in instanceof new return super switch this throw try typeof var void while with yield let static await async) do

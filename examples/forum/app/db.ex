@@ -15,7 +15,7 @@ defmodule Forum.App.Db do
     dir =
       case System.get_env("FORUM_DATA_DIR") do
         d when is_binary(d) and d != "" -> d
-        _ -> Path.join(base_dir || Path.expand("..", __DIR__), "data")
+        _ -> Path.join(base_dir || Path.expand("..", __DIR__), "database")
       end
 
     File.mkdir_p!(dir)

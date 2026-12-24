@@ -13,9 +13,16 @@ defmodule Lyn.Db.SqlitePort do
   @op_exec_raw 2
   @op_query 3
   @op_close 4
+  @op_read 5
+  @op_typed 6
 
   # Milliseconds that a statement waits for the transaction of another process
   @max_wait 30_000
+
+  # Milliseconds that a statement may take, unless whoever asks says otherwise; 0 is no limit
+  @statement_ms 30_000
+
+  @gone "The connection to the database was closed: its program ended or didn't answer. The next statement opens another"
 
   @type_null 0
   @type_int 1
@@ -28,14 +35,33 @@ defmodule Lyn.Db.SqlitePort do
   end
 
   # The server answers within its own time limits, so callers don't need one
-  def exec_raw(pid, sql), do: GenServer.call(pid, {{:exec_raw, sql}, who()}, :infinity)
-  def query(pid, sql, bindings \\ []), do: GenServer.call(pid, {{:query, sql, bindings}, who()}, :infinity)
+  def exec_raw(pid, sql, ms \\ @statement_ms), do: call(pid, {:exec_raw, sql, ms})
+  def query(pid, sql, bindings \\ [], ms \\ @statement_ms), do: call(pid, {:query, sql, bindings, ms})
+
+  @doc """
+  One statement that only reads: SQLite refuses it when it writes. Keeps the first `keep` rows, each a list of values,
+  and counts them all in `count`. Stopped after `ms` milliseconds.
+  """
+  def read(pid, sql, keep, ms), do: call(pid, {:read, sql, keep, ms})
+
+  @doc """
+  SQL that somebody typed. Stopped after `ms` milliseconds; a transaction that it leaves open is rolled back, and the
+  answer is the error -4: what the app writes next would be part of it otherwise.
+  """
+  def typed(pid, sql, ms), do: call(pid, {:typed, sql, ms})
 
   @doc "Starts a transaction with `sql` (`BEGIN`) and keeps other processes out until `finish/2`."
-  def begin(pid, sql), do: GenServer.call(pid, {{:begin, sql}, who()}, :infinity)
+  def begin(pid, sql), do: call(pid, {:begin, sql})
 
   @doc "Ends the transaction with `sql`. A `COMMIT` that fails leaves it open, for a `ROLLBACK`."
-  def finish(pid, sql), do: GenServer.call(pid, {{:finish, sql}, who()}, :infinity)
+  def finish(pid, sql), do: call(pid, {:finish, sql})
+
+  # (an exit would carry the statement and its values into logs)
+  defp call(pid, request) do
+    GenServer.call(pid, {request, who()}, :infinity)
+  catch
+    :exit, _ -> {:error, {-1, @gone}}
+  end
 
   defp who, do: [self() | Process.get(:"$callers", [])]
 
@@ -54,6 +80,8 @@ defmodule Lyn.Db.SqlitePort do
     path = Keyword.fetch!(opts, :path)
     wal = if Keyword.get(opts, :wal, false), do: 1, else: 0
     bin = port_binary()
+    # (its program may die: see :give_up)
+    Process.flag(:trap_exit, true)
 
     port =
       Port.open({:spawn_executable, bin}, [
@@ -110,6 +138,13 @@ defmodule Lyn.Db.SqlitePort do
     {:noreply, %{state | waiting: :queue.from_list(waiting)}}
   end
 
+  # (between two statements)
+  def handle_info({:EXIT, port, _reason}, %{port: port} = state), do: handle_info(:give_up, state)
+
+  # An answer that never came would be taken for the next statement's: the connection ends, and the next use opens another
+  # (those who wait learn it by that: see call/2)
+  def handle_info(:give_up, state), do: {:stop, :normal, state}
+
   def handle_info(_message, state), do: {:noreply, state}
 
   defp may_run?(nil, _who), do: true
@@ -131,18 +166,29 @@ defmodule Lyn.Db.SqlitePort do
 
   defp next(state), do: state
 
-  defp run({:exec_raw, sql}, _who, state), do: {send_and_recv(state.port, raw_frame(sql)), state}
+  defp run({:exec_raw, sql, ms}, _who, state), do: {send_and_recv(state.port, raw_frame(sql, ms), ms), state}
 
-  defp run({:query, sql, bindings}, _who, state) do
+  defp run({:query, sql, bindings, ms}, _who, state) do
     frame =
       IO.iodata_to_binary([
-        <<@op_query, byte_size(sql)::big-unsigned-32>>,
+        <<@op_query, ms::big-unsigned-32, byte_size(sql)::big-unsigned-32>>,
         sql,
         <<length(bindings)::big-unsigned-32>>,
         encode_bindings(bindings)
       ])
 
-    {send_and_recv(state.port, frame), state}
+    {send_and_recv(state.port, frame, ms), state}
+  end
+
+  defp run({:read, sql, keep, ms}, _who, state) do
+    port = state.port
+    tell(port, <<@op_read, keep::big-unsigned-32, ms::big-unsigned-32, byte_size(sql)::big-unsigned-32, sql::binary>>)
+    {await(port, ms + 5_000, &decode_read/1), state}
+  end
+
+  defp run({:typed, sql, ms}, _who, state) do
+    tell(state.port, <<@op_typed, ms::big-unsigned-32, byte_size(sql)::big-unsigned-32, sql::binary>>)
+    {await(state.port, ms + 5_000, &decode_response/1), state}
   end
 
   defp run({:begin, _sql}, _who, %{owner: {_, _}} = state) do
@@ -167,7 +213,7 @@ defmodule Lyn.Db.SqlitePort do
     end
   end
 
-  defp raw_frame(sql), do: <<@op_exec_raw, byte_size(sql)::big-unsigned-32, sql::binary>>
+  defp raw_frame(sql, ms \\ @statement_ms), do: <<@op_exec_raw, ms::big-unsigned-32, byte_size(sql)::big-unsigned-32, sql::binary>>
 
   @impl true
   def terminate(_reason, %{port: port}) do
@@ -183,17 +229,34 @@ defmodule Lyn.Db.SqlitePort do
     _, _ -> :ok
   end
 
-  defp send_and_recv(port, frame) do
-    Port.command(port, frame)
+  # (the program counts the statement's time itself, and answers soon after)
+  defp send_and_recv(port, frame, ms \\ @statement_ms) do
+    tell(port, frame)
+    await(port, if(ms == 0, do: :infinity, else: ms + 5_000), &decode_response/1)
+  end
 
+  # (a port that is gone has left a message, which `await/3` finds)
+  defp tell(port, frame) do
+    Port.command(port, frame)
+  rescue
+    ArgumentError -> false
+  end
+
+  defp await(port, ms, decode) do
     receive do
       {^port, {:data, resp}} ->
-        decode_response(resp)
+        decode.(resp)
 
+      # (its {:EXIT, port, _} comes next)
       {^port, {:exit_status, status}} ->
         {:error, {status, "SQLite port exited unexpectedly with status #{status}"}}
+
+      {:EXIT, ^port, _reason} ->
+        send(self(), :give_up)
+        {:error, {-1, @gone}}
     after
-      30_000 ->
+      ms ->
+        send(self(), :give_up)
         {:error, {-1, "SQLite port query timed out"}}
     end
   end
@@ -246,6 +309,21 @@ defmodule Lyn.Db.SqlitePort do
     {:error, {-1, "Malformed SQLite port response (#{byte_size(other)} bytes)"}}
   end
 
+  defp decode_read(<<0, col_count::big-unsigned-32, rest::binary>>) do
+    {cols, <<kept::big-unsigned-32, rest::binary>>} = decode_strings(col_count, rest, [])
+    {rows, <<count::big-signed-64, _::binary>>} = decode_lists(kept, col_count, rest, [])
+    {:ok, %{columns: cols, rows: rows, count: count}}
+  end
+
+  defp decode_read(other), do: decode_response(other)
+
+  defp decode_lists(0, _width, rest, acc), do: {Enum.reverse(acc), rest}
+
+  defp decode_lists(n, width, rest, acc) do
+    {row, rest} = Enum.map_reduce(List.duplicate(nil, width), rest, fn _, rest -> decode_val(rest) end)
+    decode_lists(n - 1, width, rest, [row | acc])
+  end
+
   defp decode_strings(0, rest, acc), do: {Enum.reverse(acc), rest}
 
   defp decode_strings(n, <<len::big-unsigned-32, str::binary-size(len), rest::binary>>, acc) do
@@ -276,16 +354,18 @@ defmodule Lyn.Db.SqlitePort do
   defp decode_val(<<@type_blob, len::big-unsigned-32, b::binary-size(len), rest::binary>>),
     do: {b, rest}
 
-  defp port_binary do
-    candidates = [
-      Path.join([System.get_env("LYN_PACKAGE_ROOT") || "", "priv", "lyn_sqlite_port"]),
-      Path.join([:code.priv_dir(:lyn) |> to_string(), "lyn_sqlite_port"]),
-      Path.expand("../../priv/lyn_sqlite_port", __DIR__),
-      Path.expand("../../../priv/lyn_sqlite_port", __DIR__)
-    ]
+  @doc "The path of `priv/lyn_sqlite_port`, or nil where it wasn't built (there was no C compiler)."
+  def program do
+    # (never one that happens to be in the current folder)
+    named = with root when root not in [nil, ""] <- System.get_env("LYN_PACKAGE_ROOT"), do: [Path.join(root, "priv")], else: (_ -> [])
+    folders = named ++ [:code.priv_dir(:lyn) |> to_string(), Path.expand("../../priv", __DIR__), Path.expand("../../../priv", __DIR__)]
 
-    Enum.find(candidates, fn p -> p != "" and File.exists?(p) end) ||
+    folders |> Enum.map(&(&1 |> Path.join("lyn_sqlite_port") |> Path.expand())) |> Enum.find(&File.regular?/1)
+  end
+
+  defp port_binary do
+    program() ||
       raise RuntimeError,
-            "priv/lyn_sqlite_port binary not found. Run `mix compile` to build the SQLite port driver."
+            "priv/lyn_sqlite_port binary not found. It is built by `mix compile`, which needs a C compiler and SQLite's headers (libsqlite3-dev)."
   end
 end

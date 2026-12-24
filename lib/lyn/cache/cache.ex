@@ -71,6 +71,15 @@ defmodule Lyn.Cache do
   @doc "Deletes every value of this cache, and nothing else in its folder or in Redis."
   def flush, do: store() |> call(:flush, []) |> ok?()
 
+  @doc """
+  What is kept, for looking around: `{:ok, [%{key, bytes, expires_at}]}` in the order of the keys, never the values.
+  `:unlisted` when the store of your own has no `entries/2`.
+  """
+  def entries(limit \\ 200) do
+    %module{} = store = store()
+    if Code.ensure_loaded?(module) and function_exported?(module, :entries, 2), do: call(store, :entries, [limit]), else: :unlisted
+  end
+
   @doc "The seconds that a value has left: `nil` when there is none, `:infinity` when it has no end."
   def ttl(key) do
     case call(store(), :fetch, [key!(key)]) do

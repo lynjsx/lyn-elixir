@@ -13,8 +13,10 @@ const { installBrowser, settle } = require('./fake-browser.js');
 
 let passed = 0;
 let failed = 0;
+const cleanups = []; // of the test that is running
 async function test(name, fn) {
   try { await fn(); passed++; console.log(`  PASS  ${name}`); } catch (err) { failed++; console.error(`  FAIL  ${name}\n        ${err.stack || err.message}`); }
+  for (const cleanup of cleanups.splice(0)) await cleanup();
 }
 
 // Loads runtime/dist/<name>.js and gives what the core would have got from it
@@ -48,9 +50,13 @@ function tab(answers = []) {
   };
   const lyn = { callServer: async () => null };
   const live = part('live', { lyn, report() {} });
-  const el = (connected = true) => { elements.push({ isConnected: connected }); return elements.at(-1); };
+  const elements = [];
+  const el = (connected = true) => { elements.push({ isConnected: connected }); return elements[elements.length - 1]; };
+  // Closes the tab: it goes on polling every second or so otherwise, and asks the fetch() of whichever test runs then
+  const close = async () => { for (const e of elements) e.isConnected = false; await lyn.live.refresh(); };
+  cleanups.push(close);
   const follow = (channel, cursor, state = {}, element = el()) => { live.bind(state, { v: { channel, cursor } }, element); return { state, el: element }; };
-  return { lyn, live, asked, sources, follow, poll: () => lyn.live.refresh(), bc: () => channels[0], hear: (m) => channels[0].onmessage({ data: m }) };
+  return { lyn, live, asked, sources, follow, el, close, poll: () => lyn.live.refresh(), bc: () => channels[0], hear: (m) => channels[0].onmessage({ data: m }) };
 }
 const event = (id, channel, payload = id) => ({ id, channel, event: 'change', payload });
 
@@ -140,8 +146,7 @@ await test('live: an event that comes while the last one is being fetched is fet
   const t = tab();
   let calls = 0;
   const done = [];
-  const el = { isConnected: true };
-  elements.push(el);
+  const el = t.el();
   t.lyn.callServer = () => { calls++; return new Promise((r) => done.push(r)); };
   const state = {};
   t.live.bind(state, { v: { channel: 'a', cursor: 1, rpc: 'list' } }, el);
@@ -167,6 +172,17 @@ await test('live: a new page that was rendered before the last pushed event hear
   await settle(60);
   assert.equal(t.asked[1].since, 10);
   assert.equal(late.state.v, 11);
+});
+
+await test('live: a tab asks again by itself, and no more once what it showed is gone', async () => {
+  const open = tab();
+  open.follow('a', 10);
+  const closed = tab();
+  closed.follow('a', 10);
+  await closed.close();
+  // (both use the fetch() of the last one; the first wait is 1 s, give or take 15%)
+  await settle(1300);
+  assert.deepEqual(closed.asked, [{ since: 10, channels: ['a'] }], 'the open tab asked, the closed one did not');
 });
 
 // --- call() ------------------------------------------------------------------------------------------------------------

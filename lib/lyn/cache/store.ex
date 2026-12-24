@@ -13,6 +13,11 @@ defmodule Lyn.Cache.Store do
   @doc "Says that this process computes the value of `key`. `token` is for `unlock`; the lock ends by itself after `ms`."
   @callback lock(store, key :: String.t(), token :: String.t(), ms :: pos_integer) :: boolean | {:error, String.t()}
   @callback unlock(store, key :: String.t(), token :: String.t()) :: :ok
+
+  @doc "What is kept, without the values: at most `limit` of them, in the order of their keys. For Lyn Studio."
+  @callback entries(store, limit :: pos_integer) ::
+              {:ok, [%{key: String.t(), bytes: non_neg_integer, expires_at: integer | nil}]} | {:error, String.t()}
+  @optional_callbacks entries: 2
 end
 
 defmodule Lyn.Cache.MemoryStore do
@@ -52,6 +57,19 @@ defmodule Lyn.Cache.MemoryStore do
   def flush(_) do
     :ets.delete_all_objects(State.cache_table())
     :ok
+  end
+
+  @impl true
+  def entries(_, limit) do
+    now = now()
+    clock = System.system_time(:millisecond)
+
+    kept =
+      for {key, json, until, _} <- :ets.tab2list(State.cache_table()), is_nil(until) or until > now do
+        %{key: key, bytes: byte_size(json), expires_at: until && div(clock + until - now, 1000)}
+      end
+
+    {:ok, kept |> Enum.sort_by(& &1.key) |> Enum.take(limit)}
   end
 
   # (the processes of one node already wait for each other, see Lyn.Cache.Locks)
@@ -127,6 +145,22 @@ defmodule Lyn.Cache.FileStore do
   def flush(store) do
     Enum.each(files(store), &File.rm/1)
     :ok
+  end
+
+  @impl true
+  def entries(store, limit) do
+    now = System.system_time(:second)
+
+    kept =
+      for path <- files(store),
+          String.ends_with?(path, ".json"),
+          {:ok, raw} <- [File.read(path)],
+          {:ok, %{"key" => key, "value" => json, "until" => until}} when is_binary(key) and is_binary(json) <- [JSON.decode(raw)],
+          is_nil(until) or (is_integer(until) and until > now) do
+        %{key: key, bytes: byte_size(json), expires_at: until}
+      end
+
+    {:ok, kept |> Enum.sort_by(& &1.key) |> Enum.take(limit)}
   end
 
   @impl true
@@ -233,11 +267,35 @@ defmodule Lyn.Cache.RedisStore do
   def flush(store), do: flush(store, "0")
 
   defp flush(store, cursor) do
-    pattern = String.replace(store.prefix, ~r/[\\*?\[\]]/, "\\\\\\0") <> "*"
-
-    with {:ok, [next, keys]} <- run(store, ["SCAN", cursor, "MATCH", pattern, "COUNT", "500"]),
+    with {:ok, [next, keys]} <- run(store, ["SCAN", cursor, "MATCH", pattern(store), "COUNT", "500"]),
          {:ok, _} <- if(keys == [], do: {:ok, 0}, else: run(store, ["DEL" | keys])) do
       if next == "0", do: :ok, else: flush(store, next)
+    end
+  end
+
+  # A few steps of the scan, not the whole of a big Redis: this is for looking around
+  @impl true
+  def entries(store, limit) do
+    with {:ok, keys} <- some_keys(store, "0", [], limit, 20),
+         {:ok, replies} <- sizes(store, keys) do
+      now = System.system_time(:second)
+
+      kept =
+        for {key, [{:ok, bytes}, {:ok, ttl}]} when ttl != -2 <- Enum.zip(keys, Enum.chunk_every(replies, 2)) do
+          %{key: String.replace_prefix(key, store.prefix, ""), bytes: bytes, expires_at: if(ttl >= 0, do: now + ttl)}
+        end
+
+      {:ok, Enum.sort_by(kept, & &1.key)}
+    end
+  end
+
+  defp sizes(_store, []), do: {:ok, []}
+  defp sizes(store, keys), do: Redis.pipeline(store.url, Enum.flat_map(keys, &[["STRLEN", &1], ["TTL", &1]]), timeout: store.timeout)
+
+  defp some_keys(store, cursor, found, limit, steps) do
+    with {:ok, [next, keys]} <- run(store, ["SCAN", cursor, "MATCH", pattern(store), "COUNT", "500"]) do
+      found = Enum.uniq(found ++ Enum.reject(keys, &String.starts_with?(&1, store.prefix <> "lock:")))
+      if next == "0" or length(found) >= limit or steps == 1, do: {:ok, Enum.take(found, limit)}, else: some_keys(store, next, found, limit, steps - 1)
     end
   end
 
@@ -257,6 +315,7 @@ defmodule Lyn.Cache.RedisStore do
     :ok
   end
 
+  defp pattern(store), do: String.replace(store.prefix, ~r/[\\*?\[\]]/, "\\\\\\0") <> "*"
   defp run(store, args), do: Redis.command(store.url, args, timeout: store.timeout)
   defp done({:ok, _}), do: :ok
   defp done(error), do: error

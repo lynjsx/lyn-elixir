@@ -543,7 +543,7 @@ defmodule Lyn.Validation.Validator do
   defp numeric_string?(s), do: match?({:ok, _}, parse_numeric_value(s))
 
   defp parse_numeric_value(s) do
-    trimmed = String.trim(s)
+    trimmed = trimmed(s)
 
     if trimmed == "" do
       :error
@@ -561,8 +561,11 @@ defmodule Lyn.Validation.Validator do
     end
   end
 
+  # Spaces around a value are nobody's fault; a line break doesn't belong in a number or a date, and would be kept with it
+  defp trimmed(s), do: if(String.contains?(s, ["\n", "\r"]), do: "", else: String.trim(s))
+
   defp valid_date_string?(s) do
-    trimmed = String.trim(s)
+    trimmed = trimmed(s)
 
     cond do
       match?({:ok, _}, Date.from_iso8601(trimmed)) ->

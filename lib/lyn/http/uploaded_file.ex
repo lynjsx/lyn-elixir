@@ -39,7 +39,7 @@ defmodule Lyn.Http.UploadedFile do
     htaccess htpasswd ini shtml shtm stm cgi pl py rb sh
     asp aspx ashx asmx cer jsp jspx cfm
     html htm xhtml xht mht mhtml svg svgz xml xsl xslt
-    js mjs swf hta exe dll bat cmd com ex exs eex heex lynx
+    js mjs swf hta exe dll bat cmd com ex exs eex heex lynx lex
   ))
 
   defstruct name: "upload.bin",

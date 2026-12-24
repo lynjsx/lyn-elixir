@@ -155,6 +155,40 @@ defmodule Lyn.AuthOAuthRbacTest do
     end
   end
 
+  describe "an OAuth profile" do
+    setup do
+      Env.set("APP_KEY", String.duplicate("s", 40))
+      OAuth.set_state_secret(String.duplicate("s", 40))
+      for provider <- ["github", "google"], do: OAuth.configure(provider, %{client_id: "cid", client_secret: "csec", redirect_uri: "https://app.test/back"})
+      :ok
+    end
+
+    defp signed_in(provider, profile) do
+      OAuth.set_http_sender(fn req ->
+        body = if req.url =~ "token", do: %{"access_token" => "tok_123"}, else: if(req.url =~ "/emails", do: [], else: profile)
+        {:ok, %{status: 200, headers: %{}, body: JSON.encode!(body)}}
+      end)
+
+      info = OAuth.authorization(provider)
+      state = URI.decode_query(URI.parse(info.url).query)["state"]
+      OAuth.handle_callback(provider, %{"code" => "abc", "state" => state}, %{OAuth.state_cookie() => info.cookie}).id
+    end
+
+    test "has the id that the provider gave" do
+      assert signed_in("github", %{"id" => 42}) == "42"
+      assert signed_in("github", %{"id" => 0}) == "0"
+      assert signed_in("google", %{"sub" => "10769150350006150715113082367"}) == "10769150350006150715113082367"
+    end
+
+    test "without an id signs nobody in: all of them would be one user" do
+      for provider <- ["github", "google"], id <- [nil, "", "  ", false, true, [], [1], %{}, %{"a" => 1}], key <- ["id", "sub"] do
+        assert_raise RuntimeError, ~r/#{provider} sent has no id/, fn -> signed_in(provider, %{key => id, "name" => "Ada"}) end
+      end
+
+      assert_raise RuntimeError, ~r/has no id/, fn -> signed_in("github", %{"login" => "ada"}) end
+    end
+  end
+
   describe "Granular RBAC Permissions (7 SQL tables)" do
     test "creates roles, groups, permissions, checks wildcards & delegates via Auth.can?" do
       Permissions.ensure_tables()

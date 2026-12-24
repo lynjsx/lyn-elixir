@@ -248,7 +248,7 @@ defmodule Lyn.Auth.OAuth do
 
     %OAuthUser{
       provider: p,
-      id: to_string(raw_user["id"] || raw_user["sub"] || ""),
+      id: user_id!(p, raw_user),
       name: raw_user["name"] || raw_user["displayName"] || raw_user["global_name"] || raw_user["username"] || raw_user["login"],
       email: verified_email,
       unverified_email: unverified_email,
@@ -258,6 +258,17 @@ defmodule Lyn.Auth.OAuth do
       raw: raw_user
     }
   end
+
+  # Without an id of its own everybody who signs in so would be the same user
+  defp user_id!(provider, profile) do
+    case if(is_nil(profile["id"]), do: profile["sub"], else: profile["id"]) do
+      id when is_integer(id) or is_float(id) -> to_string(id)
+      id when is_binary(id) -> if String.trim(id) == "", do: no_id!(provider), else: id
+      _ -> no_id!(provider)
+    end
+  end
+
+  defp no_id!(provider), do: raise(RuntimeError, "OAuth: the profile that #{provider} sent has no id, so nobody can be signed in with it")
 
   defp extract_emails("github", pdef, raw_user, access_token, sender) do
     emails_url = pdef[:emails_url] || pdef["emailsUrl"]

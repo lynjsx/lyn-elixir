@@ -56,6 +56,23 @@ defmodule Lyn.HttpRoutingServerTest do
   end
 
   describe "Request & Response security hardening" do
+    test "H-09: no address of a page leads to another site, whatever a browser leaves out of it" do
+      dir = Lyn.Test.DevApp.folder(%{"lyn.json" => "{}", "ui/pages/index.lynx" => "def Index(), do: <p>Hi</p>\n"})
+      client = Lyn.Project.from_dir(dir) |> App.new() |> AppTester.new()
+
+      for path <- ["//evil.example", "/\\evil.example", "/\t/evil.example", "/\n/evil.example", "/\r\n//evil.example/", "/\0/evil.example", "/\t\\evil.example", "\t//evil.example", "/ /evil.example"] do
+        response = AppTester.get(client, path)
+        location = TestResponse.header(response, "location")
+        assert {path, 308} == {path, TestResponse.status(response)}
+        # (as a browser reads it: without tabs and line ends, and with \\ as /)
+        refute location =~ ~r/[\x00-\x20\\]/
+        assert location =~ ~r/\A\/[^\/]/
+      end
+
+      assert TestResponse.header(AppTester.get(client, "/a//b/?x=1&y=%0A"), "location") == "/a/b?x=1&y=%0A"
+      assert TestResponse.status(AppTester.get(client, "/%09/evil.example")) == 404
+    end
+
     test "H-13/H-14: preserves // paths, trusted proxy right-to-left IP, and rejects CR/LF/NUL headers" do
       assert Request.path_of("//evil.com/x") == "//evil.com/x"
 

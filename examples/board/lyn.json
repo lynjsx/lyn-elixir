@@ -1,5 +1,10 @@
 {
+  "name": "Team Board",
   "sources": { "ui": "Board.Ui" },
+  "pages": "ui/pages",
+  "components": "ui/components",
+  "public": "public",
   "cache": ".lyn-cache",
-  "navigation": "spa"
+  "navigation": "spa",
+  "port": 8080
 }

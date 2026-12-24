@@ -58,6 +58,19 @@ defmodule Lyn.ConditionsTest do
     for {:shown_to_all, name, _} <- Conditions.all(), do: assert(page(t, name, false, 0) =~ @secret, name)
   end
 
+  # (test/js/test_conditions.mjs alone does the same, and takes names of pages)
+  @tag timeout: 600_000
+  test "the browser shows for each state what the server renders for it" do
+    dir = Path.join(System.tmp_dir!(), "lyn_cond_test_#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(dir) end)
+    pages = Path.join(System.tmp_dir!(), "pages_#{System.unique_integer([:positive])}.json")
+    on_exit(fn -> File.rm(pages) end)
+    File.write!(pages, JSON.encode!(Conditions.rendered(dir)))
+    {said, code} = System.cmd("node", [Path.expand("js/test_conditions.mjs", __DIR__)], env: [{"PAGES", pages}], stderr_to_stdout: true)
+    assert {said, code} == {said, 0}
+    assert said =~ ~r/\AConditions: 2\d\d pages, \d{4} checks, 0 failed\n\z/
+  end
+
   defp island(html) do
     [_, json] = Regex.run(~r/<script type="application\/json"[^>]*>(.*?)<\/script>/s, html)
     JSON.decode!(json)

@@ -370,7 +370,7 @@ defmodule Roster.App.Scheduler do
 
   @doc """
   Durable Queue handler: generates weekly payroll breakdown CSV (regular + 1.5x overtime)
-  and saves it to `data/exports/payroll-{jobId}.csv` for download.
+  and saves it to `storage/exports/payroll-{jobId}.csv` for download.
   """
   def run_payroll_export_job(payload, %Job{} = job) do
     monday = monday_of(to_string(payload["week"] || ""))
@@ -474,7 +474,7 @@ defmodule Roster.App.Scheduler do
     base =
       case System.get_env("ROSTER_DATA_DIR") do
         d when is_binary(d) and d != "" -> d
-        _ -> Path.expand("../data", __DIR__)
+        _ -> Path.expand("../storage", __DIR__)
       end
 
     Path.join(String.trim_trailing(base, "/"), "exports")

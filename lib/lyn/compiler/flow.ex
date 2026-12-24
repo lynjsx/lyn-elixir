@@ -605,8 +605,9 @@ defmodule Lyn.Compiler.Flow do
       list when is_list(list) -> list |> list_pattern() |> list_parts(src, 0)
       {:%{}, _, pairs} -> Enum.flat_map(pairs, fn {k, p} -> pattern_parts(p, part(src, {:key, map_key(k)})) end)
       {:%, _, _} -> fail("The browser can't match a struct")
-      {:<>, _, [prefix, rest]} when is_binary(prefix) -> pattern_parts(rest, call(:String, :slice, [src, String.length(prefix), 1_000_000_000]))
+      {:<>, _, [prefix, rest]} when is_binary(prefix) -> pattern_parts(rest, after_prefix(src, prefix))
       lit when is_binary(lit) or is_number(lit) or is_atom(lit) -> []
+      {:-, _, [n]} when is_number(n) -> []
       _ -> cant_match(pat)
     end
   end
@@ -629,6 +630,17 @@ defmodule Lyn.Compiler.Flow do
   defp map_key(k), do: cant_match(k)
 
   defp call(mod, f, args), do: {{:., [], [{:__aliases__, [], [mod]}, f]}, [], args}
+  defp after_prefix(src, prefix), do: call(:String, :slice, [src, String.length(prefix), 1_000_000_000])
+
+  # Whether src matches pat, and a name that is in it twice is the same thing in both places
+  defp matches(pat, src) do
+    pat
+    |> pattern_parts(src)
+    |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+    |> Enum.flat_map(fn {_, [first | more]} -> Enum.map(more, &{:===, [], [first, &1]}) end)
+    |> Enum.reduce(pattern_test(pat, src), &both(&2, &1))
+  end
+
   defp both(true, b), do: b
   defp both(a, true), do: a
   defp both(a, b), do: {:&&, [], [a, b]}
@@ -645,7 +657,7 @@ defmodule Lyn.Compiler.Flow do
       [] -> {:===, [], [src, []]}
       list when is_list(list) -> list_test(list_pattern(list), src)
       {:%{}, _, pairs} -> Enum.reduce(pairs, map_test(src), fn {k, p}, acc -> acc |> both(key_test(src, map_key(k))) |> both(pattern_test(p, part(src, {:key, k}))) end)
-      {:<>, _, [prefix, rest]} when is_binary(prefix) -> {:is_binary, [], [src]} |> both(call(:String, :starts_with?, [src, prefix])) |> both(pattern_test(rest, src))
+      {:<>, _, [prefix, rest]} when is_binary(prefix) -> {:is_binary, [], [src]} |> both(call(:String, :starts_with?, [src, prefix])) |> both(pattern_test(rest, after_prefix(src, prefix)))
       lit when is_binary(lit) or is_number(lit) or is_atom(lit) -> {:===, [], [src, lit]}
       {:-, _, [n]} when is_number(n) -> {:===, [], [src, -n]}
       _ -> cant_match(pat)
@@ -817,6 +829,13 @@ defmodule Lyn.Compiler.Flow do
           %Element{is_component: true} = el -> component(el, sc)
           el -> {:__lyn_jsx__, meta, [element(el, sc)]}
         end
+
+      # (a range on its own is the numbers in it, which 1..-1//1 has none of)
+      {{:., _, [{:__aliases__, _, [mod]}, :slice]} = slice, meta, [x, {:"..//", rm, [from, to, 1]}]} when mod in [:String, :Enum] ->
+        {slice, meta, [value(x, sc), {:.., rm, [value(from, sc), value(to, sc)]}]}
+
+      {{:., _, [{:__aliases__, _, [mod]}, :slice]} = slice, meta, [x, {:.., rm, [from, to]}]} when mod in [:String, :Enum] ->
+        {slice, meta, [value(x, sc), {:.., rm, [value(from, sc), value(to, sc)]}]}
 
       {:|>, _, [left, right]} ->
         value(pipe(left, right), sc)
@@ -1329,7 +1348,7 @@ defmodule Lyn.Compiler.Flow do
           {[pat], guards} = split_when([head])
           {shown, shown_scope} = if jsx_inside?(subject), do: {subject, inner_scope}, else: look_tuple(subject, inner_scope)
           inner = bind_pattern(pat, shown, shown_scope, inner_scope)
-          matches = pattern_test(pat, shown)
+          matches = matches(pat, shown)
           test = if matches == true, do: true, else: condition(matches, pin_scope(pat, shown_scope, inner_scope))
           test = Enum.reduce(guards, test, fn g, t -> if t == true, do: condition(g, inner), else: {:&&, m, [t, condition(g, inner)]} end)
           other = rest || fn -> branch(nil, sc, leaf) end
@@ -1564,7 +1583,8 @@ defmodule Lyn.Compiler.Flow do
         # {:ok, _} = ... raises when it gets something else
         {:=, _, [var, _]} = first
         read_tmp = Map.put(%{}, Atom.to_string(elem(tmp, 0)), {:plain, Atom.to_string(elem(var, 0))})
-        check = if always?(lhs), do: [], else: [{:__lyn_match__, m, [condition(pattern_test(lhs, tmp), Map.merge(sc, read_tmp)), show(lhs)]}]
+        test = if always?(lhs) and matches(lhs, tmp) == pattern_test(lhs, tmp), do: true, else: matches(lhs, tmp)
+        check = if test == true, do: [], else: [{:__lyn_match__, m, [condition(test, Map.merge(sc, read_tmp)), show(lhs)]}]
         {{:__lyn_seq__, m, [[first | check ++ more]]}, sc2}
     end
   end

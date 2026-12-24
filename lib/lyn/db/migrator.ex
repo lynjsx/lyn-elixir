@@ -35,7 +35,17 @@ defmodule Lyn.Db.Migrator do
     )
   end
 
-  def migrate(%__MODULE__{} = m) do
+  @doc """
+  Whether the migrations can run on this connection. Those written in Elixir name the default one wherever they name none
+  (`Schema.create("users", ...)`), so on another connection only a folder with `.sql` files alone can run.
+  """
+  def runnable?(%__MODULE__{connection: "default"}), do: true
+  def runnable?(%__MODULE__{} = m), do: m.directory |> migration_files() |> Enum.all?(&String.ends_with?(&1, ".sql"))
+
+  @doc "Runs what hasn't run yet, and gives the names. Somebody who asks for the same at the same time waits, and finds nothing to do."
+  def migrate(%__MODULE__{} = m), do: alone(m, fn -> run_pending(m) end)
+
+  defp run_pending(m) do
     ensure_table(m)
     ran = ran_map(m)
     files = migration_files(m.directory)
@@ -58,7 +68,12 @@ defmodule Lyn.Db.Migrator do
     end)
   end
 
-  def rollback(%__MODULE__{} = m, steps \\ 1) do
+  @doc "Undoes the last batch, or the last `steps` batches, and gives the names."
+  def rollback(%__MODULE__{} = m, steps \\ 1), do: alone(m, fn -> undo_batches(m, steps) end)
+
+  defp alone(m, fun), do: :global.trans({{__MODULE__, m.connection}, self()}, fun, [node()])
+
+  defp undo_batches(m, steps) do
     ensure_table(m)
     steps = max(1, trunc(steps))
 
@@ -91,9 +106,9 @@ defmodule Lyn.Db.Migrator do
     end
   end
 
+  @doc "Every migration and whether it has run. Only looks: where nothing has run yet, no table is made for it."
   def status(%__MODULE__{} = m) do
-    ensure_table(m)
-    ran = ran_map(m)
+    ran = if Schema.has_table?(@table, m.connection), do: ran_map(m), else: %{}
     files = migration_files(m.directory) |> Enum.map(&Path.basename/1)
     all_names = (files ++ Map.keys(ran)) |> Enum.uniq() |> Enum.sort()
 
@@ -137,7 +152,17 @@ defmodule Lyn.Db.Migrator do
     end
   end
 
+  # What goes wrong in a migration names its file. It may take as long as it needs: a large table's index does
   defp run_migration_file(file, direction, connection) do
+    Db.without_time_limit(fn -> run_file(file, direction, connection) end)
+  rescue
+    e ->
+      message = "Migration #{Path.basename(file)} failed: #{Exception.message(e)}"
+      # (of its own kind where that has a message to change: who asks for a database's error gets one)
+      reraise if(is_map_key(e, :message), do: Map.put(e, :message, message), else: RuntimeError.exception(message)), __STACKTRACE__
+  end
+
+  defp run_file(file, direction, connection) do
     cond do
       String.ends_with?(file, ".sql") ->
         content = File.read!(file)
@@ -150,10 +175,11 @@ defmodule Lyn.Db.Migrator do
         {spec, _} = Code.eval_file(file)
         fun = if is_map(spec), do: Map.get(spec, direction) || Map.get(spec, to_string(direction)), else: nil
 
-        if is_function(fun, 0) do
-          fun.()
-        else
-          if is_function(fun, 1), do: fun.(connection)
+        cond do
+          is_function(fun, 0) -> fun.()
+          is_function(fun, 1) -> fun.(connection)
+          not is_map(spec) -> raise ArgumentError, "it has to end with a map: %{up: fn -> ... end, down: fn -> ... end}"
+          true -> raise ArgumentError, "it has no function `#{direction}`"
         end
     end
   end

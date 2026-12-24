@@ -36,10 +36,15 @@ defmodule Lyn.Auth.Store do
 
   def hash(id), do: Base.encode16(:crypto.hash(:sha256, id), case: :lower)
 
+  defmodule Unreachable do
+    @moduledoc "Sessions are kept in Redis, and it can't be reached. (For a database it is a `Lyn.Db.Error`.)"
+    defexception [:message]
+  end
+
   def redis!(url, args) do
     case Redis.command(url, args) do
       {:ok, reply} -> reply
-      {:error, why} -> raise RuntimeError, "Can't reach what is kept in Redis: #{why}"
+      {:error, why} -> raise Unreachable, message: "Can't reach what is kept in Redis: #{why}"
     end
   end
 

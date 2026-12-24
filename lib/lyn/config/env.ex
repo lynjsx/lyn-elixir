@@ -6,8 +6,12 @@ defmodule Lyn.Config.Env do
 
   alias Lyn.State
 
+  require Logger
+
   @ns :env
   @min_secret_bytes 32
+  # Names of an environment where somebody develops or tests
+  @development ["development", "dev", "local", "test", "testing"]
   @secret_patterns [
     "SECRET",
     "KEY",
@@ -24,19 +28,23 @@ defmodule Lyn.Config.Env do
 
   def min_secret_bytes, do: @min_secret_bytes
 
-  @doc "Loads a `.env` file into Lyn's env store (returns `%{}` if file doesn't exist)."
+  @doc """
+  Loads a `.env` file into Lyn's env store (returns `%{}` if file doesn't exist). One that is there and can't be read is an
+  error, and then this is production until a setting says otherwise: nobody knows what it would have said.
+  """
   def load(path, opts \\ []) do
     override = Keyword.get(opts, :override, false)
 
-    cond do
-      not File.exists?(path) ->
+    case File.read(path) do
+      {:error, reason} when reason in [:enoent, :enotdir] ->
         %{}
 
-      not File.regular?(path) ->
-        raise RuntimeError, "Cannot read .env file: #{path}"
+      {:error, reason} ->
+        State.put_global(:env_unreadable, :file, path)
+        raise RuntimeError, "Cannot read .env file: #{path} (#{:file.format_error(reason)})"
 
-      true ->
-        content = File.read!(path)
+      {:ok, content} ->
+        State.delete_global(:env_unreadable, :file)
         parsed = parse(content, override: override)
 
         Enum.each(parsed, fn {k, v} ->
@@ -49,17 +57,13 @@ defmodule Lyn.Config.Env do
     end
   end
 
-  @doc "Parses `.env` text into a map with multiline quote, escape, and `${VAR:-fallback}` interpolation support."
+  @doc """
+  Parses `.env` text into a map with multiline quote, escape, and `${VAR:-fallback}` interpolation support. The text is UTF-8,
+  or UTF-16 with a byte order mark as some Windows programs write it. A line that is neither is read as Latin-1.
+  """
   def parse(content, opts \\ []) when is_binary(content) do
     override = Keyword.get(opts, :override, false)
-
-    content =
-      case content do
-        <<0xEF, 0xBB, 0xBF, rest::binary>> -> rest
-        other -> other
-      end
-
-    lines = Regex.split(~r/\r\n|\n|\r/, content)
+    lines = for line <- Regex.split(~r/\r\n|\n|\r/, without_mark(content)), do: if(String.valid?(line), do: line, else: :unicode.characters_to_binary(line, :latin1))
     {raw_map, order} = parse_lines(lines, 0, length(lines), %{}, [])
 
     Enum.reduce(order, %{}, fn key, acc ->
@@ -74,6 +78,18 @@ defmodule Lyn.Config.Env do
 
       Map.put(acc, key, val)
     end)
+  end
+
+  defp without_mark(content) do
+    case :unicode.bom_to_encoding(content) do
+      # (that is its answer for a text without a mark too)
+      {:latin1, 0} ->
+        content
+
+      {encoding, size} ->
+        text = binary_part(content, size, byte_size(content) - size)
+        with text when not is_binary(text) <- if(encoding == :utf8, do: text, else: :unicode.characters_to_binary(text, encoding)), do: raise(RuntimeError, "The .env file isn't whole: its text is UTF-16, and a part of a character is missing")
+    end
   end
 
   defp parse_lines(_lines, idx, total, acc, order) when idx >= total, do: {acc, Enum.reverse(order)}
@@ -150,7 +166,7 @@ defmodule Lyn.Config.Env do
   defp scan_dq_chunk(<<"\\\\", rest::binary>>, out), do: scan_dq_chunk(rest, ["\\" | out])
   defp scan_dq_chunk(<<"\\$", rest::binary>>, out), do: scan_dq_chunk(rest, ["$" | out])
   defp scan_dq_chunk(<<"\\", c::utf8, rest::binary>>, out), do: scan_dq_chunk(rest, [<<"\\", c::utf8>> | out])
-  defp scan_dq_chunk(<<c::utf8, rest::binary>>, out), do: scan_dq_chunk(rest, [<<c::utf8>> | out])
+  defp scan_dq_chunk(<<c, rest::binary>>, out), do: scan_dq_chunk(rest, [<<c>> | out])
 
   defp scan_single_quoted(chunk, lines, idx, total, acc) do
     case :binary.match(chunk, "'") do
@@ -175,9 +191,9 @@ defmodule Lyn.Config.Env do
   defp strip_comment_loop(<<"#", _rest::binary>>, true, out),
     do: IO.iodata_to_binary(Enum.reverse(out))
 
-  defp strip_comment_loop(<<c::utf8, rest::binary>>, _prev_space, out) do
+  defp strip_comment_loop(<<c, rest::binary>>, _prev_space, out) do
     space? = c in [?\s, ?\t, ?\r, ?\n]
-    strip_comment_loop(rest, space?, [<<c::utf8>> | out])
+    strip_comment_loop(rest, space?, [<<c>> | out])
   end
 
   defp resolve_interpolation(str, raw_map, resolved, override, visiting) do
@@ -285,23 +301,51 @@ defmodule Lyn.Config.Env do
 
   def reset do
     State.clear_global(@ns)
+    State.clear_global(:env_unreadable)
+    State.clear_global(:env_said)
   end
 
   @doc """
   H-02: Explicit production detection.
-  Checks `LYN_ENV` first, then `APP_ENV`; returns true if the first non-empty
-  value is `"production"` or `"prod"` (case-insensitive).
+  Checks `LYN_ENV` first, then `APP_ENV`. A name that isn't one of `development`, `dev`, `local`, `test` and `testing` counts
+  as production (`staging`, or a misspelled `prodution`), and the log says so once. When neither is set and a `.env` file
+  couldn't be read, it is production too.
   """
   def is_production? do
-    val =
-      case non_empty_raw("LYN_ENV") do
-        nil -> non_empty_raw("APP_ENV")
-        v -> v
-      end
+    case stage() do
+      nil ->
+        State.get_global(:env_unreadable, :file) != nil
 
-    case val do
-      nil -> false
-      s -> String.downcase(String.trim(s)) in ["production", "prod"]
+      {_, name} ->
+        if String.downcase(name) in @development do
+          false
+        else
+          say_unknown()
+          true
+        end
+    end
+  end
+
+  @doc "What to tell a developer when this is production only because the environment's name isn't known, or nil."
+  def unknown_stage do
+    with {key, name} <- stage(), false <- String.downcase(name) in ["production", "prod" | @development] do
+      name = name |> String.replace_invalid() |> String.replace(~r/[^\x20-\x7e]+/, "?") |> String.slice(0, 60)
+      "#{key}=#{name} counts as production. Where you develop, write local, development or test"
+    else
+      _ -> nil
+    end
+  end
+
+  defp stage do
+    Enum.find_value(["LYN_ENV", "APP_ENV"], fn key -> with(name when name != nil <- non_empty_raw(key), do: {key, String.trim(name)}) end)
+  end
+
+  defp say_unknown do
+    note = unknown_stage()
+
+    if note != nil and State.get_global(:env_said, :note) != note do
+      State.put_global(:env_said, :note, note)
+      Logger.warning("[lyn] #{note}")
     end
   end
 
@@ -364,13 +408,16 @@ defmodule Lyn.Config.Env do
     |> Enum.sort_by(&elem(&1, 0))
     |> Enum.map(fn {k, v} ->
       cond do
-        not is_secret_key?(k) -> %{"key" => k, "value" => v, "masked" => false}
+        not is_secret_key?(k) and not password_in_url?(v) -> %{"key" => k, "value" => v, "masked" => false}
         # Shown as "(empty)" as before; still marked masked, so Copy fetches the real (empty) value
         v == "" -> %{"key" => k, "value" => "(empty)", "masked" => true}
         true -> %{"key" => k, "value" => mask_middle(v), "masked" => true}
       end
     end)
   end
+
+  # DATABASE_URL=postgres://user:password@host/app
+  defp password_in_url?(value), do: value =~ ~r{://[^/\s@:]*:[^/\s@]+@}
 
   @doc """
   Hides the middle of a value, keeping a few characters at each end so two values can be told apart. Short

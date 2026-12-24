@@ -69,7 +69,7 @@ defmodule Lyn.Http.Request do
             parse_multipart(Map.get(headers, "content-type", ""), body)
 
           String.starts_with?(ct, "application/x-www-form-urlencoded") ->
-            {URI.decode_query(body), %{}}
+            {decode_query(body), %{}}
 
           true ->
             {%{}, %{}}
@@ -358,10 +358,11 @@ defmodule Lyn.Http.Request do
           else
             split_part =
               case String.split(trimmed, "\r\n\r\n", parts: 2) do
-                [h, b] -> {h, String.trim_trailing(b, "\r\n")}
+                # (only the line break before the boundary: a file may end in some of its own)
+                [h, b] -> {h, String.replace_suffix(b, "\r\n", "")}
                 _ ->
                   case String.split(trimmed, "\n\n", parts: 2) do
-                    [h, b] -> {h, String.trim_trailing(b, "\n")}
+                    [h, b] -> {h, String.replace_suffix(b, "\n", "")}
                     _ -> nil
                   end
               end
@@ -426,7 +427,7 @@ defmodule Lyn.Http.Request do
       case String.split(String.trim(pair), "=", parts: 2) do
         [k, v] when k != "" ->
           key = String.trim(k)
-          if Map.has_key?(acc, key), do: acc, else: Map.put(acc, key, URI.decode_www_form(String.trim(v)))
+          if Map.has_key?(acc, key), do: acc, else: Map.put(acc, key, decode_part(String.trim(v)))
 
         _ ->
           acc
@@ -437,12 +438,27 @@ defmodule Lyn.Http.Request do
   defp parse_query_from_uri(uri) do
     case String.split(uri, "?", parts: 2) do
       [_, qs] ->
-        qs |> String.split("#", parts: 2) |> hd() |> URI.decode_query()
+        qs |> String.split("#", parts: 2) |> hd() |> decode_query()
 
       _ ->
         %{}
     end
   end
+
+  # As URI.decode_query/1, but a % that starts no escape is a % instead of an error
+  defp decode_query(text) do
+    for pair <- String.split(text, "&"), pair != "", into: %{} do
+      case String.split(pair, "=", parts: 2) do
+        [key, value] -> {decode_part(key), decode_part(value)}
+        [key] -> {decode_part(key), ""}
+      end
+    end
+  end
+
+  defp decode_part(text), do: text |> String.replace("+", " ") |> decode_path()
+
+  @doc "A part of a path, or of a query, with its escapes decoded. A % that starts no escape stays."
+  def decode_path(text), do: Regex.replace(~r/%([0-9a-fA-F]{2})/, text, fn _, hex -> Base.decode16!(hex, case: :mixed) end)
 
   defp normalize_form(m) when is_map(m), do: Map.new(m, fn {k, v} -> {to_string(k), v} end)
   defp normalize_form(_), do: %{}

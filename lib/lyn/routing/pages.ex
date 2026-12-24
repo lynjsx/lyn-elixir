@@ -5,6 +5,7 @@ defmodule Lyn.Routing.Pages do
   """
 
   alias Lyn.Auth
+  alias Lyn.Dev.Profiler
   alias Lyn.Http.{Attributes, Request, Response}
   alias Lyn.Page
   alias Lyn.Permissions
@@ -53,9 +54,12 @@ defmodule Lyn.Routing.Pages do
     end
   end
 
-  @doc "H-09: Collapses repeated slashes, trims trailing slash, and encodes backslashes."
+  @doc """
+  H-09: Collapses repeated slashes, trims trailing slash, and encodes backslashes, spaces and control characters: a browser
+  leaves tabs and line ends out of an address, so `/<tab>/evil.test` in a redirect would be `//evil.test` to it.
+  """
   def canonical_path(path) when is_binary(path) do
-    escaped = String.replace(path, "\\", "%5C")
+    escaped = Regex.replace(~r/[\x00-\x20\x7f\\]/, path, fn <<byte>> -> "%" <> Base.encode16(<<byte>>) end)
     collapsed = Regex.replace(~r/\/{2,}/, escaped, "/")
     trimmed = String.trim_trailing(collapsed, "/")
     if trimmed == "", do: "/", else: trimmed
@@ -69,6 +73,7 @@ defmodule Lyn.Routing.Pages do
 
     case RouteTable.match_page(routes, req.path) do
       {route, path_params} ->
+        Profiler.note_route("page", route.path, route.component.fqn, path_params)
         query_props = bind_query_props(route.component.params, path_params, req.query)
         props = Map.merge(query_props, path_params)
         render_with_layouts(pages, routes, route.component, route.layouts, props, req, 200, false)
@@ -124,7 +129,7 @@ defmodule Lyn.Routing.Pages do
         r in Redirect ->
           _ = Page.finish()
           Redirect.refuse_other_site!(r, Request.header(req, "host"))
-          Response.redirect(r.url, r.status)
+          Response.redirect(r.url, r.status, %{}, external: true)
 
         _ in NotFound ->
           _ = Page.finish()
@@ -145,7 +150,7 @@ defmodule Lyn.Routing.Pages do
     cond do
       Request.expects_json?(req) -> Response.json(%{"error" => e.message}, e.status)
       e.status == 404 -> not_found(pages, routes, req, is_404?)
-      e.status == 401 and canonical_path(Request.path_of(Auth.login_redirect())) != req.path -> Response.redirect(Auth.login_redirect(), 302)
+      e.status == 401 and canonical_path(Request.path_of(Auth.login_redirect())) != req.path -> Response.redirect(Auth.login_redirect(), external: true)
       true -> Response.text(e.message, e.status)
     end
   end
@@ -164,7 +169,7 @@ defmodule Lyn.Routing.Pages do
 
   defp build_document(pages, body_html, meta, layouts) do
     title = meta.title || "Lyn App"
-    nav_mode = if pages.project.navigation == "ssr", do: "mpa", else: "spa"
+    nav_mode = if pages.project.navigation == "spa", do: "spa", else: "mpa"
     layouts_csv = Enum.map_join(layouts, ",", & &1.fqn)
     rt_ver = BrowserRuntime.version()
 
@@ -174,7 +179,7 @@ defmodule Lyn.Routing.Pages do
     needs_runtime? = comp_js != "" or needs_spa? or needs_hmr?
 
     perm_meta =
-      if Permissions.active?() do
+      if ComponentRegistry.asks_for_permissions?() do
         "<meta name=\"lyn-permissions\" content=\"#{Html.escape(JSON.encode!(Permissions.effective_permissions()))}\">"
       else
         ""
