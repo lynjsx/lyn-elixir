@@ -207,6 +207,7 @@ await test('4b. what Elixir refuses to add to or to change raises here too, inst
   assert.deepEqual(map, { a: 1 });
   // and what Elixir takes goes on working
   assert.deepEqual(f.ex_list_concat([1], [2]), [1, 2]);
+  assert.deepEqual(f.ex_list_concat([], { a: 1 }), { a: 1 }); // (as in Elixir)
   assert.deepEqual(f.ex_list_sub([1, 2, 1], [1]), [2, 1]);
   assert.deepEqual(f.map_put({}, 'x', 3), { x: 3 });
   assert.deepEqual(f.map_merge(map, { b: 2 }), { a: 1, b: 2 });

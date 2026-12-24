@@ -100,7 +100,8 @@
       return sa + sb;
     },
     ex_list_concat(a, b) {
-      return needList(a, '++ (on its left)').concat(needList(b, '++ (on its right)'));
+      const left = needList(a, '++ (on its left)');
+      return left.length ? left.concat(needList(b, '++ (on its right)')) : b; // ([] ++ x is x, whatever x is)
     },
     ex_list_sub(a, b) {
       const la = needList(a, '-- (on its left)').slice();

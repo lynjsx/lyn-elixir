@@ -15,7 +15,7 @@
  "functions": {
   "ex_truthy": "ex_truthy:l=>!1!==l&&null!=l",
   "ex_concat": "ex_concat:(n,l)=>(null==n?\"\":String(n))+(null==l?\"\":String(l))",
-  "ex_list_concat": "ex_list_concat:(t,e)=>needList(t,\"++ (on its left)\").concat(needList(e,\"++ (on its right)\"))",
+  "ex_list_concat": "ex_list_concat(t,n){const e=needList(t,\"++ (on its left)\");return e.length?e.concat(needList(n,\"++ (on its right)\")):n}",
   "ex_list_sub": "ex_list_sub(s,t){const e=needList(s,\"-- (on its left)\").slice();for(const s of needList(t,\"-- (on its right)\")){const t=e.indexOf(s);-1!==t&&e.splice(t,1)}return e}",
   "ex_in": "ex_in:(r,t)=>null!=t&&(Array.isArray(t)?t.includes(r):\"string\"==typeof t?t.includes(String(r)):\"object\"==typeof t&&Object.prototype.hasOwnProperty.call(t,String(r)))",
   "ex_get": "ex_get(r,e,n){if(null==r)return void 0===n?null:n;if(Array.isArray(r)&&\"number\"==typeof e&&Number.isInteger(e)){const l=e<0?r.length+e:e;return l>=0&&l<r.length?r[l]:void 0===n?null:n}if(safeKey(e))return void 0===n?null:n;const l=php.at(r,e);return void 0===l?void 0===n?null:n:l}",
