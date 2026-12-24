@@ -432,10 +432,10 @@ defmodule Lyn.Dev.Activity do
   defp random(bytes), do: bytes |> :crypto.strong_rand_bytes() |> Base.encode16(case: :lower)
   defp now, do: System.system_time(:second)
 
-  # The files of a folder with this ending, oldest first
+  # The store's files in a folder with this ending, oldest first. ("cache" can be a folder where the app has a studio/ too)
   defp files(dir, ending) do
     case File.ls(dir) do
-      {:ok, names} -> for name <- Enum.sort(names), String.ends_with?(name, ending), do: Path.join(dir, name)
+      {:ok, names} -> for name <- Enum.sort(names), String.ends_with?(name, ending), ending == ".tmp" or name =~ ~r/\A\d{16}-/, do: Path.join(dir, name)
       _ -> []
     end
   end

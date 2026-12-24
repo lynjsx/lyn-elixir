@@ -97,7 +97,7 @@ Cached 12/12 file(s) in /srv/my-app/.lyn-cache
 
 This compiles every file in full and exits with 1 if one fails or a key of `lyn.json` is wrong, and runs nothing of the app. The server compiles files when it starts, whether you ran this or not.
 
-`lynx clear` removes the folder `.lyn-cache`. It is safe at any time.
+`lynx clear` removes the folder `.lyn-cache`. It is safe at any time. When `lyn.json` names another folder as `cache`, only Lyn's own files in it go; one that holds something of the app (`"."`, `"ui"`, `"public"`) is refused with exit code 1.
 
 ## start
 

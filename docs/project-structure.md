@@ -77,7 +77,7 @@ doesn't know are ignored, and one that looks like a misspelled one is named.
 | `components` | The components folder: where `lynx ui:add`, Studio's UI kit and the generators put components | `components` (or `Components`) in the first source folder |
 | `extension` | What the generators name source files: `"lynx"` or `"lex"`. Files of both are always read | `"lynx"` |
 | `public` | Static files, served as they are (never dotfiles) | `public/` if it exists |
-| `cache` | Compiled files and the cache's data | `.lyn-cache` |
+| `cache` | Compiled files and the cache's data. Give it a folder of its own: `lynx clear` deletes nothing in one that holds something of the app | `.lyn-cache` |
 | `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page | `"spa"` |
 | `bootstrap` | The code every entry point runs first: `.env`, the database, auth, context | none |
 | `database` | The default SQLite database: used when the bootstrap connects no database. Opened on the first query | none |
@@ -172,6 +172,8 @@ These rules became stricter. An app that relied on the old ones has to change so
   403. Remove `require_login: false` to have people sign in.
 - A role or group that doesn't exist can't be given any more: `Permissions.create_user_group`, `set_group_roles`,
   `assign_role_to_user` and the others raise an `ArgumentError` such as `Role #9 not found.`
+- `lynx clear` (after 0.5.0) deletes nothing, and exits with 1, when the `cache` folder holds something of the app. With `"cache": "."` it
+  deleted the app. In a folder that isn't named `.lyn-cache`, files that aren't Lyn's stay.
 - `lynx check` and `lynx build` refuse an attribute that does nothing, such as `@atuh true`: the function below it was open to everyone.
 - In production, source files are read when the app starts and not again. A file that changed on the server was used at once: restart now.
 - A `.env` file that is there and can't be read counts as production until a setting says otherwise. A text in UTF-16 is read; the whole

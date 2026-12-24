@@ -7,7 +7,7 @@ defmodule Lyn.Project do
   alias Lyn.Compiler.{CompileError, FileCompiler, SourceFile}
   alias Lyn.Config.Env
   alias Lyn.Db
-  alias Lyn.Project.Config
+  alias Lyn.Project.{CacheFolder, Config}
   alias Lyn.Routing.RouteTable
   alias Lyn.Runtime.{ComponentRegistry, ServerRegistry}
   alias Lyn.State
@@ -18,6 +18,7 @@ defmodule Lyn.Project do
             sources: %{},
             first_source: nil,
             cache_dir: nil,
+            cache_as_written: ".lyn-cache",
             pages_dir: nil,
             components_dir: nil,
             extension: "lynx",
@@ -47,6 +48,7 @@ defmodule Lyn.Project do
       sources: config.sources,
       first_source: config.first_source,
       cache_dir: config.cache,
+      cache_as_written: config.cache_as_written,
       pages_dir: config.pages,
       components_dir: config.components,
       extension: config.extension,
@@ -236,8 +238,12 @@ defmodule Lyn.Project do
     res
   end
 
-  def clear(%__MODULE__{cache_dir: cache_dir}) do
-    if File.dir?(cache_dir), do: File.rm_rf!(cache_dir)
+  @doc """
+  What `lynx clear` does. Raises a RuntimeError, with nothing deleted, when the cache folder holds something of the app; also
+  when something in it can't be deleted.
+  """
+  def clear(%__MODULE__{} = proj) do
+    :ok = CacheFolder.clear(proj)
     State.clear_global(:project_compiled)
     State.clear_global(:project_ready)
     :ok

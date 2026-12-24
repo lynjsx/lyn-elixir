@@ -237,8 +237,9 @@ defmodule Lyn.Cli.Application do
 
   defp dispatch("clear", pos, _flags) do
     proj = load_project(resolve_target(List.first(pos)))
-    Project.clear(proj)
-    IO.puts("Cleared cache at #{proj.cache_dir}")
+    rescue_message(fn -> Project.clear(proj) end)
+    others? = match?({:ok, %{type: :directory}}, File.lstat(proj.cache_dir))
+    IO.puts("Cleared cache at #{proj.cache_dir}#{if others?, do: " (files that aren't Lyn's stay)"}")
     0
   end
 
