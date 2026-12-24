@@ -54,6 +54,34 @@
     return s === '__proto__' || s === 'constructor' || s === 'prototype';
   }
 
+  function kindOf(v) {
+    if (v === null || v === undefined) return 'nil';
+    if (Array.isArray(v)) return 'a list';
+    if (typeof v === 'string') return 'a text';
+    if (typeof v === 'number') return 'a number';
+    if (typeof v === 'boolean') return String(v);
+    return isPlainObject(v) ? 'a map' : 'a ' + typeof v;
+  }
+
+  // Elixir raises BadMapError or FunctionClauseError here: the browser must not go on with an empty map or list instead
+  function needMap(m, name) {
+    if (m !== null && typeof m === 'object' && !Array.isArray(m)) return m;
+    throw new TypeError(name + ' needs a map, but got ' + kindOf(m)
+      + (Array.isArray(m) ? '. To add to a list write list ++ [value]; to change one of its values use List.replace_at(list, index, value).' : '.'));
+  }
+
+  function needList(list, name) {
+    if (Array.isArray(list)) return list;
+    throw new TypeError(name + ' needs a list, but got ' + kindOf(list)
+      + (isPlainObject(list) ? '. To add a key to a map use Map.put(map, key, value).' : typeof list === 'string' && name[0] === '+' ? '. To join texts write a <> b.' : '.'));
+  }
+
+  function copyMap(...maps) {
+    const out = {};
+    for (const m of maps) for (const [k, v] of entriesOf(m)) if (!safeKey(k)) setKey(out, k, v);
+    return out;
+  }
+
   function toList(enumVal) {
     if (enumVal === null || enumVal === undefined) return [];
     if (Array.isArray(enumVal)) return enumVal;
@@ -72,14 +100,11 @@
       return sa + sb;
     },
     ex_list_concat(a, b) {
-      const la = Array.isArray(a) ? a : [];
-      const lb = Array.isArray(b) ? b : [];
-      return la.concat(lb);
+      return needList(a, '++ (on its left)').concat(needList(b, '++ (on its right)'));
     },
     ex_list_sub(a, b) {
-      const la = Array.isArray(a) ? a.slice() : [];
-      const lb = Array.isArray(b) ? b : [];
-      for (const item of lb) {
+      const la = needList(a, '-- (on its left)').slice();
+      for (const item of needList(b, '-- (on its right)')) {
         const idx = la.indexOf(item);
         if (idx !== -1) la.splice(idx, 1);
       }
@@ -103,18 +128,7 @@
       return v === undefined ? (defVal === undefined ? null : defVal) : v;
     },
     ex_map_update(obj, patch) {
-      const out = {};
-      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-        for (const [k, v] of entriesOf(obj)) {
-          if (!safeKey(k)) setKey(out, k, v);
-        }
-      }
-      if (patch && typeof patch === 'object' && !Array.isArray(patch)) {
-        for (const [k, v] of entriesOf(patch)) {
-          if (!safeKey(k)) setKey(out, k, v);
-        }
-      }
-      return out;
+      return copyMap(needMap(obj, '%{map | key: value}'), patch);
     },
     to_string(v) {
       if (v === null || v === undefined) return '';
@@ -421,32 +435,32 @@
 
     // --- List.*
     list_first(list, defVal) {
-      const a = Array.isArray(list) ? list : [];
+      const a = needList(list, 'List.first');
       return a.length ? a[0] : (defVal === undefined ? null : defVal);
     },
     list_last(list, defVal) {
-      const a = Array.isArray(list) ? list : [];
+      const a = needList(list, 'List.last');
       return a.length ? a[a.length - 1] : (defVal === undefined ? null : defVal);
     },
     list_flatten(list) {
-      return Array.isArray(list) ? list.flat(Infinity) : [];
+      return needList(list, 'List.flatten').flat(Infinity);
     },
     list_insert_at(list, idx, val) {
-      const a = Array.isArray(list) ? list.slice() : [];
+      const a = needList(list, 'List.insert_at').slice();
       let i = Math.trunc(Number(idx) || 0);
       if (i < 0) i = Math.max(0, a.length + i + 1);
       a.splice(i, 0, val);
       return a;
     },
     list_delete_at(list, idx) {
-      const a = Array.isArray(list) ? list.slice() : [];
+      const a = needList(list, 'List.delete_at').slice();
       let i = Math.trunc(Number(idx) || 0);
       if (i < 0) i = a.length + i;
       if (i >= 0 && i < a.length) a.splice(i, 1);
       return a;
     },
     list_replace_at(list, idx, val) {
-      const a = Array.isArray(list) ? list.slice() : [];
+      const a = needList(list, 'List.replace_at').slice();
       let i = Math.trunc(Number(idx) || 0);
       if (i < 0) i = a.length + i;
       if (i >= 0 && i < a.length) a[i] = val;
@@ -458,44 +472,39 @@
     },
 
     // --- Map.* (H-26 prototype-pollution safe)
-    map_get(m, k, defVal) { return php.ex_get(m, k, defVal); },
+    map_get(m, k, defVal) { return php.ex_get(needMap(m, 'Map.get'), k, defVal); },
     map_put(m, k, v) {
-      const out = php.ex_map_update(m, {});
+      const out = copyMap(needMap(m, 'Map.put'));
       if (!safeKey(k)) setKey(out, String(k), v);
       return out;
     },
     map_delete(m, k) {
-      const out = php.ex_map_update(m, {});
+      const out = copyMap(needMap(m, 'Map.delete'));
       if (!safeKey(k)) delete out[String(k)];
       return out;
     },
-    map_merge(a, b) { return php.ex_map_update(a, b); },
-    map_keys(m) { return isPlainObject(m) ? keysOf(m) : []; },
-    map_values(m) { return isPlainObject(m) ? valuesOf(m) : []; },
+    map_merge(a, b) { return copyMap(needMap(a, 'Map.merge'), needMap(b, 'Map.merge')); },
+    map_keys(m) { return keysOf(needMap(m, 'Map.keys')); },
+    map_values(m) { return valuesOf(needMap(m, 'Map.values')); },
     map_has_key(m, k) {
-      if (!isPlainObject(m) || safeKey(k)) return false;
-      return Object.prototype.hasOwnProperty.call(m, String(k));
+      return Object.prototype.hasOwnProperty.call(needMap(m, 'Map.has_key?'), String(k)) && !safeKey(k);
     },
     map_take(m, ks) {
       const out = {};
-      if (!isPlainObject(m) || !Array.isArray(ks)) return out;
-      for (const k of ks) {
+      needMap(m, 'Map.take');
+      for (const k of needList(ks, 'Map.take (for the keys)')) {
         const s = String(k);
         if (!safeKey(s) && Object.prototype.hasOwnProperty.call(m, s)) setKey(out, s, m[s]);
       }
       return out;
     },
     map_drop(m, ks) {
-      const dropSet = new Set((Array.isArray(ks) ? ks : []).map(String));
-      const out = {};
-      if (!isPlainObject(m)) return out;
-      for (const [k, v] of entriesOf(m)) {
-        if (!safeKey(k) && !dropSet.has(k)) setKey(out, k, v);
-      }
+      const out = copyMap(needMap(m, 'Map.drop'));
+      for (const k of needList(ks, 'Map.drop (for the keys)')) delete out[String(k)];
       return out;
     },
     map_update(m, k, defVal, fn) {
-      const out = php.ex_map_update(m, {});
+      const out = copyMap(needMap(m, 'Map.update'));
       const s = String(k);
       if (safeKey(s)) return out;
       setKey(out, s, Object.prototype.hasOwnProperty.call(out, s) ? fn(out[s]) : defVal);

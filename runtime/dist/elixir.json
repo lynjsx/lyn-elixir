@@ -6,16 +6,20 @@
   "lynPermissions": "function lynPermissions(){if(Array.isArray(global.__lyn_permissions))return global.__lyn_permissions;if(global.document&&\"function\"==typeof global.document.querySelector){const r=global.document.querySelector('meta[name=\"lyn-permissions\"]');if(r)try{const e=JSON.parse(r.getAttribute(\"content\")||\"[]\");if(Array.isArray(e))return e}catch{}}return[]}",
   "permMatches": "function permMatches(t,r){const i=String(r||\"\").trim().toLowerCase();if(!i)return!1;for(const r of t){const t=String(r||\"\").trim().toLowerCase();if(t){if(\"*\"===t||t===i)return!0;if(t.endsWith(\".*\")&&i.startsWith(t.slice(0,-1)))return!0;if(t.endsWith(\":*\")&&i.startsWith(t.slice(0,-1)))return!0}}return!1}",
   "safeKey": "function safeKey(t){const o=String(t);return\"__proto__\"===o||\"constructor\"===o||\"prototype\"===o}",
+  "kindOf": "function kindOf(n){return null==n?\"nil\":Array.isArray(n)?\"a list\":\"string\"==typeof n?\"a text\":\"number\"==typeof n?\"a number\":\"boolean\"==typeof n?String(n):isPlainObject(n)?\"a map\":\"a \"+typeof n}",
+  "needMap": "function needMap(e,r){if(null!==e&&\"object\"==typeof e&&!Array.isArray(e))return e;throw new TypeError(r+\" needs a map, but got \"+kindOf(e)+(Array.isArray(e)?\". To add to a list write list ++ [value]; to change one of its values use List.replace_at(list, index, value).\":\".\"))}",
+  "needList": "function needList(e,t){if(Array.isArray(e))return e;throw new TypeError(t+\" needs a list, but got \"+kindOf(e)+(isPlainObject(e)?\". To add a key to a map use Map.put(map, key, value).\":\"string\"==typeof e&&\"+\"===t[0]?\". To join texts write a <> b.\":\".\"))}",
+  "copyMap": "function copyMap(...o){const e={};for(const f of o)for(const[o,n]of entriesOf(f))safeKey(o)||setKey(e,o,n);return e}",
   "toList": "function toList(r){return null==r?[]:Array.isArray(r)?r:\"object\"==typeof r?entriesOf(r):[]}"
  },
  "functions": {
   "ex_truthy": "ex_truthy:l=>!1!==l&&null!=l",
   "ex_concat": "ex_concat:(n,l)=>(null==n?\"\":String(n))+(null==l?\"\":String(l))",
-  "ex_list_concat": "ex_list_concat(r,a){const c=Array.isArray(r)?r:[],t=Array.isArray(a)?a:[];return c.concat(t)}",
-  "ex_list_sub": "ex_list_sub(r,s){const i=Array.isArray(r)?r.slice():[],o=Array.isArray(s)?s:[];for(const r of o){const s=i.indexOf(r);-1!==s&&i.splice(s,1)}return i}",
+  "ex_list_concat": "ex_list_concat:(t,e)=>needList(t,\"++ (on its left)\").concat(needList(e,\"++ (on its right)\"))",
+  "ex_list_sub": "ex_list_sub(s,t){const e=needList(s,\"-- (on its left)\").slice();for(const s of needList(t,\"-- (on its right)\")){const t=e.indexOf(s);-1!==t&&e.splice(t,1)}return e}",
   "ex_in": "ex_in:(r,t)=>null!=t&&(Array.isArray(t)?t.includes(r):\"string\"==typeof t?t.includes(String(r)):\"object\"==typeof t&&Object.prototype.hasOwnProperty.call(t,String(r)))",
   "ex_get": "ex_get(r,e,n){if(null==r)return void 0===n?null:n;if(Array.isArray(r)&&\"number\"==typeof e&&Number.isInteger(e)){const l=e<0?r.length+e:e;return l>=0&&l<r.length?r[l]:void 0===n?null:n}if(safeKey(e))return void 0===n?null:n;const l=php.at(r,e);return void 0===l?void 0===n?null:n:l}",
-  "ex_map_update": "ex_map_update(e,r){const t={};if(e&&\"object\"==typeof e&&!Array.isArray(e))for(const[r,f]of entriesOf(e))safeKey(r)||setKey(t,r,f);if(r&&\"object\"==typeof r&&!Array.isArray(r))for(const[e,f]of entriesOf(r))safeKey(e)||setKey(t,e,f);return t}",
+  "ex_map_update": "ex_map_update:(a,e)=>copyMap(needMap(a,\"%{map | key: value}\"),e)",
   "to_string": "to_string:o=>null==o?\"\":\"boolean\"==typeof o?o?\"true\":\"false\":String(o)",
   "length": "length:e=>null==e?0:Array.isArray(e)||\"string\"==typeof e?e.length:\"object\"==typeof e?keysOf(e).length:0",
   "map_size": "map_size:e=>!e||\"object\"!=typeof e||Array.isArray(e)?0:keysOf(e).length",
@@ -94,23 +98,23 @@
   "enum_group_by": "enum_group_by(t,o,e){const n={};for(const r of toList(t)){const t=String(o(r));safeKey(t)||(Object.prototype.hasOwnProperty.call(n,t)||setKey(n,t,[]),n[t].push(\"function\"==typeof e?e(r):r))}return n}",
   "enum_chunk_every": "enum_chunk_every(t,e){const r=Math.max(1,Math.trunc(Number(e)||1)),n=toList(t),u=[];for(let t=0;t<n.length;t+=r)u.push(n.slice(t,t+r));return u}",
   "enum_frequencies": "enum_frequencies(e){const t={};for(const o of toList(e)){const e=String(o);safeKey(e)||setKey(t,e,(Object.prototype.hasOwnProperty.call(t,e)?t[e]:0)+1)}return t}",
-  "list_first": "list_first(r,t){const i=Array.isArray(r)?r:[];return i.length?i[0]:void 0===t?null:t}",
-  "list_last": "list_last(r,l){const t=Array.isArray(r)?r:[];return t.length?t[t.length-1]:void 0===l?null:l}",
-  "list_flatten": "list_flatten:a=>Array.isArray(a)?a.flat(1/0):[]",
-  "list_insert_at": "list_insert_at(r,t,a){const e=Array.isArray(r)?r.slice():[];let s=Math.trunc(Number(t)||0);return s<0&&(s=Math.max(0,e.length+s+1)),e.splice(s,0,a),e}",
-  "list_delete_at": "list_delete_at(e,t){const r=Array.isArray(e)?e.slice():[];let l=Math.trunc(Number(t)||0);return l<0&&(l=r.length+l),l>=0&&l<r.length&&r.splice(l,1),r}",
-  "list_replace_at": "list_replace_at(r,t,e){const a=Array.isArray(r)?r.slice():[];let l=Math.trunc(Number(t)||0);return l<0&&(l=a.length+l),l>=0&&l<a.length&&(a[l]=e),a}",
+  "list_first": "list_first(t,i){const s=needList(t,\"List.first\");return s.length?s[0]:void 0===i?null:i}",
+  "list_last": "list_last(t,l){const n=needList(t,\"List.last\");return n.length?n[n.length-1]:void 0===l?null:l}",
+  "list_flatten": "list_flatten:t=>needList(t,\"List.flatten\").flat(1/0)",
+  "list_insert_at": "list_insert_at(t,e,s){const i=needList(t,\"List.insert_at\").slice();let n=Math.trunc(Number(e)||0);return n<0&&(n=Math.max(0,i.length+n+1)),i.splice(n,0,s),i}",
+  "list_delete_at": "list_delete_at(e,t){const l=needList(e,\"List.delete_at\").slice();let n=Math.trunc(Number(t)||0);return n<0&&(n=l.length+n),n>=0&&n<l.length&&l.splice(n,1),l}",
+  "list_replace_at": "list_replace_at(e,t,l){const r=needList(e,\"List.replace_at\").slice();let a=Math.trunc(Number(t)||0);return a<0&&(a=r.length+a),a>=0&&a<r.length&&(r[a]=l),r}",
   "list_wrap": "list_wrap:r=>null==r?[]:Array.isArray(r)?r:[r]",
-  "map_get": "map_get:(e,p,a)=>php.ex_get(e,p,a)",
-  "map_put": "map_put(e,p,t){const a=php.ex_map_update(e,{});return safeKey(p)||setKey(a,String(p),t),a}",
-  "map_delete": "map_delete(e,t){const a=php.ex_map_update(e,{});return safeKey(t)||delete a[String(t)],a}",
-  "map_merge": "map_merge:(p,a)=>php.ex_map_update(p,a)",
-  "map_keys": "map_keys:a=>isPlainObject(a)?keysOf(a):[]",
-  "map_values": "map_values:a=>isPlainObject(a)?valuesOf(a):[]",
-  "map_has_key": "map_has_key:(a,e)=>!(!isPlainObject(a)||safeKey(e))&&Object.prototype.hasOwnProperty.call(a,String(e))",
-  "map_take": "map_take(r,t){const e={};if(!isPlainObject(r)||!Array.isArray(t))return e;for(const a of t){const t=String(a);!safeKey(t)&&Object.prototype.hasOwnProperty.call(r,t)&&setKey(e,t,r[t])}return e}",
-  "map_drop": "map_drop(r,e){const t=new Set((Array.isArray(e)?e:[]).map(String)),a={};if(!isPlainObject(r))return a;for(const[e,n]of entriesOf(r))safeKey(e)||t.has(e)||setKey(a,e,n);return a}",
-  "map_update": "map_update(e,t,p,a){const r=php.ex_map_update(e,{}),o=String(t);return safeKey(o)||setKey(r,o,Object.prototype.hasOwnProperty.call(r,o)?a(r[o]):p),r}",
+  "map_get": "map_get:(e,p,a)=>php.ex_get(needMap(e,\"Map.get\"),p,a)",
+  "map_put": "map_put(e,p,a){const t=copyMap(needMap(e,\"Map.put\"));return safeKey(p)||setKey(t,String(p),a),t}",
+  "map_delete": "map_delete(e,a){const t=copyMap(needMap(e,\"Map.delete\"));return safeKey(a)||delete t[String(a)],t}",
+  "map_merge": "map_merge:(e,a)=>copyMap(needMap(e,\"Map.merge\"),needMap(a,\"Map.merge\"))",
+  "map_keys": "map_keys:e=>keysOf(needMap(e,\"Map.keys\"))",
+  "map_values": "map_values:a=>valuesOf(needMap(a,\"Map.values\"))",
+  "map_has_key": "map_has_key:(a,e)=>Object.prototype.hasOwnProperty.call(needMap(a,\"Map.has_key?\"),String(e))&&!safeKey(e)",
+  "map_take": "map_take(e,t){const a={};needMap(e,\"Map.take\");for(const o of needList(t,\"Map.take (for the keys)\")){const t=String(o);!safeKey(t)&&Object.prototype.hasOwnProperty.call(e,t)&&setKey(a,t,e[t])}return a}",
+  "map_drop": "map_drop(e,o){const p=copyMap(needMap(e,\"Map.drop\"));for(const e of needList(o,\"Map.drop (for the keys)\"))delete p[String(e)];return p}",
+  "map_update": "map_update(e,a,p,t){const r=copyMap(needMap(e,\"Map.update\")),o=String(a);return safeKey(o)||setKey(r,o,Object.prototype.hasOwnProperty.call(r,o)?t(r[o]):p),r}",
   "integer_to_string": "integer_to_string:(t,r)=>Math.trunc(Number(t)||0).toString(r||10).toUpperCase()",
   "float_round": "float_round:(o,r)=>exRound(Number(o)||0,r||0)",
   "float_to_string": "float_to_string:r=>String(Number(r)||0)",
@@ -143,17 +147,32 @@
   "lynPermissions": [],
   "permMatches": [],
   "safeKey": [],
+  "kindOf": [],
+  "needMap": [
+   "kindOf"
+  ],
+  "needList": [
+   "kindOf"
+  ],
+  "copyMap": [
+   "safeKey"
+  ],
   "toList": [],
   "ex_truthy": [],
   "ex_concat": [],
-  "ex_list_concat": [],
-  "ex_list_sub": [],
+  "ex_list_concat": [
+   "needList"
+  ],
+  "ex_list_sub": [
+   "needList"
+  ],
   "ex_in": [],
   "ex_get": [
    "safeKey"
   ],
   "ex_map_update": [
-   "safeKey"
+   "needMap",
+   "copyMap"
   ],
   "to_string": [],
   "length": [],
@@ -314,41 +333,67 @@
    "safeKey",
    "toList"
   ],
-  "list_first": [],
-  "list_last": [],
-  "list_flatten": [],
-  "list_insert_at": [],
-  "list_delete_at": [],
-  "list_replace_at": [],
+  "list_first": [
+   "needList"
+  ],
+  "list_last": [
+   "needList"
+  ],
+  "list_flatten": [
+   "needList"
+  ],
+  "list_insert_at": [
+   "needList"
+  ],
+  "list_delete_at": [
+   "needList"
+  ],
+  "list_replace_at": [
+   "needList"
+  ],
   "list_wrap": [],
   "map_get": [
-   "ex_get"
+   "ex_get",
+   "needMap"
   ],
   "map_put": [
-   "ex_map_update",
-   "safeKey"
+   "safeKey",
+   "needMap",
+   "copyMap"
   ],
   "map_delete": [
-   "ex_map_update",
-   "safeKey"
+   "safeKey",
+   "needMap",
+   "copyMap"
   ],
   "map_merge": [
-   "ex_map_update"
+   "needMap",
+   "copyMap"
   ],
-  "map_keys": [],
-  "map_values": [],
+  "map_keys": [
+   "needMap"
+  ],
+  "map_values": [
+   "needMap"
+  ],
   "map_has_key": [
-   "safeKey"
+   "safeKey",
+   "needMap"
   ],
   "map_take": [
-   "safeKey"
+   "safeKey",
+   "needMap",
+   "needList"
   ],
   "map_drop": [
-   "safeKey"
+   "needMap",
+   "needList",
+   "copyMap"
   ],
   "map_update": [
-   "ex_map_update",
-   "safeKey"
+   "safeKey",
+   "needMap",
+   "copyMap"
   ],
   "integer_to_string": [],
   "float_round": [

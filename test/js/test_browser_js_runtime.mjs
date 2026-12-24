@@ -174,6 +174,50 @@ await test('4. H-26: ex_get and map_put refuse __proto__, constructor, prototype
   assert.equal(out.polluted, undefined);
 });
 
+await test('4b. what Elixir refuses to add to or to change raises here too, instead of losing the values', async () => {
+  bootPage(`<!doctype html><html><head></head><body><script data-lyn-runtime src="/_lyn/lyn.js"></script><script data-lyn-components>
+    ${stdlibBundle(Object.keys(elixirManifest.functions))}</script></body></html>`);
+  const f = global.__pe.php;
+  const map = { a: 1 };
+  for (const [call, said] of [
+    [() => f.ex_list_concat(map, [3]), /^\+\+ \(on its left\) needs a list, but got a map\. To add a key to a map use Map\.put/],
+    [() => f.ex_list_concat([3], map), /^\+\+ \(on its right\) needs a list, but got a map/],
+    [() => f.ex_list_concat('a', 'b'), /got a text\. To join texts write a <> b/],
+    [() => f.ex_list_concat(null, [3]), /got nil\.$/],
+    [() => f.ex_list_sub(map, [3]), /^-- \(on its left\) needs a list, but got a map/],
+    [() => f.map_put([1, 2], 'x', 3), /^Map\.put needs a map, but got a list\. To add to a list write list \+\+ \[value\]/],
+    [() => f.map_put(null, 'x', 3), /^Map\.put needs a map, but got nil\.$/],
+    [() => f.map_delete([1], 0), /^Map\.delete needs a map/],
+    [() => f.map_update([1], 0, 1, (x) => x), /^Map\.update needs a map/],
+    [() => f.map_merge(map, [1]), /^Map\.merge needs a map/],
+    [() => f.map_take([1], ['a']), /^Map\.take needs a map/],
+    [() => f.map_drop(map, 'a'), /^Map\.drop \(for the keys\) needs a list, but got a text/],
+    [() => f.map_get(null, 'a'), /^Map\.get needs a map, but got nil/],
+    [() => f.map_keys([1]), /^Map\.keys needs a map/],
+    [() => f.map_values('a'), /^Map\.values needs a map/],
+    [() => f.map_has_key(5, 'a'), /^Map\.has_key\? needs a map, but got a number/],
+    [() => f.ex_map_update([1], { a: 2 }), /^%\{map \| key: value\} needs a map, but got a list/],
+    [() => f.list_insert_at(map, 0, 1), /^List\.insert_at needs a list, but got a map/],
+    [() => f.list_delete_at(true, 0), /^List\.delete_at needs a list, but got true/],
+    [() => f.list_replace_at(null, 0, 1), /^List\.replace_at needs a list, but got nil/],
+    [() => f.list_first(map), /^List\.first needs a list/],
+    [() => f.list_last(map), /^List\.last needs a list/],
+    [() => f.list_flatten('a'), /^List\.flatten needs a list/],
+  ]) assert.throws(call, (e) => e instanceof TypeError && said.test(e.message), String(call));
+  assert.deepEqual(map, { a: 1 });
+  // and what Elixir takes goes on working
+  assert.deepEqual(f.ex_list_concat([1], [2]), [1, 2]);
+  assert.deepEqual(f.ex_list_sub([1, 2, 1], [1]), [2, 1]);
+  assert.deepEqual(f.map_put({}, 'x', 3), { x: 3 });
+  assert.deepEqual(f.map_merge(map, { b: 2 }), { a: 1, b: 2 });
+  assert.deepEqual(f.map_drop({ a: 1, b: 2 }, ['a', 'c']), { b: 2 });
+  assert.deepEqual(f.map_take({ a: 1, b: 2 }, ['a', 'c']), { a: 1 });
+  assert.deepEqual(f.map_delete({ a: 1, b: 2 }, 'a'), { b: 2 });
+  assert.deepEqual(f.map_update({ a: 1 }, 'a', 0, (x) => x + 1), { a: 2 });
+  assert.deepEqual(f.ex_map_update({ a: 1, b: 2 }, { a: 5 }), { a: 5, b: 2 });
+  assert.deepEqual([f.map_get(map, 'b', 7), f.map_keys(map), f.map_values(map), f.map_has_key(map, 'a'), f.map_has_key(map, 'b')], [7, ['a'], [1], true, false]);
+});
+
 await test('5. server.js RPC sends POST /_lyn/rpc with X-Lyn-Rpc: 1 and updates state', async () => {
   const serverJs = fs.readFileSync(path.join(distDir, 'server.js'), 'utf8');
   const html = `<!doctype html><html><head><meta name="lyn-rpc" content="/_lyn/rpc"></head><body>
