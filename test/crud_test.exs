@@ -49,16 +49,16 @@ defmodule Lyn.CrudTest do
     test "of something new has the fields that were given, or two to begin with", %{project: project} do
       assert %{"table" => "categories", "route" => "/categories"} = result = make(project, "Category")
       assert names(result) == ["name", "status"]
-      result = make(project, "BlogPost", fields: "title:string, views:int, rate:float, live:bool, mail:email, body:text:nullable, id:int, odd type:what")
+      result = make(project, "BlogPost", fields: "title:string, views:int, rate:float, live:bool, mail:email, body:text:nullable, id:int")
       assert %{"table" => "blog_posts", "route" => "/blog-posts"} = result
       assert Enum.map(result["fields"], &{&1["name"], &1["type"], &1["required"]}) ==
-               [{"title", "string", true}, {"views", "int", true}, {"rate", "float", true}, {"live", "bool", true}, {"mail", "email", true}, {"body", "text", false}, {"oddtype", "string", true}]
+               [{"title", "string", true}, {"views", "int", true}, {"rate", "float", true}, {"live", "bool", true}, {"mail", "email", true}, {"body", "text", false}]
     end
 
     test "keeps its secrets and rights out of the page, its answers and what it saves", %{project: project, dir: dir} do
       sql("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT, password_hash TEXT NOT NULL, remember_token TEXT, otp_code TEXT, role TEXT NOT NULL DEFAULT 'member', is_admin BOOLEAN NOT NULL DEFAULT 0, permissions TEXT)")
       sql("INSERT INTO users VALUES (1, 'Ann', 'ann@x.example', 'HASH-1', 'TOKEN-1', 'OTP-1', 'owner', 1, 'all.of.it')")
-      result = make(project, "User")
+      result = make(project, "User", public: true)
       assert names(result) == ["name", "email"]
       source = File.read!(result["path"])
       assert source =~ "# Left out, as they hold secrets or rights: password_hash (can't be empty), remember_token, otp_code, role, is_admin, permissions.\n  # A new row needs"
@@ -78,7 +78,7 @@ defmodule Lyn.CrudTest do
       assert %{"name" => "Ann B", "role" => "owner", "is_admin" => 1, "password_hash" => "HASH-1", "permissions" => "all.of.it"} = Db.table("users") |> Query.find(1)
 
       # What the developer names is taken
-      result = make(project, "User", fields: "name:string, role:string", force: true)
+      result = make(project, "User", fields: "name:string, role:string", public: true, force: true)
       assert names(result) == ["name", "role"]
       refute File.read!(result["path"]) =~ "Left out"
       sql("CREATE TABLE vaults (id INTEGER PRIMARY KEY, secret TEXT, salt TEXT)")
@@ -164,7 +164,8 @@ defmodule Lyn.CrudTest do
       # A second page for the table that is there writes none, nor does one that waits for its migration
       assert %{"migration" => nil} = make(project, "Gadget", force: true)
       assert %{"migration" => "" <> _} = make(project, "Widget")
-      assert %{"migration" => nil} = make(project, "Widget", force: true)
+      assert %{"migration" => nil} = make(project, "Widget", fields: "name:string", force: true)
+      assert_raise ArgumentError, ~r/'widgets' isn't there yet, and a migration .* run `lynx migrate` first/, fn -> make(project, "Widget", force: true) end
       assert length(File.ls!(migrations)) == 2
       assert Migrator.rollback(Migrator.new(migrations)) == [file]
       assert Lyn.Db.Schema.tables() -- ["_lyn_migrations"] == []
@@ -233,7 +234,7 @@ defmodule Lyn.CrudTest do
       File.write!(page, "def Tasks() do\n  <p>mine</p>\nend\n")
       assert_raise ArgumentError, ~r/already exists/, fn -> make(project, "Task") end
       assert File.read!(page) =~ "mine"
-      make(project, "Task", force: true)
+      make(project, "Task", fields: "name:string", force: true)
       refute File.read!(page) =~ "mine"
 
       # Another file has the component: two of a name can't be

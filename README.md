@@ -2,6 +2,8 @@
 
 A web framework for Elixir. You write pages, components and the server functions they call in `.lynx` files: Elixir with markup in it. The server sends finished HTML, and JavaScript only for the parts that react to the visitor.
 
+**[Lyn Elixir on lynjsx.com](https://lynjsx.com/elixir)** · [Guides](https://lynjsx.com/elixir/docs) · [Live demos](https://lynjsx.com/elixir/demo)
+
 ```elixir
 # ui/pages/index.lynx
 def list_notes() do
@@ -51,24 +53,42 @@ end
 - `live` updates the list for everyone who has the page open.
 - A page without state ships none of its own JavaScript.
 
-Version 0.5.0 is a preview: read [Limits](docs/limits.md) before you rely on it. Lyn also exists for [PHP, Rails, Python, Go and other languages](https://lynjsx.com).
+Version 0.6.0 is a preview: read [Limits](docs/limits.md) before you rely on it. Lyn also exists for [PHP, Rails, Python, Go and other languages](https://lynjsx.com).
 
 ## Quickstart
 
-You need Elixir 1.18 with Erlang/OTP 27, a C compiler, and the SQLite library. There are no Hex packages to fetch, and no Node.js.
+Lyn needs Elixir 1.18 with Erlang/OTP 27, or newer ones, a C compiler and the SQLite library with its headers. Ubuntu 24.04's own
+Elixir is too old, so this takes it from elixir-lang.org:
+
+```bash
+# Ubuntu and Debian
+sudo apt install git curl unzip build-essential libsqlite3-dev
+curl -fsSO https://elixir-lang.org/install.sh
+sh install.sh elixir@latest otp@latest
+export PATH="$(ls -d ~/.elixir-install/installs/*/*/bin | paste -sd: -):$PATH"
+
+# macOS
+xcode-select --install
+brew install elixir
+```
+
+The `export` line counts for this terminal; put it into `~/.profile` to keep it. There are no Hex packages to fetch, and no Node.js.
 
 ```bash
 git clone https://github.com/lynjsx/lyn-elixir
-cd lyn-elixir && mix compile
+cd lyn-elixir
+mix compile
 export PATH="$PWD/bin:$PATH"
+cd ..
 
-cd .. && lynx new my-app && cd my-app
+lynx new my-app
+cd my-app
 lynx serve
 ```
 
-Open `http://127.0.0.1:8080`. [Getting Started](docs/getting-started.md) goes on from here, to production.
+Open `http://127.0.0.1:8080`, and make an account at `/register`. [Getting Started](docs/getting-started.md) goes on from here, to production.
 
-Or look at an example: `lynx serve examples/kanban`.
+Or look at an example: `lynx serve lyn-elixir/examples/kanban`, from the folder with the clone.
 
 | Example | Shows |
 | --- | --- |

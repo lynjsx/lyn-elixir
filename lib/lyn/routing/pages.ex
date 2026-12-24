@@ -99,7 +99,7 @@ defmodule Lyn.Routing.Pages do
     chain = layouts ++ [comp]
 
     run_wrapped(chain, req, props, fn ->
-      Page.begin(routes, req.path)
+      Page.begin(routes, req.path, Project.title(pages.project))
       ComponentRegistry.reset_used()
       rand_prefix = "pe-" <> (:crypto.strong_rand_bytes(3) |> Base.encode16(case: :lower)) <> "-"
       ComponentRegistry.set_id_prefix(rand_prefix)
@@ -168,7 +168,7 @@ defmodule Lyn.Routing.Pages do
   end
 
   defp build_document(pages, body_html, meta, layouts) do
-    title = meta.title || "Lyn App"
+    title = meta.title || Project.title(pages.project)
     nav_mode = if pages.project.navigation == "spa", do: "spa", else: "mpa"
     layouts_csv = Enum.map_join(layouts, ",", & &1.fqn)
     rt_ver = BrowserRuntime.version()

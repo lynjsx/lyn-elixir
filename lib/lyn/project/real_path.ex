@@ -14,21 +14,19 @@ defmodule Lyn.Project.RealPath do
   defp follow(_, 0), do: nil
 
   defp follow(path, depth) do
-    case File.read_link(path) do
-      {:ok, target} ->
-        follow(Path.expand(target, Path.dirname(path)), depth - 1)
+    parent = Path.dirname(path)
 
-      {:error, _} ->
-        parent = Path.dirname(path)
+    # (first the folder it is in: a link's `..` is meant from where the link really is)
+    with true <- parent != path, real when real != nil <- follow(parent, depth) do
+      here = Path.join(real, Path.basename(path))
 
-        if parent == path do
-          path
-        else
-          case follow(parent, depth) do
-            nil -> nil
-            real -> Path.join(real, Path.basename(path))
-          end
-        end
+      case File.read_link(here) do
+        {:ok, target} -> follow(Path.expand(target, real), depth - 1)
+        {:error, _} -> here
+      end
+    else
+      false -> path
+      nil -> nil
     end
   end
 end

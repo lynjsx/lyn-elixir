@@ -1,6 +1,6 @@
 # Command Line
 
-`bin/lynx` runs everything. Most commands take the app's folder as their last argument, and use the current folder without one:
+`bin/lynx` runs everything, also by a link to it. Most commands take the app's folder as their last argument. Without one they work on the app you are in, from any of its folders:
 
 ```bash
 lynx serve                 # the app in this folder
@@ -17,16 +17,24 @@ lynx serve examples/site   # another one
 | [`start`](#start) | Runs an app in production |
 | [`build`](#build) | Makes the folder to put on a server |
 | [`compile`](#compile) | Shows what a file compiles to |
-| [`make`, `make:model`, `make:migration`, `make:crud`](#make) | Makes files |
+| [`make:page`, `make:component`, `make:model`, `make:migration`, `make:crud`](#make) | Makes files |
 | [`ui:list`, `ui:add`, `ui:export`, `ui:install`](ui-components.md) | Ready-made components |
 | [`migrate`, `migrate:status`, `migrate:rollback`](database.md#migrations) | Tables |
 | [`queue:work`, `queue:status`, `queue:failed`, `queue:retry`](queue-and-schedule.md#the-worker) | Jobs |
 | [`schedule:work`, `schedule:run`, `schedule:list`](queue-and-schedule.md#schedules) | Work that repeats |
 | [`split:plan`, `service:keygen`](microservices.md) | Services |
 | [`lsp`](editors.md) | The language server, for editors |
-| `help` | A summary |
+| `version`, `help` | The versions of Lyn, Elixir and Erlang; a summary |
 
-Options are written `--port=4000` or `--port 4000`. A command that fails exits with 1.
+Options are written `--port=4000` or `--port 4000`. `lynx check --help` shows what one command takes. A command that fails exits with 1.
+
+A word or an option that a command doesn't know stops it before it does anything:
+
+```text
+Unknown option --blog for lynx new: there are --minimal, --api, --saas, --preset, --ext (see `lynx help`)
+```
+
+So does a folder without an app: `There is no lyn.json in /srv/tmp or above: lynx new my-app makes an app`.
 
 ## new
 
@@ -35,7 +43,7 @@ lynx new my-app            # or --minimal, --api, --saas
 lynx new my-app --ext=lex  # its source files end in .lex, not in .lynx
 ```
 
-See [Project Structure](project-structure.md#what-lynx-new-writes) for what each makes. The folder has to be new or empty; what `git init` and `mix new` put there may stay.
+See [Project Structure](project-structure.md#what-lynx-new-writes) for what each makes, and [Getting Started](getting-started.md#a-new-app) for the steps after it. The folder has to be new or empty; what `git init` and `mix new` put there may stay.
 
 ## serve
 
@@ -52,7 +60,7 @@ lynx serve --host=0.0.0.0 --port=4000
 | `--service=name` | none | Be this service: see [Microservices](microservices.md) |
 | `--split`, `--replicas=2` | | Start every [service](microservices.md#run-them) as well, each that many times |
 
-It is a server for development: on this computer, error pages show your code and the stack. Visitors from elsewhere get a plain page, and the terminal has the error. In production use [`lynx start`](#start).
+It is a server for development: on this computer, error pages show your code and the stack. Visitors from elsewhere get a plain page, and the terminal has the error. In production use [`lynx start`](#start): `lynx serve` refuses to run there with hot reloading.
 
 `Port 8080 is in use. Choose another one with --port` stops it when something else listens there.
 
@@ -97,7 +105,7 @@ Cached 12/12 file(s) in /srv/my-app/.lyn-cache
 
 This compiles every file in full and exits with 1 if one fails or a key of `lyn.json` is wrong, and runs nothing of the app. The server compiles files when it starts, whether you ran this or not.
 
-`lynx clear` removes the folder `.lyn-cache`. It is safe at any time.
+`lynx clear` removes the folder `.lyn-cache`. It is safe at any time. When `lyn.json` names another folder as `cache`, only Lyn's own files in it go; one that holds something of the app (`"."`, `"ui"`, `"public"`) is refused with exit code 1.
 
 ## start
 
@@ -143,10 +151,13 @@ Read the two files to see what the server and the browser get.
 
 | Command | Makes |
 | --- | --- |
-| `lynx make Shop/PriceTag` | `ui/components/shop/price_tag.lynx`. With `--island`, one with state |
+| `lynx make:page about_us` | `ui/pages/about_us.lynx`, at `/about-us`. `users/[id]` makes `ui/pages/users/show.lynx`, at `/users/{id}` |
+| `lynx make:component Shop/PriceTag` | `ui/components/shop/price_tag.lynx`. With `--island`, one with state. `lynx make` is the same |
 | `lynx make:model Note --migration` | `app/models/note.ex`, and a migration for its table |
 | `lynx make:migration create_notes_table` | `database/migrations/<time>_create_notes_table.exs` |
 | `lynx make:crud Note` | `ui/pages/notes.lynx`: a page to search, sort, add, edit and delete rows, and a migration when there is no such table yet |
+
+A migration's time is in UTC, and later than that of every migration there, so that they run in the order they were made.
 
 They go to the folders that `lyn.json` names: `components`, `pages` and `migrations`. A file that is there stays. With `"extension": "lex"` in `lyn.json` source files end in `.lex`: see [File extensions](project-structure.md#file-extensions).
 
@@ -159,10 +170,14 @@ every column of the table to the browser, also a password's hash that the page d
 
 | Option of `make:crud` | |
 | --- | --- |
-| `--fields=title:string,price:float:nullable` | The columns, when there is no table yet: `string`, `text`, `int`, `float`, `bool` or `email`. All are required, except with `:nullable` |
-| `--auth` | Puts `@auth` on the page and its functions. Without it, anyone can add and delete rows |
+| `--fields=title:string,price:float:nullable` | The columns, when there is no table yet: `string`, `text`, `int`, `float`, `bool` or `email`. All are required, except with `:nullable`. Other types and endings are refused |
+| `--public` | Leaves `@auth` out: everybody who reaches the app can read, change and delete the rows |
+| `--auth` | For people who are signed in. That is so without it, too |
 | `--virtual` | One long list to scroll, of the first 1000 rows, instead of pages |
 | `--force` | Replaces the file |
+
+The page and its functions have `@auth`, and a page over the table with the accounts has `@auth "admin"`. The command prints who may open the page and how to become one of them,
+such as `UPDATE users SET role = 'admin' WHERE email = 'you@example.com'` in Studio's SQL runner. In an app without a page `/login` it says so.
 
 ## In CI
 

@@ -49,7 +49,7 @@ defmodule Lyn.QueueWorkerTest do
     Queue.register("fine", fn _ -> :ok end)
     Queue.dispatch("crash", %{}, max_attempts: 1)
     Queue.dispatch("fine")
-    out = capture_io(fn -> assert quiet(fn -> Lyn.Cli.Application.run(["queue:work", "--stop-when-empty", "--config=#{dir}/lyn.json"]) end) == 0 end)
+    out = capture_io(fn -> assert quiet(fn -> Lyn.Cli.Application.run(["queue:work", dir, "--stop-when-empty"]) end) == 0 end)
     assert out =~ "Processed 2 job(s)"
   end
 

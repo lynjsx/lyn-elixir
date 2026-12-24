@@ -1,15 +1,10 @@
 defmodule Lyn.Cli.Application do
   @moduledoc """
-  Full `lynx` CLI implementing all 30 Lyn commands:
-  `new`, `compile`, `build`, `serve` (with `--split`, `--replicas`, `--service`, `--no-hot`),
-  `check`, `list`, `cache`, `clear`, `make`, `make:model`, `make:crud`, `make:migration`,
-  `ui:list`, `ui:add`, `ui:export`, `ui:install`, `migrate`, `migrate:rollback`, `migrate:status`,
-  `queue:work`, `queue:status`, `queue:failed`, `queue:retry`, `schedule:list`, `schedule:run`,
-  `schedule:work`, `split:plan`, `service:keygen`, `lsp`, `hmr`, and `help`.
+  What each command of `lynx` does. `Lyn.Cli.Commands` has their names and options.
   """
 
-  alias Lyn.{Project, Queue, Schedule}
-  alias Lyn.Cli.{AppScaffold, Reports, Scaffold, UiScaffold}
+  alias Lyn.{Auth, Project, Queue, Schedule}
+  alias Lyn.Cli.{AppScaffold, Commands, Reports, Scaffold, UiScaffold}
   alias Lyn.Compiler.{FileCompiler, SourceFile}
   alias Lyn.Config.Env
   alias Lyn.Db.Migrator
@@ -20,12 +15,6 @@ defmodule Lyn.Cli.Application do
   alias Lyn.Service.{Mesh, ServiceAuth, Split}
   alias Lyn.Ui.UiKit
 
-  @value_flags MapSet.new(~w(
-    arch author description dir ext fields format host lease max-jobs name os
-    out out-ex out-js port preset queue release replicas root service sleep
-    steps tags title to version
-  ))
-
   def main(argv) do
     code = run(argv)
     if code != 0, do: System.halt(code)
@@ -33,57 +22,59 @@ defmodule Lyn.Cli.Application do
   end
 
   def run(argv) when is_list(argv) do
-    {cmd, pos, flags} = parse_argv(argv)
-    dispatch(cmd, pos, flags)
+    [word | rest] = if argv == [], do: ["help"], else: argv
+    command = Commands.find(word) || throw({:cli_error, Commands.unknown(word)})
+    {words, flags} = parse!(command, rest)
+
+    if flags["help"] do
+      IO.puts(Commands.usage(command))
+      0
+    else
+      # (an app's bootstrap file asks, and migrates only for a server)
+      Project.serving(command in ["serve", "start"], fn -> dispatch(command, words, flags) end)
+    end
   catch
     {:cli_error, message} ->
       IO.puts(:stderr, message)
       1
   end
 
-  def parse_argv([]), do: {"help", [], %{}}
-
-  def parse_argv([cmd | rest]) do
-    {pos, flags} = parse_args(rest, [], %{})
-    {cmd, Enum.reverse(pos), flags}
+  defp parse!(command, args) do
+    Commands.parse!(command, args)
+  rescue
+    e in ArgumentError -> throw({:cli_error, Exception.message(e)})
   end
 
-  defp parse_args([], pos, flags), do: {pos, flags}
-
-  defp parse_args(["--" <> raw | rest], pos, flags) do
-    case String.split(raw, "=", parts: 2) do
-      [k, v] ->
-        parse_args(rest, pos, Map.put(flags, k, v))
-
-      [k] ->
-        if MapSet.member?(@value_flags, k) and rest != [] and not String.starts_with?(hd(rest), "--") do
-          [v | tail] = rest
-          parse_args(tail, pos, Map.put(flags, k, v))
-        else
-          parse_args(rest, pos, Map.put(flags, k, "1"))
-        end
-    end
-  end
-
-  defp parse_args(["-h" | rest], pos, flags), do: parse_args(rest, pos, Map.put(flags, "help", "1"))
-  defp parse_args([arg | rest], pos, flags), do: parse_args(rest, [arg | pos], flags)
-
-  defp dispatch(cmd, _pos, _flags) when cmd in ["help", "--help", "-h"] do
+  defp dispatch("help", _pos, _flags) do
     IO.puts(help_text())
     0
   end
 
-  defp dispatch("new", [dir | _], flags) do
-    preset =
-      cond do
-        flags["minimal"] -> "minimal"
-        flags["api"] -> "api"
-        flags["saas"] -> "saas"
-        true -> Map.get(flags, "preset", "default")
-      end
+  defp dispatch("version", _pos, _flags) do
+    IO.puts("lyn-elixir #{Lyn.version()} (Elixir #{System.version()}, OTP #{System.otp_release()})")
+    0
+  end
 
-    files = rescue_message(fn -> AppScaffold.create_app(resolve_cwd_path(dir), preset, Map.get(flags, "ext", "lynx")) end)
-    IO.puts("Created Lyn Elixir (#{preset}) app in #{dir} (#{length(files)} files).")
+  defp dispatch("new", [dir | _], flags) do
+    presets = Enum.uniq(for(name <- ~w(minimal api saas), flags[name], do: name) ++ List.wrap(flags["preset"]))
+    if length(presets) > 1, do: throw({:cli_error, "lynx new makes one kind of app: #{Enum.join(presets, " or ")}"})
+    if String.trim(dir) == "", do: throw({:cli_error, Commands.usage("new")})
+    preset = List.first(presets) || "default"
+    path = resolve_cwd_path(dir)
+    files = rescue_message(fn -> AppScaffold.create_app(path, preset, Map.get(flags, "ext", "lynx")) end)
+    here = if path == Path.expand(caller_cwd()), do: "", else: "  cd #{Commands.quoted(dir)}\n"
+
+    IO.puts("""
+    Created Lyn Elixir (#{preset}) app in #{dir} (#{length(files)} files).
+
+    Next:
+    #{here}  #{Commands.program()} serve
+
+    App:    http://127.0.0.1:8080#{if preset == "api", do: "/api/health", else: "/"}
+    Studio: http://127.0.0.1:8080/_lyn/studio\
+    """)
+
+    if not Lyn.Db.SqlitePort.available?(), do: IO.puts("\n" <> Lyn.Db.SqlitePort.missing())
     0
   end
 
@@ -104,9 +95,9 @@ defmodule Lyn.Cli.Application do
     target = resolve_target(List.first(pos))
     out_dir = resolve_cwd_path(Map.get(flags, "out", "dist"))
     root_comp = Map.get(flags, "root")
-    title = Map.get(flags, "title", "Lyn App")
 
     if File.regular?(target) and SourceFile.source?(target) do
+      title = Map.get(flags, "title", "Lyn App")
       File.mkdir_p!(out_dir)
       compiled = FileCompiler.compile_and_load!(File.read!(target), file: target)
       comp = root_comp || (List.last(compiled.components) && List.last(compiled.components).fqn)
@@ -146,11 +137,21 @@ defmodule Lyn.Cli.Application do
     ServerRegistry.configure(debug: true)
     Lyn.Dev.ErrorPage.log_to_terminal()
 
+    in_production = fn ->
+      cond do
+        not Env.is_production?() -> :ok
+        hot? -> throw({:cli_error, "lynx serve is for development, and this is production (LYN_ENV or APP_ENV): lynx start runs the app there"})
+        Env.raw("APP_KEY") in [nil, ""] -> IO.puts(:stderr, "WARNING: APP_KEY isn't set, and in production tokens and signed links need it. Set it to what this writes: openssl rand -hex 32")
+        true -> :ok
+      end
+    end
+
     {app, port} =
       if File.regular?(target) and SourceFile.source?(target) do
         proj = Project.from_file(target, root: flags["root"])
         port = given || 8080
         Project.boot(proj)
+        in_production.()
         IO.puts("Serving single file #{target} at http://#{host}:#{port}")
         {App.new(proj) |> then(&if(hot?, do: App.hot(&1), else: &1)), port}
       else
@@ -158,6 +159,7 @@ defmodule Lyn.Cli.Application do
         port = given || proj.port || 8080
         Project.boot(proj)
 
+        in_production.()
         if split?, do: start_services(proj, target, port, replicas)
 
         app = rescue_message(fn -> App.new(proj) |> Lyn.Production.middleware() end)
@@ -205,6 +207,7 @@ defmodule Lyn.Cli.Application do
   defp dispatch("check", pos, flags) do
     target = resolve_target(List.first(pos))
     format = Map.get(flags, "format", "text")
+    if format not in ~w(text json github), do: throw({:cli_error, "--format is text, github or json, not #{inspect(format)}"})
 
     res =
       if File.regular?(target) and SourceFile.source?(target) do
@@ -237,15 +240,25 @@ defmodule Lyn.Cli.Application do
 
   defp dispatch("clear", pos, _flags) do
     proj = load_project(resolve_target(List.first(pos)))
-    Project.clear(proj)
-    IO.puts("Cleared cache at #{proj.cache_dir}")
+    rescue_message(fn -> Project.clear(proj) end)
+    others? = match?({:ok, %{type: :directory}}, File.lstat(proj.cache_dir))
+    IO.puts("Cleared cache at #{proj.cache_dir}#{if others?, do: " (files that aren't Lyn's stay)"}")
     0
   end
 
-  defp dispatch("make", [name | rest], flags) do
+  defp dispatch("make:component", [name | rest], flags) do
     proj = load_project(resolve_target(List.first(rest)))
     {folder, _namespace} = Project.components_target(proj)
     file = rescue_message(fn -> Scaffold.component(name, folder, island: Map.has_key?(flags, "island"), extension: proj.extension) end)
+    IO.puts("Created #{Project.display(proj, file)}")
+    0
+  end
+
+  defp dispatch("make:page", [name | rest], _flags) do
+    proj = load_project(resolve_target(List.first(rest)))
+    if proj.config_path != nil and proj.pages_dir == nil, do: throw({:cli_error, "\"pages\" is false in lyn.json: this app has no pages folder"})
+    {folder, _namespace} = Project.pages_target(proj)
+    file = rescue_message(fn -> Scaffold.page(name, folder, proj.extension) end)
     IO.puts("Created #{Project.display(proj, file)}")
     0
   end
@@ -275,11 +288,22 @@ defmodule Lyn.Cli.Application do
     proj = load_project(resolve_target(List.first(rest)))
     Project.run_bootstrap(proj)
 
-    options = [fields: flags["fields"], virtual: Map.has_key?(flags, "virtual"), auth: Map.has_key?(flags, "auth"), force: Map.has_key?(flags, "force")]
+    if flags["public"] && flags["auth"], do: throw({:cli_error, "--public opens the page to everybody and --auth to people who are signed in: choose one"})
+    options = [fields: flags["fields"], virtual: Map.has_key?(flags, "virtual"), auth: true, public: Map.has_key?(flags, "public"), force: Map.has_key?(flags, "force")]
     res = rescue_message(fn -> UiScaffold.generate_crud(model, proj, options) end)
 
     IO.puts("Generated CRUD page #{Project.display(proj, res["path"])} -> #{res["route"]} (#{res["mode"]})")
     if res["migration"], do: IO.puts("Created migration #{Project.display(proj, res["migration"])}: run `lynx migrate` to make the table #{res["table"]}")
+    folder = if rest == [], do: "", else: " " <> Commands.quoted(hd(rest))
+
+    IO.puts("""
+
+    Next:
+    #{if res["there"], do: "", else: "  #{Commands.program()} migrate#{folder}\n"}  #{Commands.program()} serve#{folder}
+    Then open http://127.0.0.1:#{proj.port || 8080}#{res["route"]}
+    #{way_in(proj, res)}\
+    """)
+
     0
   end
 
@@ -291,7 +315,23 @@ defmodule Lyn.Cli.Application do
     0
   end
 
-  defp dispatch("ui:add", [name | rest], flags) do
+  defp dispatch("ui:add", pos, %{"all" => _} = flags) when length(pos) < 2 do
+    proj = load_project(resolve_target(List.first(pos)))
+    {folder, _namespace} = Project.components_target(proj)
+
+    for %{"name" => name} <- UiKit.catalog() do
+      if UiKit.installed?(name, folder) and not Map.has_key?(flags, "force") do
+        IO.puts("#{name} is there already (--force writes it again)")
+      else
+        path = rescue_message(fn -> UiKit.add(name, folder, overwrite: Map.has_key?(flags, "force"), project: proj) end)
+        IO.puts("Installed #{name} -> #{Project.display(proj, path)}")
+      end
+    end
+
+    0
+  end
+
+  defp dispatch("ui:add", [name | rest], flags) when not is_map_key(flags, "all") do
     proj = load_project(resolve_target(List.first(rest)))
     {folder, _namespace} = Project.components_target(proj)
     path = rescue_message(fn -> UiKit.add(name, folder, overwrite: Map.has_key?(flags, "force"), project: proj) end)
@@ -319,7 +359,7 @@ defmodule Lyn.Cli.Application do
     proj = load_project(resolve_target(List.first(pos)))
     Project.run_bootstrap(proj)
     ran = rescue_message(fn -> proj |> migrations_dir(flags) |> Migrator.new() |> Migrator.migrate() end)
-    IO.puts("Ran #{length(ran)} migration(s): #{Enum.join(ran, ", ")}")
+    IO.puts(if ran == [], do: "Nothing to migrate.", else: "Ran #{length(ran)} migration(s): #{Enum.join(ran, ", ")}")
     0
   end
 
@@ -328,7 +368,7 @@ defmodule Lyn.Cli.Application do
     Project.run_bootstrap(proj)
     steps = whole!(flags, "steps", 1)
     rolled = rescue_message(fn -> proj |> migrations_dir(flags) |> Migrator.new() |> Migrator.rollback(steps) end)
-    IO.puts("Rolled back #{length(rolled)} migration(s): #{Enum.join(rolled, ", ")}")
+    IO.puts(if rolled == [], do: "Nothing to roll back.", else: "Rolled back #{length(rolled)} migration(s): #{Enum.join(rolled, ", ")}")
     0
   end
 
@@ -336,6 +376,8 @@ defmodule Lyn.Cli.Application do
     proj = load_project(resolve_target(List.first(pos)))
     Project.run_bootstrap(proj)
     rows = rescue_message(fn -> proj |> migrations_dir(flags) |> Migrator.new() |> Migrator.status() end)
+
+    if rows == [], do: IO.puts("No migrations")
 
     Enum.each(rows, fn row ->
       IO.puts("  #{String.pad_trailing(row["status"], 10)} batch=#{inspect(row["batch"])}  #{row["migration"]}")
@@ -370,7 +412,10 @@ defmodule Lyn.Cli.Application do
     proj = load_project(resolve_target(List.first(pos)))
     Project.run_bootstrap(proj)
 
-    Enum.each(Queue.failed(50), fn f ->
+    failed = Queue.failed(50)
+    if failed == [], do: IO.puts("No failed jobs")
+
+    Enum.each(failed, fn f ->
       IO.puts("  ##{f["id"]} [#{f["queue"]}] #{f["name"]} — #{f["error_message"]}")
     end)
 
@@ -398,6 +443,8 @@ defmodule Lyn.Cli.Application do
     proj = load_project(resolve_target(List.first(pos)))
     Project.run_bootstrap(proj)
 
+    if Schedule.all() == [], do: IO.puts("No scheduled tasks")
+
     Enum.each(Schedule.all(), fn t ->
       next =
         case Schedule.problem(t) do
@@ -417,6 +464,7 @@ defmodule Lyn.Cli.Application do
     Project.run_bootstrap(proj)
     Activity.keep_in(proj)
     results = Schedule.run_due()
+    if results == [], do: IO.puts(if(Schedule.all() == [], do: "No scheduled tasks", else: "No task is due now"))
 
     Enum.each(results, fn r ->
       tag = case r["status"] do "ran" -> "[OK]"; "skipped_lock" -> "[SKIP]"; _ -> "[FAIL]" end
@@ -472,25 +520,41 @@ defmodule Lyn.Cli.Application do
     0
   end
 
-  @needs %{
-    "new" => "<folder>",
-    "compile" => "<file.lynx>",
-    "make" => "<Folder/Component>",
-    "make:model" => "<Name>",
-    "make:migration" => "<name>",
-    "make:crud" => "<Model>",
-    "ui:add" => "<Component>",
-    "ui:export" => "<file.lynx>",
-    "ui:install" => "<bundle.lyn-ui.json>",
-    "queue:retry" => "<id|all>"
-  }
-
   # (their other clauses have a name)
-  defp dispatch(command, [], _flags) when is_map_key(@needs, command), do: throw({:cli_error, "Usage: lynx #{command} #{@needs[command]}"})
+  defp dispatch(command, _pos, _flags), do: throw({:cli_error, Commands.usage(command)})
 
-  defp dispatch(unknown, _pos, _flags) do
-    IO.puts(:stderr, "Unknown command: #{unknown}\nRun `lynx help` for usage.")
-    1
+  # Who may open a page of make:crud, and how to become one of them
+  defp way_in(_proj, %{"ability" => nil}), do: "Everybody can open it. Careful: with --public everybody who reaches the app can read, change and delete these rows."
+
+  defp way_in(proj, %{"ability" => ability, "table" => table} = res) do
+    site = "http://127.0.0.1:#{proj.port || 8080}"
+    routes = Project.route_table(proj)
+
+    case Auth.login_page(routes) do
+      nil ->
+        "Visitors have to be signed in, and this app has no page /login: write one (docs/auth-and-middleware.md), or make the page\nfor everybody with --public --force."
+
+      login ->
+        login = if String.starts_with?(login, "/"), do: site <> login, else: login
+        join? = Enum.any?(routes.pages, &(&1.path == "/register"))
+        account = if join?, do: "make an account at #{site}/register", else: "sign in at #{login}"
+
+        cond do
+          ability == "" ->
+            "People who are signed in can open it: #{account}#{if join?, do: ", or sign in at #{login}"}."
+
+          Auth.gate?("admin") and res["there"] and Enum.any?(Lyn.Dev.Tables.columns(table), &(&1["name"] == "role")) ->
+            "Admins can open it: #{account}, then make it an admin: in Studio's SQL runner (#{site}/_lyn/studio)\n" <>
+              "allow writes and run   UPDATE #{table} SET role = 'admin' WHERE email = 'you@example.com'"
+
+          Auth.gate?("admin") ->
+            "Those who pass the app's gate admin can open it (Auth.define_gate, in the bootstrap file): #{account}."
+
+          true ->
+            "People with the permission admin can open it: #{account}, then say in the bootstrap file who is one:\n" <>
+              ~s|Lyn.Auth.define_gate("admin", fn user -> user["email"] == "you@example.com" end)|
+        end
+    end
   end
 
   # macOS lets a server have 127.0.0.1 while another has the same port at 0.0.0.0, and then browsers reach the one or the other
@@ -555,18 +619,42 @@ defmodule Lyn.Cli.Application do
     end
   end
 
-  defp resolve_target(nil), do: caller_cwd()
-  defp resolve_target(path), do: resolve_cwd_path(path)
+  # What a command works on: the folder or file it names, or without one the current folder, or the first above it with a lyn.json
+  defp resolve_target(nil) do
+    here = caller_cwd()
+    app? = &File.regular?(Path.join(&1, "lyn.json"))
+
+    cond do
+      app?.(here) or not Enum.any?(above(here), app?) and sources?(here) -> here
+      found = Enum.find(above(here), app?) -> found
+      true -> no_app(here, " or above")
+    end
+  end
+
+  defp resolve_target(name) do
+    path = resolve_cwd_path(name)
+
+    cond do
+      File.regular?(path) and (SourceFile.source?(path) or Path.basename(path) == "lyn.json") -> path
+      SourceFile.source?(path) and not File.exists?(path) -> throw({:cli_error, "There is no file #{path}"})
+      File.regular?(Path.join(path, "lyn.json")) or sources?(path) -> path
+      true -> no_app(path, "")
+    end
+  end
+
+  # (an app without lyn.json: a folder with source files in it. Not deeper, as the folder may be a whole disk)
+  defp sources?(dir), do: File.dir?(dir) and Enum.any?(["", "*/", "*/*/"], &(Path.wildcard(Path.join(dir, &1 <> "*.{#{Enum.join(SourceFile.extensions(), ",")}}")) != []))
+
+  defp above("/"), do: []
+  defp above(dir), do: dir |> Stream.iterate(&Path.dirname/1) |> Stream.drop(1) |> Enum.take(length(Path.split(dir)) - 1)
+
+  defp no_app(dir, where), do: throw({:cli_error, "There is no lyn.json in #{dir}#{where}: #{Commands.program()} new my-app makes an app"})
 
   defp resolve_cwd_path(path), do: Path.expand(path, caller_cwd())
   defp caller_cwd, do: System.get_env("LYN_CALLER_CWD") || File.cwd!()
 
   defp load_project(target) do
-    cond do
-      File.regular?(target) and Path.basename(target) == "lyn.json" -> rescue_message(fn -> Project.from_config(target) end)
-      File.dir?(target) -> rescue_message(fn -> Project.from_dir(target) end)
-      true -> throw({:cli_error, "There is no #{target}"})
-    end
+    rescue_message(fn -> if File.regular?(target), do: Project.from_config(target), else: Project.from_dir(target) end)
   end
 
   defp help_text do
@@ -574,25 +662,34 @@ defmodule Lyn.Cli.Application do
     Lyn Elixir (lynx v#{Lyn.version()}) — Full-stack Elixir + JSX (.lynx, .lex) framework
 
     Usage:
-      lynx new <dir> [--minimal|--api|--saas] [--ext=lynx|lex]  Scaffold a new Lyn Elixir project
-      lynx serve [target] [--host=127.0.0.1] [--port=N] [--split] [--replicas=N] [--service=name] [--no-hot]
-      lynx check [target] [--format=text|github|json]
-      lynx list [target] [--json]
-      lynx compile <file.lynx> [--out-ex=...] [--out-js=...]
-      lynx build [target] [--out=dist] [--boot]  Make the folder to put on a server, with Erlang and Elixir in it
-      lynx build <file.lynx> [--out=dist] [--root=App] [--title="Lyn App"]
-      lynx start [target] [--host=127.0.0.1] [--port=N]  Run in production, by lyn.json
-      lynx cache [target] / lynx clear [target]
-      lynx make <Folder/Component> [--island]
+      lynx new <folder> [--minimal|--api|--saas] [--ext=lynx|lex]
+                                 An app with accounts: sign-up, sign-in, a dashboard. Or one of --minimal (one page),
+                                 --api (endpoints only), --saas (projects and settings too)
+      lynx serve [folder|file]   Start the app for development, with hot reloading, Studio and Admin
+                                 [--host=127.0.0.1] [--port=N] [--split] [--replicas=N] [--service=name] [--no-hot]
+      lynx check [folder|file] [--format=text|github|json]
+      lynx build [folder] [--out=dist] [--boot]  Make the folder to put on a server, with Erlang and Elixir in it
+      lynx build <file.lynx> [--out=dist] [--root=App] [--title="Hello"]
+      lynx start [folder] [--host=127.0.0.1] [--port=N]  Run in production, by lyn.json
+      lynx clear [folder]        Delete the compiled files
+      lynx migrate | migrate:rollback [--steps=1] | migrate:status
+      lynx make:page <path>      about, blog/index, users/[id]
+      lynx make:component <Folder/Component> [--island]
       lynx make:model <Name> [--migration]
       lynx make:migration <name>
-      lynx make:crud <Model> [--fields=...] [--virtual] [--auth] [--force]
-      lynx ui:list | ui:add <Name> | ui:export <file.lynx> | ui:install <bundle.lyn-ui.json>
-      lynx migrate | migrate:rollback [--steps=1] | migrate:status
+      lynx make:crud <Model> [--fields=title:string,price:float] [--virtual] [--auth|--public] [--force]
+                                 A page over a table, and the table's migration, for people who are signed in
+                                 (--public: for everybody)
+      lynx ui:list | ui:add <Name> | ui:add --all | ui:export <file.lynx> | ui:install <bundle.lyn-ui.json>
+      lynx schedule:list | schedule:run | schedule:work [--once]
       lynx queue:work | queue:status | queue:failed | queue:retry <id|all>
-      lynx schedule:list | schedule:run | schedule:work
+      lynx list [folder] [--json]  Pages, endpoints, components and server functions
+      lynx compile <file.lynx> [--out-ex=...] [--out-js=...]
+      lynx cache [folder]        Compile everything
       lynx split:plan [--replicas=2] | service:keygen [name]
-      lynx lsp | hmr | help
+      lynx lsp | hmr | version | help
+
+    Without a folder, a command works on the app you are in.
     """
   end
 end

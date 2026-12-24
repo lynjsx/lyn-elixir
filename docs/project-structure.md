@@ -37,7 +37,7 @@ A source file ends in `.lynx` or in `.lex`: `card.lynx` and `card.lex` are the s
 both in one project; components, pages, layouts and hot reloading work across them. To switch, rename the files: nothing
 in them changes, and addresses and module names stay the same (`ui/pages/about.lex` is still `/about`).
 
-`"extension"` in lyn.json says which one the generators write (`lynx make`, `lynx make:crud`, `lynx ui:add`, Studio's UI
+`"extension"` in lyn.json says which one the generators write (`lynx make:component`, `lynx make:page`, `lynx make:crud`, `lynx ui:add`, Studio's UI
 kit). `lynx new my-app --ext=lex` starts an app with it. `card.lynx` beside `card.lex` is an error that names both files, and
 so is a component that two files of a folder have; the generators replace or refuse the file that is there, whichever
 extension it has.
@@ -71,13 +71,13 @@ doesn't know are ignored, and one that looks like a misspelled one is named.
 
 | Key | Meaning | Default |
 | --- | --- | --- |
-| `name` | The app's name: the Admin Console's title (`<name> Admin`) | none (`Lyn Admin`) |
+| `name` | The app's name: the title of pages without one, and of the Admin Console (`<name> Admin`) | `APP_NAME`, or the folder's name (`Lyn Admin`) |
 | `sources` | The source folders and the module prefix each one maps to. A list (`["src"]`) names each prefix after its folder (`App.Src`) | `{"ui": "App.Ui"}` when a `ui/` folder exists |
 | `pages` | The pages folder; `false` for none (`@route` endpoints still work) | `pages` (or `Pages`) in the first source folder |
 | `components` | The components folder: where `lynx ui:add`, Studio's UI kit and the generators put components | `components` (or `Components`) in the first source folder |
 | `extension` | What the generators name source files: `"lynx"` or `"lex"`. Files of both are always read | `"lynx"` |
 | `public` | Static files, served as they are (never dotfiles) | `public/` if it exists |
-| `cache` | Compiled files and the cache's data | `.lyn-cache` |
+| `cache` | Compiled files and the cache's data. Give it a folder of its own: `lynx clear` deletes nothing in one that holds something of the app | `.lyn-cache` |
 | `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page | `"spa"` |
 | `bootstrap` | The code every entry point runs first: `.env`, the database, auth, context | none |
 | `database` | The default SQLite database: used when the bootstrap connects no database. Opened on the first query | none |
@@ -119,15 +119,15 @@ Projects made before this layout keep working unchanged:
 ## What `lynx new` writes
 
 Every preset (`--minimal`, `--api`, `--saas`, and the default) writes the same base: `lyn.json` with every key
-above, `.env` with a random `APP_KEY`, `.gitignore`, `app/boot.exs`, `ui/pages/`, `ui/components/`, `public/`,
+above, `.env` with a random `APP_KEY` that only you can read, `.gitignore`, `app/boot.exs`, `ui/pages/`, `ui/components/`, `public/`,
 `database/migrations/` (empty folders get a `.gitkeep`). The presets differ in what is in them:
 
 | Preset | ui/pages | ui/components | Other |
 | --- | --- | --- | --- |
-| default | layout, index, login, dashboard | counter | users migration, auth in the bootstrap |
+| default | layout, index, login, register, dashboard | counter | users migration, auth in the bootstrap |
 | `--minimal` | layout, index | counter | no database code (`database` still works) |
 | `--api` | (empty) | (empty) | `ui/api/` endpoints, items migration |
-| `--saas` | default + projects, settings | counter | projects migration, `app/models/project_record.ex` |
+| `--saas` | default + projects, settings | counter | projects migration; everybody sees and changes only their own |
 
 The app's name comes from its folder: `lynx new my-shop` names it "My Shop" in `lyn.json` and `.env`.
 
@@ -135,6 +135,20 @@ The app's name comes from its folder: `lynx new my-shop` names it "My Shop" in `
 stay as they are; `.gitignore` gets the lines it lacks.
 
 ## Upgrading an existing project
+
+### From 0.5.0
+
+- `lynx` refuses an option, a word or a command it doesn't know; it ignored unknown options. `lynx queue:work --config=...` was never read: name the app's folder.
+- In a folder without an app, commands end with one line and exit code 1. `lynx check` said OK there.
+- `lynx make:crud` makes a page for people who are signed in; it was open to everybody unless `--auth` was given. `--public` makes an open one. A page over the table with
+  the accounts is for admins, from Studio too. Pages that are there stay as they are: look at yours, as those without `@auth` are open.
+- `--fields` refuses a type that isn't known, which became `string`, and a name that a column can't have.
+- A new migration's time is a second after the newest one's when that is later than now.
+- In new apps the bootstrap file migrates only in a server, so that `lynx migrate:rollback` isn't undone by the next command. For the same in yours, put
+  `if Lyn.Project.serving?(), do:` before its line with `Migrator.migrate()`. `lynx migrate` does the work then, and `lynx start` still migrates.
+- A page without a title has the app's name. It was "Lyn App".
+
+### To the standard layout
 
 Nothing has to change. To use the standard layout:
 
@@ -172,6 +186,8 @@ These rules became stricter. An app that relied on the old ones has to change so
   403. Remove `require_login: false` to have people sign in.
 - A role or group that doesn't exist can't be given any more: `Permissions.create_user_group`, `set_group_roles`,
   `assign_role_to_user` and the others raise an `ArgumentError` such as `Role #9 not found.`
+- `lynx clear` (since 0.6.0) deletes nothing, and exits with 1, when the `cache` folder holds something of the app. With `"cache": "."` it
+  deleted the app. In a folder that isn't named `.lyn-cache`, files that aren't Lyn's stay.
 - `lynx check` and `lynx build` refuse an attribute that does nothing, such as `@atuh true`: the function below it was open to everyone.
 - In production, source files are read when the app starts and not again. A file that changed on the server was used at once: restart now.
 - A `.env` file that is there and can't be read counts as production until a setting says otherwise. A text in UTF-16 is read; the whole

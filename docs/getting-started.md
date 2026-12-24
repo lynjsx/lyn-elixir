@@ -8,10 +8,23 @@ This guide installs Lyn, makes a small app and puts it in production.
 
 ## What you need
 
-- Elixir 1.18 or newer, with Erlang/OTP 27 or newer
-- A C compiler (`cc`) and the SQLite 3 library with its headers (`libsqlite3`). `mix compile` builds a small program from
-  them that talks to SQLite. macOS has both with the Xcode command line tools; on Debian or Ubuntu, install `build-essential`
-  and `libsqlite3-dev`.
+Lyn needs Elixir 1.18 with Erlang/OTP 27, or newer ones, a C compiler and the SQLite library with its headers. Ubuntu 24.04's own
+Elixir is too old, so this takes it from elixir-lang.org:
+
+```bash
+# Ubuntu and Debian
+sudo apt install git curl unzip build-essential libsqlite3-dev
+curl -fsSO https://elixir-lang.org/install.sh
+sh install.sh elixir@latest otp@latest
+export PATH="$(ls -d ~/.elixir-install/installs/*/*/bin | paste -sd: -):$PATH"
+
+# macOS
+xcode-select --install
+brew install elixir
+```
+
+The `export` line counts for this terminal; put it into `~/.profile` to keep it. `mix compile` builds a small program with
+the C compiler, which talks to SQLite.
 
 There are no Hex packages to download, and Node.js isn't needed to build or run an app.
 
@@ -25,11 +38,13 @@ cd lyn-elixir
 mix compile
 ```
 
-The command line program is `bin/lynx`. The guides write `lynx`; put the folder on your `PATH` to do the same:
+The command line program is `bin/lynx`. The guides write `lynx`; put the folder on your `PATH` to do the same, or make a link to
+`bin/lynx` in a folder that is there already:
 
 ```bash
 export PATH="$PWD/bin:$PATH"
 lynx help
+cd ..
 ```
 
 To use Lyn from a Mix project, add it as a dependency and call the same program in `deps/lyn/bin/lynx`:
@@ -52,13 +67,15 @@ cd my-app
 lynx serve
 ```
 
+`lynx new` prints these steps for the folder you name, with the address of the app and of Studio.
+
 ```text
 Lyn Elixir dev server listening on http://127.0.0.1:8080
   Studio: http://127.0.0.1:8080/_lyn/studio
   Admin:  http://127.0.0.1:8080/_lyn/admin
 ```
 
-Open `http://127.0.0.1:8080/`. Save a file and the page updates, with the state it had (see
+Open `http://127.0.0.1:8080/`, and make an account at `/register`. The server made the tables it needs. Save a file and the page updates, with the state it had (see
 [Hot Reloading](hot-reloading.md)).
 
 `lynx serve my-app` does the same from outside. Relative paths in the app's settings, such as the database in `.env`, count from
@@ -68,10 +85,10 @@ the app's folder.
 
 | Command | What you get |
 | --- | --- |
-| `lynx new my-app` | Pages with a layout, a sign-in page, a guarded dashboard, SQLite and a `users` migration |
+| `lynx new my-app` | Pages with a layout, accounts (`/register`, `/login`), a dashboard for people who are signed in, SQLite |
 | `lynx new my-app --minimal` | A layout and one page, no database |
 | `lynx new my-app --api` | JSON endpoints and a migration, no pages |
-| `lynx new my-app --saas` | The default, with a projects page and a settings page |
+| `lynx new my-app --saas` | The default, with projects of one's own (`/projects`) and `/settings` |
 
 The app is named after its folder: `my-app` is "My App", in `lyn.json` and as `APP_NAME` in `.env`.
 
@@ -94,22 +111,15 @@ my-app/
         ├── layout.lynx       # wraps every page
         ├── index.lynx        # /
         ├── dashboard.lynx    # /dashboard
-        └── login.lynx        # /login
+        ├── login.lynx        # /login
+        └── register.lynx     # /register
 ```
 
 [Project Structure](project-structure.md) describes each folder. It is the same in every Lyn port.
 
 ## A first page
 
-Start from an empty folder to see each part. Two files make an app:
-
-```json
-{
-  "sources": { "ui": "App.Ui" }
-}
-```
-
-Save that as `lyn.json`, and this as `ui/pages/index.lynx`:
+Put this into `ui/pages/index.lynx` of your app, in place of what is there:
 
 ```elixir
 # ui/pages/index.lynx
@@ -131,17 +141,15 @@ def Index() do
 end
 ```
 
-```bash
-lynx serve
-```
-
-What happens here:
+Open the start page again. What happens here:
 
 - `def Index()` starts with a capital, so it is a **component**. In `ui/pages/`, the component named after its file is a page.
 - `def greet(...)` starts with a lowercase letter, so it is a **server function**. Calling it in an event handler sends a
   request; the function itself runs on the server, and never reaches the browser.
 - `state(0)` makes a value the page reacts to. Assigning it updates what reads it: the `<h1>`, and nothing else.
 - The HTML arrives with `Count: 0` in it. JavaScript takes over from there.
+
+An app can be smaller than what `lynx new` makes: this page and a `lyn.json` with `{ "sources": { "ui": "App.Ui" } }` in it are one.
 
 A single file works too, without `lyn.json`:
 
@@ -150,6 +158,17 @@ lynx serve app.lynx
 ```
 
 It shows the component named `App`, or the last one in the file. `--root=Name` picks another.
+
+## A page over a table
+
+```bash
+lynx make:crud Book --fields=title:string,price:float
+lynx migrate
+```
+
+This writes the page `ui/pages/books.lynx` and a migration, and makes the table. Open `/books`: people who are signed in can search, add, change and delete
+books there. `--public` makes a page for everybody, and a page over `users` is for admins. The command says who may open the page and how
+to become one of them. See [the options](cli.md#make).
 
 ## Check and list
 
@@ -182,7 +201,7 @@ Server Functions (1):
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `name` | none | The app's name, such as the title of the [admin console](admin.md) |
+| `name` | `APP_NAME`, or the folder's name | The app's name: the title of pages without one, and of the [admin console](admin.md) |
 | `sources` | `{"ui": "App.Ui"}` | Folders with `.lynx` files, each with the namespace for its components |
 | `pages` | `<first source>/pages` | The folder whose files become pages. `false`: no page comes from a file name |
 | `components` | `<first source>/components` | Where the generators and `lynx ui:add` put components |
@@ -217,7 +236,8 @@ for file <- Path.wildcard(Path.join(__DIR__, "models/*.ex")), do: Code.require_f
 # (the path in DB_DSN counts from the app's folder)
 if not Db.has_connection?() do
   Db.connect(Env.get("DB_DSN", "sqlite:database/app.sqlite"), wal: true)
-  Path.join(root, "database/migrations") |> Db.Migrator.new() |> Db.Migrator.migrate()
+  # A server makes the tables that are missing. The commands leave them alone: `lynx migrate` makes them too
+  if Lyn.Project.serving?(), do: Path.join(root, "database/migrations") |> Db.Migrator.new() |> Db.Migrator.migrate()
 end
 
 # Sessions in the database: a restart signs nobody out

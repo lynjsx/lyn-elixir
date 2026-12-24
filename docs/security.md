@@ -73,7 +73,7 @@ what visitors send.
 ## Secrets
 
 - `APP_KEY` signs tokens, temporary file addresses and the OAuth cookie. In production, a key shorter than 32 bytes, or one that contains `changeme`, `replace-me`, `your-secret` or `example-secret`, is refused.
-- `lynx new` writes a random one into `.env` and keeps that file out of Git.
+- `lynx new` writes a random one into `.env`, which only you can read, and keeps that file out of Git.
 - Give each environment its own. Who has it can sign in as anybody when you use [tokens](auth-and-middleware.md#tokens).
 - `INTERNAL_SERVICE_KEY` is for [services](microservices.md) and must be another one.
 

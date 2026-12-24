@@ -208,23 +208,29 @@ defmodule Lyn.Compiler.FileCompiler do
     end
   end
 
-  def load_compiled!(%CompiledFile{} = compiled), do: alone(compiled, fn -> load_alone!(compiled) end)
+  @doc """
+  Compiles the Elixir code of a file and loads its modules. The compiler's warnings are printed, but for those that `expected?`
+  answers true for (with their text): a module that the app's bootstrap file loads isn't missing where that file didn't run.
+  """
+  def load_compiled!(%CompiledFile{} = compiled, expected? \\ fn _ -> false end), do: alone(compiled, fn -> load_alone!(compiled, expected?) end)
 
   # Elixir refuses a module that another process is compiling: two requests after one change, or two installs, take turns
   defp alone(%CompiledFile{module_name: name}, fun), do: :global.trans({{__MODULE__, name}, self()}, fun, [node()])
 
-  defp load_alone!(%CompiledFile{elixir_code: code, file: file}) do
+  defp load_alone!(%CompiledFile{elixir_code: code, file: file}, expected?) do
     Code.compiler_options(ignore_module_conflict: true)
 
-    # (Elixir says where an error is in what it logs, not in what it raises)
+    # (Elixir says where an error is in what it reports, not in what it raises)
     {result, diagnostics} =
-      Code.with_diagnostics([log: true], fn ->
+      Code.with_diagnostics(fn ->
         try do
           {:ok, Code.compile_string(code, file)}
         rescue
           e -> {:error, e, __STACKTRACE__}
         end
       end)
+
+    for diagnostic <- diagnostics, diagnostic.severity == :error or not expected?.(diagnostic.message), do: Code.print_diagnostic(diagnostic)
 
     modules =
       case result do
