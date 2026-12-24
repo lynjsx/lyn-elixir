@@ -2,6 +2,8 @@
 
 A web framework for Elixir. You write pages, components and the server functions they call in `.lynx` files: Elixir with markup in it. The server sends finished HTML, and JavaScript only for the parts that react to the visitor.
 
+**[Lyn Elixir on lynjsx.com](https://lynjsx.com/elixir)** · [Guides](https://lynjsx.com/elixir/docs) · [Live demos](https://lynjsx.com/elixir/demo)
+
 ```elixir
 # ui/pages/index.lynx
 def list_notes() do
