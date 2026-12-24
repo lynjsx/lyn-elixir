@@ -124,7 +124,7 @@ defmodule Lyn.Build do
       |> String.replace("file: #{inspect(file)}", "file: #{here}")
       |> String.replace("(__MODULE__, #{inspect(file)},", "(__MODULE__, #{here},")
 
-    modules = FileCompiler.load_compiled!(%{unit | elixir_code: code, file: path})
+    modules = FileCompiler.load_compiled!(%{unit | elixir_code: code, file: path}, &Project.loaded_later?(proj, &1))
     %{path: path, digest: digest(source), unit: %{unit | elixir_code: ""}, modules: modules}
   end
 
@@ -257,7 +257,7 @@ defmodule Lyn.Build do
     export LYN_ENV="${LYN_ENV:-production}"
     # Erlang wants one, and a service often has none
     export HOME="${HOME:-$root}"
-    export LYN_PACKAGE_ROOT="$root" LYN_COMPILED="$root/compiled.etf" LYN_CALLER_CWD="$root/app"
+    export LYN_PACKAGE_ROOT="$root" LYN_COMPILED="$root/compiled.etf" LYN_CALLER_CWD="$root/app" LYN_LAUNCHER="$root/bin/lynx"
     # File names are UTF-8, also where no language is set, and Ctrl-C stops
     export ELIXIR_ERL_OPTIONS="+fnu +Bd ${ELIXIR_ERL_OPTIONS:-}"
     exec "$root/releases/$version/elixir" \

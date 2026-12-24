@@ -228,7 +228,7 @@ defmodule Lyn.StudioAdminCliLspUiKitTest do
       end
 
       app_dir = Path.join(tmp, "proj_default")
-      assert 0 == CLI.run(["make", "Reports", "--page", app_dir])
+      assert 0 == CLI.run(["make:page", "reports", app_dir])
       assert 0 == CLI.run(["make", "Badge", app_dir])
       assert 0 == CLI.run(["make:model", "Invoice", app_dir])
       assert 0 == CLI.run(["service:keygen"])

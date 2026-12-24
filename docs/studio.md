@@ -36,7 +36,7 @@ Lyn.Auth.configure(impersonatable_accounts: fn limit -> MyApp.Accounts.sample(li
 
 **Empty the queue by hand.** Database, Queue & Jobs shows waiting and failed jobs, runs those that are due, and puts failed ones back, one or all.
 
-**Make a page for a table.** UI Kit, CRUD Generator writes a page to search, add, edit and delete the rows of a table, as [`lynx make:crud`](cli.md#make) does. A table that is there is used as it is; for a new one it writes a migration too.
+**Make a page for a table.** UI Kit, CRUD Generator writes a page to search, add, edit and delete the rows of a table, as [`lynx make:crud`](cli.md#make) does. A table that is there is used as it is; for a new one it writes a migration too. A page over the table with the accounts is for admins, whatever you choose.
 
 ## Components of others
 

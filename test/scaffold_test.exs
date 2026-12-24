@@ -47,13 +47,14 @@ defmodule Lyn.ScaffoldTest do
     test "writes the standard layout with every preset", %{base: base} do
       expected = %{
         "default" => ~w(database/migrations/2026_01_01_000001_create_users_table.exs public/.gitkeep ui/components/counter.lynx
-                        ui/pages/dashboard.lynx ui/pages/index.lynx ui/pages/layout.lynx ui/pages/login.lynx),
+                        ui/pages/dashboard.lynx ui/pages/index.lynx ui/pages/layout.lynx ui/pages/login.lynx ui/pages/register.lynx),
         "minimal" => ~w(database/.gitkeep database/migrations/.gitkeep public/.gitkeep ui/components/counter.lynx ui/pages/index.lynx ui/pages/layout.lynx),
         "api" => ~w(database/migrations/2026_01_01_000001_create_items_table.exs public/.gitkeep ui/api/health.lynx ui/api/items.lynx
                     ui/components/.gitkeep ui/pages/.gitkeep),
-        "saas" => ~w(app/models/project_record.ex database/migrations/2026_01_01_000001_create_users_table.exs
+        "saas" => ~w(database/migrations/2026_01_01_000001_create_users_table.exs
                      database/migrations/2026_01_01_000002_create_projects_table.exs public/.gitkeep ui/components/counter.lynx
-                     ui/pages/dashboard.lynx ui/pages/index.lynx ui/pages/layout.lynx ui/pages/login.lynx ui/pages/projects.lynx ui/pages/settings.lynx)
+                     ui/pages/dashboard.lynx ui/pages/index.lynx ui/pages/layout.lynx ui/pages/login.lynx ui/pages/projects.lynx
+                     ui/pages/register.lynx ui/pages/settings.lynx)
       }
 
       for preset <- AppScaffold.presets() do
@@ -141,15 +142,15 @@ defmodule Lyn.ScaffoldTest do
       home = drive(url, "/", ["click button 1", "click button 1", "click button 0", "text strong", "text h1"])
       assert home["texts"] == [["1"], ["Welcome to My Shop"]]
 
-      fresh = drive(url, "/login", ["click button 1", "type input 0 Ada", "type input 1 ada@example.com", "type input 2 long enough", "text h1", "click button 0"])
+      fresh = drive(url, "/register", ["type input 0 Ada", "type input 1 ada@example.com", "type input 2 long enough", "text h1", "submit form 0"])
       assert %{"texts" => [["Create an account"]], "loads" => ["/dashboard"]} = fresh
       board = drive(url, "/dashboard", ["text main", "click button 0"], fresh["cookies"])
       assert %{"texts" => [["Dashboard Hello, Ada (ada@example.com)! Sign out"]], "loads" => ["/"]} = board
       assert drive(url, "/dashboard", [], board["cookies"])["status"] == 302
 
-      wrong = drive(url, "/login", ["type input 0 ada@example.com", "type input 1 wrong", "click button 0", "text [role=\"alert\"]"])
+      wrong = drive(url, "/login", ["type input 0 ada@example.com", "type input 1 wrong", "submit form 0", "text [role=\"alert\"]"])
       assert %{"texts" => [["Invalid email or password."]], "loads" => []} = wrong
-      assert %{"loads" => ["/dashboard"]} = drive(url, "/login", ["type input 0 ada@example.com", "type input 1 long enough", "click button 0"])
+      assert %{"loads" => ["/dashboard"]} = drive(url, "/login", ["type input 0 ada@example.com", "type input 1 long enough", "submit form 0"])
       # The console is named after the app, and its database is where lyn.json says
       assert {200, _, html} = Lyn.Test.OsProcess.get(url <> "/_lyn/admin")
       assert html =~ "My Shop Admin"
@@ -160,12 +161,12 @@ defmodule Lyn.ScaffoldTest do
       run(["new", "my-saas", "--saas"])
       url = serve(Path.join(base, "my-saas"))
       assert drive(url, "/projects", [])["status"] == 302
-      cookies = drive(url, "/login", ["click button 1", "type input 0 Ada", "type input 1 ada@example.com", "type input 2 long enough", "click button 0"])["cookies"]
+      cookies = drive(url, "/register", ["type input 0 Ada", "type input 1 ada@example.com", "type input 2 long enough", "submit form 0"])["cookies"]
 
       steps = ["type input 0 x", "click button 0", "text [role=\"alert\"]", "type input 0 Sea wall", "click button 0", "text li", "text [role=\"alert\"]"]
-      assert [[_wrong], ["Sea wall pro, active"], []] = drive(url, "/projects", steps, cookies)["texts"]
-      assert [["Settings Signed in as ada@example.com. Manage projects"]] = drive(url, "/settings", ["text main"], cookies)["texts"]
-      assert [%{"name" => "Sea wall", "plan" => "pro"}] = Db.select("SELECT * FROM projects")
+      assert [[_wrong], ["Sea wall Delete"], []] = drive(url, "/projects", steps, cookies)["texts"]
+      assert [["Signed in as ada@example.com."]] = drive(url, "/settings", ["text p"], cookies)["texts"]
+      assert [%{"name" => "Sea wall", "user_id" => 1}] = Db.select("SELECT * FROM projects")
     end
 
     test "the smallest app: a page, and a database only when it is used", %{base: base} do
@@ -223,7 +224,7 @@ defmodule Lyn.ScaffoldTest do
 
       assert {0, "Rolled back 2 migration(s)" <> _, _} = run(["migrate:rollback", "shop"])
       assert {0, out, _} = run(["migrate", "shop", "--dir=elsewhere"])
-      assert out =~ "Ran 0 migration(s)"
+      assert out =~ "Nothing to migrate"
     end
 
     test "write nothing twice, and nothing with a name that isn't one", %{base: base} do
@@ -266,11 +267,12 @@ defmodule Lyn.ScaffoldTest do
   end
 
   test "a command without its argument says what it needs" do
-    for command <- ~w(new compile make make:model make:migration make:crud ui:add ui:export ui:install queue:retry) do
+    for command <- ~w(new compile make:page make:component make:model make:migration make:crud ui:add ui:export ui:install queue:retry) do
       assert {1, "", "Usage: lynx " <> _ = errors} = run([command])
       assert errors =~ "lynx #{command} <"
     end
 
+    assert {1, "", "Usage: lynx make:component <" <> _} = run(["make"])
     assert {1, _, errors} = run(["mak", "X"])
     assert errors =~ "Unknown command: mak"
   end

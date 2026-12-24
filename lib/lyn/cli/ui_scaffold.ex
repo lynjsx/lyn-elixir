@@ -20,26 +20,37 @@ defmodule Lyn.Cli.UiScaffold do
   @types ~w(string text int integer float number bool boolean email)
 
   @doc """
-  Reads `"title:string, price:float, notes:text:nullable"` into `[%{"name", "type", "label", "required"}]`. A type that isn't
-  known is `string`, and characters that a column can't have are dropped.
+  Reads `"title:string, price:float, notes:text:nullable"` into `[%{"name", "type", "label", "required"}]`. Without a type a
+  field is a `string`. Raises an ArgumentError for a type that isn't known, and for a name that a column can't have.
   """
   def parse_fields(spec) when spec in [nil, ""], do: []
 
   def parse_fields(spec) when is_binary(spec) do
-    for part <- String.split(spec, ","),
-        [name | more] = part |> String.split(":") |> Enum.map(&String.trim/1),
-        name = String.replace(name, ~r/[^A-Za-z0-9_]/, ""),
-        name not in ["", "id"] do
-      type = more |> Enum.at(0, "string") |> String.downcase()
-      field(name, if(type in @types, do: type, else: "string"), String.downcase(Enum.at(more, 1, "required")) != "nullable")
-    end
+    fields =
+      for part <- String.split(spec, ","), String.trim(part) != "", [name | more] = part |> String.split(":") |> Enum.map(&String.trim/1), name != "id" do
+        type = more |> Enum.at(0, "string") |> String.downcase()
+        ending = more |> Enum.at(1, "required") |> String.downcase()
+
+        cond do
+          not plain?(name) -> raise ArgumentError, "A field's name has letters, digits and underscores, not #{inspect(String.replace_invalid(name))}"
+          type not in @types -> raise ArgumentError, "Unknown type #{inspect(String.replace_invalid(type))} for the field #{name}: there are #{Enum.join(@types, ", ")}"
+          ending not in ["required", "nullable"] or length(more) > 2 -> raise ArgumentError, "A field is written name:type or name:type:nullable, not #{inspect(String.replace_invalid(String.trim(part)))}"
+          true -> field(name, type, ending == "required")
+        end
+      end
+
+    names = Enum.map(fields, &String.downcase(&1["name"]))
+    if twice = List.first(names -- Enum.uniq(names)), do: raise(ArgumentError, "The field #{twice} is there twice")
+    fields
   end
 
   @doc """
-  Writes the page and gives `%{"path", "component", "table", "route", "mode", "fields", "migration"}`, the last one nil when
-  the table is there or has a migration. `model` is a model's module, a
-  table or the name of a new thing. Options: `fields:` (text, as in `parse_fields/1`), `virtual: true` for a list that
-  scrolls instead of pages, `auth: true`, `force: true`.
+  Writes the page and gives `%{"path", "component", "table", "route", "mode", "fields", "migration", "there", "ability"}`:
+  `"migration"` is nil when the table is there or has one, `"there"` says whether the table is there, and `"ability"` who may
+  open the page: "" for people who are signed in, "admin", or nil for everybody. `model` is a model's module, a table or the
+  name of a new thing. Options: `fields:` (text, as in `parse_fields/1`), `virtual: true` for a list that scrolls instead of
+  pages, `auth: true` for people who are signed in, `force: true`. A page over the table of the accounts is for people with the
+  permission `admin`, unless `public: true` is given.
   """
   def generate_crud(model, %Project{} = project, opts \\ []) do
     given = parse_fields(Keyword.get(opts, :fields))
@@ -51,17 +62,33 @@ defmodule Lyn.Cli.UiScaffold do
     if length(given) > @max_fields, do: raise(ArgumentError, "A page for #{length(given)} fields: #{@max_fields} is the most")
 
     {singular, plural, table, columns} = names(String.trim(model))
+    {folder, namespace} = Project.pages_target(project)
+    path = SourceFile.target(folder, Macro.underscore(plural), project.extension)
+    force = Keyword.get(opts, :force, false)
+    virtual = Keyword.get(opts, :virtual, false)
+    if File.exists?(path) and not force, do: raise(ArgumentError, "CRUD page already exists: #{path} (pass force to overwrite)")
+
+    # Its columns aren't known, and a guess would be a page that fails
+    if given == [] and columns == nil and Db.has_connection?() and model_module(String.trim(model)) == nil and migration?(project, table) do
+      raise ArgumentError, "The table '#{table}' isn't there yet, and a migration that makes it is: run `lynx migrate` first, or name the page's fields with --fields"
+    end
+
     {fields, kept} = fields(model, given, columns)
 
     if fields == [] do
       raise ArgumentError, "The columns of '#{table}' hold secrets or rights by their names (#{Enum.map_join(kept, ", ", &elem(&1, 0))}): name the ones the page shows with --fields"
     end
 
-    {folder, namespace} = Project.pages_target(project)
-    path = SourceFile.target(folder, Macro.underscore(plural), project.extension)
-    force = Keyword.get(opts, :force, false)
-    virtual = Keyword.get(opts, :virtual, false)
-    if File.exists?(path) and not force, do: raise(ArgumentError, "CRUD page already exists: #{path} (pass force to overwrite)")
+    created = for %{"name" => name} <- given, columns == nil, String.downcase(name) in ["created_at", "updated_at"], do: name
+    if created != [], do: raise(ArgumentError, "#{hd(created)} is in every table that gets a migration here: leave it out of the fields")
+
+    ability =
+      cond do
+        Keyword.get(opts, :public, false) -> nil
+        table in ["users", Lyn.Auth.table_name()] -> "admin"
+        Keyword.get(opts, :auth, false) -> ""
+        true -> nil
+      end
 
     source =
       page(%{
@@ -75,7 +102,7 @@ defmodule Lyn.Cli.UiScaffold do
         # A table whose ids don't count up by themselves gets new ones from here
         text_id: columns != nil and not counts_up?(columns),
         virtual: virtual,
-        auth: if(Keyword.get(opts, :auth, false), do: "@auth\n", else: "")
+        auth: if(ability, do: String.trim("@auth " <> if(ability == "", do: "", else: inspect(ability))) <> "\n", else: "")
       })
 
     migration = if columns == nil, do: migration(project, table, fields)
@@ -96,14 +123,19 @@ defmodule Lyn.Cli.UiScaffold do
       "route" => route,
       "mode" => if(virtual, do: "virtual", else: "paginated"),
       "fields" => fields,
-      "migration" => migration
+      "migration" => migration,
+      "there" => columns != nil,
+      "ability" => ability
     }
   end
 
   # For a table that isn't there. One that waits to be run is enough
   defp migration(project, table, fields) do
-    made? = with({:ok, files} <- File.ls(project.migrations_dir), do: Enum.any?(files, &(&1 =~ ~r/_create_#{table}_table\.(?:exs|sql)\z/)), else: (_ -> false))
-    if not made?, do: Lyn.Cli.AppScaffold.create_migration("create_#{table}_table", project.migrations_dir, fields, table)
+    if not migration?(project, table), do: Lyn.Cli.AppScaffold.create_migration("create_#{table}_table", project.migrations_dir, fields, table)
+  end
+
+  defp migration?(project, table) do
+    with {:ok, files} <- File.ls(project.migrations_dir), do: Enum.any?(files, &(&1 =~ ~r/_create_#{table}_table\.(?:exs|sql)\z/)), else: (_ -> false)
   end
 
   # --- What the page is about -------------------------------------------------------------------------------------------

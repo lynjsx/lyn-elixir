@@ -86,11 +86,12 @@ defmodule Lyn.Page do
   alias Lyn.Runtime.Html
   alias Lyn.State
 
-  def begin(routes, path) do
+  def begin(routes, path, untitled \\ "Lyn App") do
     State.pput(:lyn_page, %{
       routes: routes,
       path: path,
       title: nil,
+      untitled: untitled,
       title_layer: 1_000_000,
       layer: 0,
       status: 200,
@@ -119,7 +120,7 @@ defmodule Lyn.Page do
   def title(t), do: title(to_string(t))
 
   @doc "The title the page has so far."
-  def current_title, do: page_state().title || "Lyn App"
+  def current_title, do: page_state().title || page_state()[:untitled] || "Lyn App"
 
   def status(code) when is_integer(code) and code >= 100 and code <= 599 do
     st = page_state()

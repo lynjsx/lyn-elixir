@@ -152,7 +152,7 @@ Pass `external: true` when you mean it.
 
 An `RpcError` raised while a page renders answers with its status: 404 shows the 404 page, 401 sends the visitor to the login page, and any other shows its message. So `Note.find_or_fail!(id)` and `Auth.authorize!("admin")` work in pages too.
 
-A page that nothing sets a title for is called `Lyn App`.
+A page that nothing sets a title for has the app's name: `name` in `lyn.json`, else `APP_NAME`, else the folder's name.
 
 ## The 404 page
 
