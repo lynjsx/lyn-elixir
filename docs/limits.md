@@ -1,6 +1,6 @@
 # Limits
 
-Lyn Elixir is a preview. This page says what it can't do yet, and what goes wrong in this version, with a way around each. Version 0.5.0.
+Lyn Elixir is a preview. This page says what it can't do yet, and what goes wrong in this version, with a way around each. Version 0.6.0.
 
 ## In markup that changes
 

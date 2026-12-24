@@ -186,7 +186,7 @@ These rules became stricter. An app that relied on the old ones has to change so
   403. Remove `require_login: false` to have people sign in.
 - A role or group that doesn't exist can't be given any more: `Permissions.create_user_group`, `set_group_roles`,
   `assign_role_to_user` and the others raise an `ArgumentError` such as `Role #9 not found.`
-- `lynx clear` (after 0.5.0) deletes nothing, and exits with 1, when the `cache` folder holds something of the app. With `"cache": "."` it
+- `lynx clear` (since 0.6.0) deletes nothing, and exits with 1, when the `cache` folder holds something of the app. With `"cache": "."` it
   deleted the app. In a folder that isn't named `.lyn-cache`, files that aren't Lyn's stay.
 - `lynx check` and `lynx build` refuse an attribute that does nothing, such as `@atuh true`: the function below it was open to everyone.
 - In production, source files are read when the app starts and not again. A file that changed on the server was used at once: restart now.
